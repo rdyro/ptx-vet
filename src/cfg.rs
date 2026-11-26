@@ -7,7 +7,7 @@ use crate::parser::BodyItem;
 #[derive(Debug, Default)]
 pub(crate) struct RegDeclMap<'a> {
   exact: HashMap<(usize, &'a str), u32>,
-  param: HashMap<usize, Vec<(&'a str, u32)>>,
+  param: HashMap<usize, Vec<(&'a str, u32, u32)>>,
 }
 
 impl<'a> RegDeclMap<'a> {
@@ -15,8 +15,8 @@ impl<'a> RegDeclMap<'a> {
     self.exact.insert((scope_id, name), slots);
   }
 
-  pub(crate) fn insert_param(&mut self, scope_id: usize, prefix: &'a str, slots: u32) {
-    self.param.entry(scope_id).or_default().push((prefix, slots));
+  pub(crate) fn insert_param(&mut self, scope_id: usize, prefix: &'a str, count: u32, slots: u32) {
+    self.param.entry(scope_id).or_default().push((prefix, count, slots));
   }
 
   /// Resolve `(decl_scope, slots)` for a register reference from `scope_id`, walking parent scopes.
@@ -26,21 +26,18 @@ impl<'a> RegDeclMap<'a> {
     mut scope_id: usize,
     name: &str,
   ) -> Option<(usize, u32)> {
-    // Strip vector lane selector (e.g. `%vf0.x` -> `%vf0`) while leaving special regs untouched.
-    let base = match name.rsplit_once('.') {
-      Some((lhs, "x" | "y" | "z" | "w" | "r" | "g" | "b" | "a")) => lhs,
-      _ => name,
-    };
+    let base = strip_vec_lane(name);
     loop {
       if let Some(&slots) = self.exact.get(&(scope_id, base)) {
         return Some((scope_id, slots));
       }
       if let Some(entries) = self.param.get(&scope_id) {
         let mut best: Option<(usize, u32)> = None;
-        for &(prefix, slots) in entries {
+        for &(prefix, count, slots) in entries {
           if let Some(rest) = base.strip_prefix(prefix) {
             if !rest.is_empty()
               && rest.bytes().all(|b| b.is_ascii_digit())
+              && rest.parse::<u32>().ok().is_some_and(|idx| idx < count)
               && best.is_none_or(|(best_len, _)| prefix.len() > best_len)
             {
               best = Some((prefix.len(), slots));
@@ -414,7 +411,20 @@ fn is_ptx_special_reg(r: &str) -> bool {
   )
 }
 
-/// Bitset-based backward CFG liveness analysis estimating peak simultaneous live 32-bit registers.
+pub(crate) fn strip_vec_lane(name: &str) -> &str {
+  match name.rsplit_once('.') {
+    Some((lhs, "x" | "y" | "z" | "w" | "r" | "g" | "b" | "a")) => lhs,
+    _ => name,
+  }
+}
+
+fn has_vec_lane_suffix(name: &str) -> bool {
+  strip_vec_lane(name) != name
+}
+
+/// Bitset-based CFG liveness analysis estimating peak simultaneous live 32-bit registers.
+/// Uses a forward reaching-defs pass so single-def predicated SSA writes do not leak live to entry,
+/// while preserving live ranges across conditional overwrites and partial vector-lane writes.
 pub(crate) fn compute_max_live_32bit_regs<'a>(
   instructions: &[Instruction<'a>],
   inst_scopes: &[usize],
@@ -436,7 +446,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     let (decl_scope, slots) = if let Some(found) = reg_decls.resolve(scope_parents, scope_id, r) {
       found
     } else if r.starts_with('%') {
-      let prefix = r.trim_end_matches(|c: char| c.is_ascii_digit());
+      let prefix = strip_vec_lane(r).trim_end_matches(|c: char| c.is_ascii_digit());
       let s = if prefix == "%p" || prefix == "%pred" {
         0
       } else if matches!(prefix, "%rd" | "%fd" | "%ud" | "%sd") {
@@ -451,11 +461,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     if slots == 0 {
       return None;
     }
-    // Strip vector component `.x`/`.y`/`.z`/`.w` so lanes map to the declared vector register.
-    let canonical = match r.rsplit_once('.') {
-      Some((lhs, "x" | "y" | "z" | "w" | "r" | "g" | "b" | "a")) => lhs,
-      _ => r,
-    };
+    let canonical = strip_vec_lane(r);
     if let Some(&id) = reg_to_id.get(&(decl_scope, canonical)) {
       return Some(id);
     }
@@ -465,11 +471,15 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     Some(id)
   };
 
-  let mut inst_defs: Vec<Vec<usize>> = Vec::with_capacity(instructions.len());
+  let mut inst_defs: Vec<Vec<(usize, bool)>> = Vec::with_capacity(instructions.len());
   let mut inst_uses: Vec<Vec<usize>> = Vec::with_capacity(instructions.len());
   for (idx, inst) in instructions.iter().enumerate() {
     let sc = inst_scopes[idx];
-    let defs: Vec<usize> = inst.dst_regs().into_iter().filter_map(|r| intern(r, sc)).collect();
+    let defs: Vec<(usize, bool)> = inst
+      .dst_regs()
+      .into_iter()
+      .filter_map(|r| intern(r, sc).map(|id| (id, has_vec_lane_suffix(r))))
+      .collect();
     let uses: Vec<usize> = inst.src_regs().into_iter().filter_map(|r| intern(r, sc)).collect();
     inst_defs.push(defs);
     inst_uses.push(uses);
@@ -481,6 +491,67 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   }
   let words = num_regs.div_ceil(64);
   let nb = blocks.len();
+  let max_iters = nb.saturating_mul(2).max(256);
+
+  // Forward reaching-defs pass (registers that may already have a definition upon entering each block).
+  let mut blk_gen_def = vec![vec![0u64; words]; nb];
+  for (bid, b) in blocks.iter().enumerate() {
+    for idx in b.inst_range.clone() {
+      for &(d, _) in &inst_defs[idx] {
+        blk_gen_def[bid][d / 64] |= 1u64 << (d % 64);
+      }
+    }
+  }
+  let mut reach_in = vec![vec![0u64; words]; nb];
+  let mut reach_out = vec![vec![0u64; words]; nb];
+  let mut rpo_all: Vec<usize> = rpo.to_vec();
+  if rpo_all.len() < nb {
+    let in_rpo: BTreeSet<usize> = rpo.iter().copied().collect();
+    for bid in 0..nb {
+      if !in_rpo.contains(&bid) {
+        rpo_all.push(bid);
+      }
+    }
+  }
+  let mut changed = true;
+  let mut iters = 0usize;
+  while changed && iters < max_iters {
+    changed = false;
+    iters += 1;
+    for &bid in &rpo_all {
+      for w in 0..words {
+        let mut in_w = 0u64;
+        for &p in &blocks[bid].preds {
+          in_w |= reach_out[p][w];
+        }
+        let out_w = in_w | blk_gen_def[bid][w];
+        if in_w != reach_in[bid][w] || out_w != reach_out[bid][w] {
+          reach_in[bid][w] = in_w;
+          reach_out[bid][w] = out_w;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  // Per-instruction kill decision: unpredicated non-lane write always kills; predicated non-lane write
+  // kills iff no prior definition can reach it (prevents single-def SSA leaks back to kernel entry).
+  let mut inst_kills: Vec<Vec<usize>> = vec![Vec::new(); instructions.len()];
+  let mut cur_reach = vec![0u64; words];
+  for (bid, b) in blocks.iter().enumerate() {
+    cur_reach.copy_from_slice(&reach_in[bid]);
+    for idx in b.inst_range.clone() {
+      let is_pred = instructions[idx].predicate.is_some();
+      for &(d, is_partial) in &inst_defs[idx] {
+        let (w, bit) = (d / 64, 1u64 << (d % 64));
+        let had_prior = (cur_reach[w] & bit) != 0;
+        if !is_partial && (!is_pred || !had_prior) {
+          inst_kills[idx].push(d);
+        }
+        cur_reach[w] |= bit;
+      }
+    }
+  }
 
   let mut blk_use = vec![vec![0u64; words]; nb];
   let mut blk_def = vec![vec![0u64; words]; nb];
@@ -492,31 +563,17 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
           blk_use[bid][w] |= bit;
         }
       }
-      // Only unpredicated writes unconditionally kill a prior register definition.
-      if instructions[idx].predicate.is_none() {
-        for &d in &inst_defs[idx] {
-          blk_def[bid][d / 64] |= 1u64 << (d % 64);
-        }
+      for &d in &inst_kills[idx] {
+        blk_def[bid][d / 64] |= 1u64 << (d % 64);
       }
     }
   }
 
-  // Sweep backward dataflow in CFG postorder (reverse RPO) for fast convergence.
-  let mut postorder: Vec<usize> = rpo.iter().rev().copied().collect();
-  if postorder.len() < nb {
-    let in_rpo: BTreeSet<usize> = rpo.iter().copied().collect();
-    for bid in (0..nb).rev() {
-      if !in_rpo.contains(&bid) {
-        postorder.push(bid);
-      }
-    }
-  }
-
+  let postorder: Vec<usize> = rpo_all.iter().rev().copied().collect();
   let mut live_in = vec![vec![0u64; words]; nb];
   let mut live_out = vec![vec![0u64; words]; nb];
-  let max_iters = nb.saturating_mul(2).max(256);
-  let mut changed = true;
-  let mut iters = 0usize;
+  changed = true;
+  iters = 0;
   while changed && iters < max_iters {
     changed = false;
     iters += 1;
@@ -555,15 +612,12 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     cur.copy_from_slice(&live_out[bid]);
     peak = peak.max(count_slots(&cur));
     for idx in b.inst_range.clone().rev() {
-      // Include all written registers (even dead vector lanes) at the point of definition before killing.
-      for &d in &inst_defs[idx] {
+      for &(d, _) in &inst_defs[idx] {
         cur[d / 64] |= 1u64 << (d % 64);
       }
       peak = peak.max(count_slots(&cur));
-      if instructions[idx].predicate.is_none() {
-        for &d in &inst_defs[idx] {
-          cur[d / 64] &= !(1u64 << (d % 64));
-        }
+      for &d in &inst_kills[idx] {
+        cur[d / 64] &= !(1u64 << (d % 64));
       }
       for &u in &inst_uses[idx] {
         cur[u / 64] |= 1u64 << (u % 64);

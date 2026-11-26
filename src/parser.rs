@@ -157,9 +157,8 @@ impl<'a, 't> Parser<'a, 't> {
     }
   }
 
-  fn skip_loc_directive(&mut self) {
+  fn skip_loc_directive(&mut self, dir_line: usize) {
     self.bump(); // consume .loc
-    // Structured `.loc file line col [, function_name sym [+ off]] [, inlined_at f l c]`
     for _ in 0..3 {
       if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Number(_))) {
         self.bump();
@@ -172,7 +171,7 @@ impl<'a, 't> Parser<'a, 't> {
       match self.peek().map(|t| t.kind) {
         Some(TokenKind::Ident("function_name")) => {
           self.bump();
-          self.bump(); // symbol
+          self.bump();
           if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus)) {
             self.bump();
             self.bump();
@@ -187,7 +186,12 @@ impl<'a, 't> Parser<'a, 't> {
           }
         }
         _ => {
-          self.bump();
+          while let Some(t) = self.peek() {
+            if t.line != dir_line || matches!(t.kind, TokenKind::Comma | TokenKind::Semi) {
+              break;
+            }
+            self.bump();
+          }
         }
       }
     }
@@ -280,7 +284,7 @@ impl<'a, 't> Parser<'a, 't> {
           self.skip_section();
         }
         TokenKind::Ident(".loc") => {
-          self.skip_loc_directive();
+          self.skip_loc_directive(tok.line);
         }
         TokenKind::Ident(".file") => {
           self.skip_file_directive(tok.line);
@@ -405,7 +409,7 @@ impl<'a, 't> Parser<'a, 't> {
           shared_bytes = shared_bytes.saturating_add(bytes);
         }
         TokenKind::Ident(".loc") => {
-          self.skip_loc_directive();
+          self.skip_loc_directive(tok.line);
         }
         TokenKind::Ident(".file") => {
           self.skip_file_directive(tok.line);
@@ -598,7 +602,7 @@ impl<'a, 't> Parser<'a, 't> {
             }
           }
           if is_param {
-            reg_decls.insert_param(scope_id, reg_name, slots_per_reg);
+            reg_decls.insert_param(scope_id, reg_name, count, slots_per_reg);
           } else {
             reg_decls.insert_exact(scope_id, reg_name, slots_per_reg);
           }
@@ -670,29 +674,14 @@ impl<'a, 't> Parser<'a, 't> {
             cur_elems = 0;
             self.bump();
           } else {
-            // Evaluate simple constant expressions inside `[128 * 64]` or `[64 + 64]`.
-            let mut dim_val: Option<u64> = None;
-            let mut op = TokenKind::Star;
+            let mut expr_tokens = Vec::new();
             while let Some(t) = self.bump() {
-              match t.kind {
-                TokenKind::RBracket => break,
-                TokenKind::Number(n) => {
-                  if let Some(v) = parse_ptx_int(n).map(|x| x.max(0) as u64) {
-                    dim_val = Some(match dim_val {
-                      None => v,
-                      Some(acc) => match op {
-                        TokenKind::Plus => acc.saturating_add(v),
-                        TokenKind::Minus => acc.saturating_sub(v),
-                        _ => acc.saturating_mul(v),
-                      },
-                    });
-                  }
-                }
-                TokenKind::Plus | TokenKind::Minus | TokenKind::Star => op = t.kind,
-                _ => {}
+              if matches!(t.kind, TokenKind::RBracket) {
+                break;
               }
+              expr_tokens.push(t.kind);
             }
-            if let Some(d) = dim_val {
+            if let Some(d) = eval_const_dim_expr(&expr_tokens) {
               cur_elems = cur_elems.saturating_mul(d);
             }
           }
@@ -799,6 +788,14 @@ impl<'a, 't> Parser<'a, 't> {
             _ => {}
           }
         }
+        // Handle optional predicate dual-output `{r0..r3}|%p0` on `tex`/`suld`/`tld4`.
+        if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Pipe)) {
+          self.bump();
+          if let Some(Token { kind: TokenKind::Ident(pred), .. }) = self.peek() {
+            self.bump();
+            return Some(Operand::VecPair(regs, pred));
+          }
+        }
         Some(Operand::Vec(regs))
       }
       TokenKind::LParen => {
@@ -865,6 +862,8 @@ impl<'a, 't> Parser<'a, 't> {
             TokenKind::Comma => raw.push_str(", "),
             TokenKind::LBrace => raw.push('{'),
             TokenKind::RBrace => raw.push('}'),
+            TokenKind::LParen => raw.push('('),
+            TokenKind::RParen => raw.push(')'),
             _ => {}
           }
         }
@@ -892,22 +891,9 @@ impl<'a, 't> Parser<'a, 't> {
             return Some(Operand::RegPair(s, rhs));
           }
         }
-        // Handle symbol+offset (`smem_var+16`) or address-space wrapper (`generic(smem_var)`).
-        if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus))
-          && matches!(self.peek_n(1).map(|t| t.kind), Some(TokenKind::Number(_)))
-        {
-          let mut expr = String::from(s);
-          while matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus)) {
-            let op_ch = if matches!(self.bump().unwrap().kind, TokenKind::Plus) { '+' } else { '-' };
-            expr.push(op_ch);
-            if let Some(Token { kind: TokenKind::Number(n), .. }) = self.peek() {
-              expr.push_str(n);
-              self.bump();
-            }
-          }
-          return Some(Operand::SymExpr(expr));
-        }
-        if !s.starts_with('%') && matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
+        let is_reg = s.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, s);
+        // Handle symbol+offset (`smem_var+16`) or wrapper (`generic(smem_var)+16`) for non-registers.
+        if !is_reg && matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
           let mut expr = String::from(s);
           expr.push('(');
           self.bump();
@@ -932,9 +918,34 @@ impl<'a, 't> Parser<'a, 't> {
               _ => {}
             }
           }
+          while matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus))
+            && matches!(self.peek_n(1).map(|t| t.kind), Some(TokenKind::Number(_)))
+          {
+            let op_ch = if matches!(self.bump().unwrap().kind, TokenKind::Plus) { '+' } else { '-' };
+            expr.push(op_ch);
+            if let Some(Token { kind: TokenKind::Number(n), .. }) = self.bump() {
+              expr.push_str(n);
+            }
+          }
           return Some(Operand::SymExpr(expr));
         }
-        if s.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, s) {
+        if !is_reg
+          && matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus))
+          && matches!(self.peek_n(1).map(|t| t.kind), Some(TokenKind::Number(_)))
+        {
+          let mut expr = String::from(s);
+          while matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus))
+            && matches!(self.peek_n(1).map(|t| t.kind), Some(TokenKind::Number(_)))
+          {
+            let op_ch = if matches!(self.bump().unwrap().kind, TokenKind::Plus) { '+' } else { '-' };
+            expr.push(op_ch);
+            if let Some(Token { kind: TokenKind::Number(n), .. }) = self.bump() {
+              expr.push_str(n);
+            }
+          }
+          return Some(Operand::SymExpr(expr));
+        }
+        if is_reg {
           Some(Operand::Reg(s))
         } else {
           Some(Operand::Ident(s))
@@ -966,7 +977,7 @@ fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u16, Option<DataTyp
       "local" => state_space = StateSpace::Local,
       "param" => state_space = StateSpace::Param,
       "const" => state_space = StateSpace::Const,
-      "tensor" => state_space = StateSpace::Tensor,
+      "tensor" if matches!(opcode, "tcgen05" | "tcgen06") => state_space = StateSpace::Tensor,
       "v2" | "x2" => vec_width = 2,
       "v4" | "x4" => vec_width = 4,
       "v8" | "x8" => vec_width = 8,
@@ -985,4 +996,53 @@ fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u16, Option<DataTyp
   }
 
   (opcode, modifiers, state_space, vec_width, dtype)
+}
+
+/// Evaluates simple constant integer array dimension expressions (`128 * 64`, `1024 / 4`, `1 << 10`, `2 + 3 * 4`).
+fn eval_const_dim_expr(tokens: &[TokenKind<'_>]) -> Option<u64> {
+  if tokens.is_empty() {
+    return None;
+  }
+  // Pass 1: fold `*`, `/`, and `<<` (higher precedence than `+`/`-`).
+  let mut terms: Vec<u64> = Vec::new();
+  let mut add_ops: Vec<TokenKind<'_>> = Vec::new();
+  let mut i = 0usize;
+
+  let mut cur = match tokens.get(i)? {
+    TokenKind::Number(n) => parse_ptx_int(n)?.max(0) as u64,
+    _ => return None,
+  };
+  i += 1;
+
+  while i < tokens.len() {
+    let op = tokens[i];
+    i += 1;
+    let rhs = match tokens.get(i)? {
+      TokenKind::Number(n) => parse_ptx_int(n)?.max(0) as u64,
+      _ => return None,
+    };
+    i += 1;
+    match op {
+      TokenKind::Star => cur = cur.saturating_mul(rhs),
+      TokenKind::Slash => cur = cur.checked_div(rhs).unwrap_or(0),
+      TokenKind::LShift => cur = cur.checked_shl(rhs.min(63) as u32).unwrap_or(u64::MAX),
+      TokenKind::Plus | TokenKind::Minus => {
+        terms.push(cur);
+        add_ops.push(op);
+        cur = rhs;
+      }
+      _ => return None,
+    }
+  }
+  terms.push(cur);
+
+  let mut acc = terms[0];
+  for (op, &rhs) in add_ops.iter().zip(terms.iter().skip(1)) {
+    match op {
+      TokenKind::Plus => acc = acc.saturating_add(rhs),
+      TokenKind::Minus => acc = acc.saturating_sub(rhs),
+      _ => {}
+    }
+  }
+  Some(acc)
 }

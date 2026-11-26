@@ -232,7 +232,13 @@ pub enum DataType {
 
 impl DataType {
   pub fn parse(s: &str) -> Option<Self> {
-    let base = s.split("::").next().unwrap_or(s);
+    let trimmed = s.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let base = if let Some(rest) = lower.strip_prefix("kind::") {
+      rest
+    } else {
+      lower.split("::").next().unwrap_or(&lower)
+    };
     match base {
       "pred" => Some(Self::Pred),
       "b8" => Some(Self::B8),
@@ -244,7 +250,7 @@ impl DataType {
       "u16" => Some(Self::U16),
       "u32" => Some(Self::U32),
       "u64" => Some(Self::U64),
-      "s8" => Some(Self::S8),
+      "s8" | "i8" => Some(Self::S8),
       "s16" => Some(Self::S16),
       "s32" => Some(Self::S32),
       "s64" => Some(Self::S64),
@@ -265,7 +271,7 @@ impl DataType {
       "e3m2" => Some(Self::E3m2),
       "e3m2x2" => Some(Self::E3m2x2),
       "e3m2x4" => Some(Self::E3m2x4),
-      "e4m3" => Some(Self::E4m3),
+      "e4m3" | "f8f6f4" => Some(Self::E4m3),
       "e4m3x2" => Some(Self::E4m3x2),
       "e4m3x4" => Some(Self::E4m3x4),
       "e5m2" => Some(Self::E5m2),
@@ -385,6 +391,7 @@ pub enum Operand<'a> {
   Reg(&'a str),
   RegPair(&'a str, &'a str),
   Vec(Vec<&'a str>),
+  VecPair(Vec<&'a str>, &'a str),
   ParamList(Vec<&'a str>),
   Mem { base: Option<&'a str>, regs: Vec<&'a str>, offset: Option<i64>, raw: String },
   Imm(&'a str),
@@ -399,6 +406,12 @@ impl<'a> Operand<'a> {
       Operand::Reg(r) if *r != "_" => vec![*r],
       Operand::RegPair(a, b) => [*a, *b].into_iter().filter(|r| *r != "_").collect(),
       Operand::Vec(v) | Operand::ParamList(v) => v.iter().copied().filter(|r| *r != "_").collect(),
+      Operand::VecPair(v, p) => v
+        .iter()
+        .copied()
+        .chain(std::iter::once(*p))
+        .filter(|r| *r != "_")
+        .collect(),
       Operand::Mem { regs, .. } => regs.iter().copied().filter(|r| *r != "_").collect(),
       _ => Vec::new(),
     }
@@ -434,6 +447,18 @@ impl<'a> Operand<'a> {
           out.push_str(r);
         }
         out.push('}');
+      }
+      Operand::VecPair(v, p) => {
+        out.push('{');
+        for (i, r) in v.iter().enumerate() {
+          if i > 0 {
+            out.push_str(", ");
+          }
+          out.push_str(r);
+        }
+        out.push('}');
+        out.push('|');
+        out.push_str(p);
       }
       Operand::ParamList(v) => {
         out.push('(');
@@ -489,6 +514,10 @@ impl<'a> Instruction<'a> {
 
   pub fn has_exact_mod(&self, m: &str) -> bool {
     self.modifiers.contains(&m)
+  }
+
+  pub fn has_dtype(&self, dt: DataType) -> bool {
+    self.dtype == Some(dt) || self.modifiers.iter().any(|m| DataType::parse(m) == Some(dt))
   }
 
   pub fn transfer_bits(&self) -> u32 {
@@ -563,17 +592,17 @@ impl<'a> Instruction<'a> {
       && !self.has_mod("mbarrier")
   }
 
-  /// Extract the raw barrier operand string from TMA load or mbarrier instructions (if any).
+  /// Extract the raw barrier operand string from TMA load, tcgen05/06 commit, or mbarrier instructions.
   pub fn barrier_operand_key(&self) -> Option<&str> {
     if self.is_tma_gmem_to_smem() {
-      // `cp.async.bulk[.tensor]... [dst], [src], [mbar]` -> last Mem operand is the mbarrier.
       return self.operands.iter().rev().find_map(|op| match op {
         Operand::Mem { raw, .. } => Some(raw.as_str()),
         _ => None,
       });
     }
-    if self.opcode == "mbarrier" {
-      // `mbarrier.try_wait.parity... p, [mbar], ...` -> first Mem operand is the mbarrier.
+    if self.opcode == "mbarrier"
+      || (matches!(self.opcode, "tcgen05" | "tcgen06") && self.has_mod("commit"))
+    {
       return self.operands.iter().find_map(|op| match op {
         Operand::Mem { raw, .. } => Some(raw.as_str()),
         _ => None,
@@ -584,7 +613,6 @@ impl<'a> Instruction<'a> {
 
   pub fn dst_regs(&self) -> Vec<&'a str> {
     if self.opcode == "call" {
-      // `call (%r0, %r1), func, (%r2);` -> first operand is ParamList iff there are return values.
       return match self.operands.first() {
         Some(Operand::ParamList(_)) => self.operands[0].regs(),
         _ => Vec::new(),
@@ -598,11 +626,19 @@ impl<'a> Instruction<'a> {
       };
     }
     if matches!(self.opcode, "tcgen05" | "tcgen06") {
-      return if self.has_mod("ld") {
-        self.operands.first().map_or_else(Vec::new, Operand::regs)
-      } else {
-        Vec::new()
-      };
+      if self.has_mod("ld") {
+        let mut regs = self.operands.first().map_or_else(Vec::new, Operand::regs);
+        // `tcgen05.ld.red` writes a second destination reduction register in operand 1.
+        if self.has_mod("red") {
+          if let Some(op1) = self.operands.get(1) {
+            if !matches!(op1, Operand::Mem { .. }) {
+              regs.extend(op1.regs());
+            }
+          }
+        }
+        return regs;
+      }
+      return Vec::new();
     }
     if matches!(
       self.opcode,
@@ -631,8 +667,9 @@ impl<'a> Instruction<'a> {
       return out;
     }
     if self.opcode == "wgmma" && self.has_mod("mma_async") {
-      // Accumulator operand 0 is read-modify-write unless scale_d (operand 3) is literal 0.
-      if self.operands.get(3).and_then(Operand::as_i64) != Some(0) {
+      // Sparse `wgmma.mma_async.sp` places `scale-d` at operand 5; dense at operand 3.
+      let scale_d_idx = if self.has_exact_mod("sp") { 5 } else { 3 };
+      if self.operands.get(scale_d_idx).and_then(Operand::as_i64) != Some(0) {
         if let Some(op0) = self.operands.first() {
           out.extend(op0.regs());
         }
@@ -642,9 +679,20 @@ impl<'a> Instruction<'a> {
       }
       return out;
     }
-    let first_is_dst = if matches!(self.opcode, "tcgen05" | "tcgen06") {
-      self.has_mod("ld")
-    } else if self.opcode == "wgmma" {
+    if matches!(self.opcode, "tcgen05" | "tcgen06") && self.has_mod("ld") {
+      let skip = if self.has_mod("red")
+        && self.operands.get(1).is_some_and(|op| !matches!(op, Operand::Mem { .. }))
+      {
+        2
+      } else {
+        1
+      };
+      for op in self.operands.iter().skip(skip) {
+        out.extend(op.regs());
+      }
+      return out;
+    }
+    let first_is_dst = if matches!(self.opcode, "tcgen05" | "tcgen06" | "wgmma") {
       false
     } else {
       !matches!(
