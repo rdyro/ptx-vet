@@ -23,6 +23,7 @@ pub struct VetReport {
   pub target: String,
   pub gpu_gen: String,
   pub ptx_version: Option<(u32, u32)>,
+  pub checked_kernels: usize,
   pub kernels: Vec<KernelSummary>,
   pub findings: Vec<Finding>,
 }
@@ -32,6 +33,7 @@ impl VetReport {
     module: &PtxModule<'_>,
     target: String,
     gpu_gen: String,
+    checked_kernels: usize,
     findings: Vec<Finding>,
   ) -> Self {
     let kernels = module
@@ -53,7 +55,7 @@ impl VetReport {
         has_cp_async: k.caps.has_cp_async,
       })
       .collect();
-    Self { target, gpu_gen, ptx_version: module.version, kernels, findings }
+    Self { target, gpu_gen, ptx_version: module.version, checked_kernels, kernels, findings }
   }
 
   pub fn reject_count(&self) -> usize {
@@ -106,6 +108,12 @@ impl VetReport {
     }
 
     if self.findings.is_empty() {
+      if self.checked_kernels == 0 && !self.kernels.is_empty() {
+        out.push_str(&format!(
+          "\n{dim}note: 0 .entry kernels checked ({} .func body/bodies skipped; pass --check-funcs to inspect){reset}\n",
+          self.kernels.len()
+        ));
+      }
       out.push_str(&format!("\n{green}{bold}PASS{reset}: 0 rejections, 0 warnings\n"));
       return out;
     }
@@ -142,8 +150,8 @@ impl VetReport {
   pub fn to_json(&self, deny_warnings: bool) -> String {
     let mut s = String::from("{");
     s.push_str(&format!("\"rejected\":{},", self.is_rejected(deny_warnings)));
-    s.push_str(&format!("\"target\":{},", json_str(&self.target)));
-    s.push_str(&format!("\"gpu_gen\":{},", json_str(&self.gpu_gen)));
+    s.push_str(&format!("\"target\":{},", json_escape(&self.target)));
+    s.push_str(&format!("\"gpu_gen\":{},", json_escape(&self.gpu_gen)));
     match self.ptx_version {
       Some((a, b)) => s.push_str(&format!("\"ptx_version\":\"{a}.{b}\",")),
       None => s.push_str("\"ptx_version\":null,"),
@@ -157,7 +165,7 @@ impl VetReport {
       }
       s.push_str(&format!(
         "{{\"name\":{},\"is_entry\":{},\"instructions\":{},\"basic_blocks\":{},\"loops\":{},\"max_loop_depth\":{},\"virtual_32bit_regs\":{},\"max_live_32bit_regs\":{},\"shared_bytes\":{},\"local_bytes\":{},\"has_tensor_core\":{},\"has_tma\":{},\"has_cp_async\":{}}}",
-        json_str(&k.name),
+        json_escape(&k.name),
         k.is_entry,
         k.instructions,
         k.basic_blocks,
@@ -179,15 +187,15 @@ impl VetReport {
       }
       s.push_str(&format!(
         "{{\"rule_id\":{},\"severity\":{},\"kernel\":{},\"line\":{},\"loop_depth\":{},\"instruction\":{},\"count\":{},\"why_slow\":{},\"mgpu_fix\":{}}}",
-        json_str(&f.rule_id),
-        json_str(f.severity.as_str()),
-        json_str(&f.kernel),
+        json_escape(&f.rule_id),
+        json_escape(f.severity.as_str()),
+        json_escape(&f.kernel),
         f.line,
         f.loop_depth,
-        json_str(&f.instruction),
+        json_escape(&f.instruction),
         f.count,
-        json_str(&f.why_slow),
-        json_str(&f.mgpu_fix)
+        json_escape(&f.why_slow),
+        json_escape(&f.mgpu_fix)
       ));
     }
     s.push_str("]}");
@@ -195,7 +203,7 @@ impl VetReport {
   }
 }
 
-fn json_str(v: &str) -> String {
+pub fn json_escape(v: &str) -> String {
   let mut out = String::with_capacity(v.len() + 2);
   out.push('"');
   for ch in v.chars() {

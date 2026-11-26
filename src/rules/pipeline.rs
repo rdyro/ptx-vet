@@ -479,8 +479,14 @@ impl Rule for ExcessiveBarSyncRule {
       }
       match i.operands.len() {
         0 | 1 => true,
-        _ => match (i.operands.get(1).and_then(|o| o.as_i64()), cta_threads) {
-          (Some(cnt), Some(cta)) => cnt == cta,
+        _ => match (
+          i.operands.first().and_then(|o| o.as_i64()),
+          i.operands.get(1).and_then(|o| o.as_i64()),
+          cta_threads,
+        ) {
+          // Require a constant barrier ID so Mosaic GPU dynamic warpgroup syncs (`bar.sync %r_wg, 128`)
+          // on 128-thread CTAs are not miscounted as full-CTA barriers, while named `bar.sync 1, 256` are caught.
+          (Some(_), Some(cnt), Some(cta)) => cnt == cta,
           _ => false,
         },
       }

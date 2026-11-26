@@ -1149,3 +1149,225 @@ $L__k:
   let rep_epi = vet_ptx(red_epi, &VetOptions::default()).unwrap();
   assert!(rep_epi.findings.is_empty(), "epilogue red.global.relaxed should pass: {:?}", rep_epi.findings);
 }
+
+#[test]
+fn frontend_dot_directives_func_params_const_exprs_and_irreducible_loops() {
+  // Dot-joined directives (.reg.b32, .local.align 16 .b8, .shared.v4.b32), C/PTX const expr precedence,
+  // non-% func reg params, label colliding with register name, bar.red dst, and irreducible loop SCC.
+  let ptx = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.func (.reg.b32 r_out) helper(.reg.b32 r_in, .reg.b64 p_in) {
+  .reg.b32 loop;
+  .reg.v4.f32 %v;
+  .local.align 16 .b8 spill[128];
+  .shared.b8 sbuf[(1 << (4 + 2)) + (1024 >> 2)];
+  mov.f32 %v.x, 0f00000000;
+  mov.f32 %v.y, 0f00000000;
+  mov.f32 %v.z, 0f00000000;
+  mov.f32 %v.w, 0f00000000;
+  mov.u32 loop, 0+1;
+  mov.b32 r_out, ~0;
+  bar.red.popc.u32 r_out, 0, %p0;
+  @%p0 bra $L__mid;
+loop:
+  div.s32 r_out, r_out, r_in;
+$L__mid:
+  add.s32 loop, loop, 1;
+  setp.lt.s32 %p0, loop, 0100;
+  @%p0 bra loop;
+  ret;
+}
+"#;
+  let m = parse_ptx(ptx).unwrap();
+  let k = &m.kernels[0];
+  assert_eq!(k.local_decls.len(), 1);
+  assert_eq!(k.local_decls[0].bytes, 128);
+  assert_eq!(k.shared_bytes, 64 + 256);
+  // Irreducible mid-entry loop (entry -> $L__mid, $L__mid -> loop -> $L__mid) must have loop_depth >= 1!
+  assert!(!k.loops.is_empty(), "irreducible loop should be detected by Tarjan SCC");
+  let div_inst = k.instructions.iter().find(|i| i.opcode == "div").unwrap();
+  assert!(div_inst.loop_depth >= 1, "div inside irreducible loop must have loop_depth >= 1");
+  let mov_const = k.instructions.iter().find(|i| i.raw_opcode == "mov.u32").unwrap();
+  assert_eq!(mov_const.operands[1].as_i64(), Some(1));
+  let setp = k.instructions.iter().find(|i| i.opcode == "setp").unwrap();
+  assert_eq!(setp.operands[2].as_i64(), Some(64), "0100 octal must parse as 64");
+
+  let opts = VetOptions { check_device_funcs: true, ..VetOptions::default() };
+  let rep = vet_ptx(ptx, &opts).unwrap();
+  assert!(rep.findings.iter().any(|f| f.rule_id == "local-mem-spill"));
+  assert!(rep.findings.iter().any(|f| f.rule_id == "int-divrem-in-loop"));
+}
+
+#[test]
+fn audit_rules_1d_rmsnorm_tcgen05_st_wgmma_cfg_and_tma_prologue_loop() {
+  // 1. Optimal 1D bf16x2 RMSNorm (intensity = 1 FMA/elem) must NOT trigger f32-fma-loop-missed-tc.
+  let rmsnorm = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry rmsnorm_1d(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<2>;
+  mov.u32 %r4, 0;
+$L__norm:
+  ld.global.v4.b32 {%r0, %r1, %r2, %r3}, [%rd0];
+  fma.rn.bf16x2 %r5, %r0, %r0, %r5;
+  fma.rn.bf16x2 %r6, %r1, %r1, %r6;
+  fma.rn.bf16x2 %r7, %r2, %r2, %r7;
+  fma.rn.bf16x2 %r5, %r3, %r3, %r5;
+  add.s32 %r4, %r4, 1;
+  setp.lt.s32 %p0, %r4, 32;
+  @%p0 bra $L__norm;
+  ret;
+}
+"#;
+  let rep_norm = vet_ptx(rmsnorm, &VetOptions::default()).unwrap();
+  assert!(
+    !rep_norm.findings.iter().any(|f| f.rule_id == "f32-fma-loop-missed-tc"),
+    "1D RMSNorm should not trigger missed-TC: {:?}",
+    rep_norm.findings
+  );
+
+  // 2. tcgen05.wait::st must NOT satisfy tcgen05.ld (requires exact wait::ld), and tcgen05.st without wait::st fails.
+  let bad_wait_st = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry bad_tmem_waits(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .b32 %r<8>;
+  tcgen05.st.sync.aligned.32x32b.x4.b32 [%r2], {%r4, %r5, %r6, %r7};
+  tcgen05.wait::st.sync.aligned;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r2];
+  ret;
+}
+"#;
+  assert!(has_rule(bad_wait_st, "tcgen05-sync-hazard"));
+
+  let missing_wait_st = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry missing_st_wait(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .b32 %r<8>;
+  tcgen05.st.sync.aligned.32x32b.x4.b32 [%r2], {%r4, %r5, %r6, %r7};
+  ret;
+}
+"#;
+  assert!(has_rule(missing_wait_st, "tcgen05-sync-hazard"));
+
+  // 3. FlashAttention pre-loop awaited Q load must NOT hide an unpipelined KV loop,
+  //    while a depth-1 prologue prefetch loop MUST satisfy unpipelined-tma-loop.
+  let fa_bad_kv = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry fa_bad_kv(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<12>;
+  .reg .b64 %rd<4>;
+  cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r1], [%rd0, {%r2, %r3}], [%r4];
+$L__wq:
+  mbarrier.try_wait.parity.shared::cta.b64 %p0, [%r4], 0;
+  @!%p0 bra $L__wq;
+  mov.u32 %r0, 0;
+$L__kv:
+  cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r5], [%rd1, {%r2, %r3}], [%r6];
+$L__wk:
+  mbarrier.try_wait.parity.shared::cta.b64 %p1, [%r6], %r7;
+  @!%p1 bra $L__wk;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p2, %r0, 16;
+  @%p2 bra $L__kv;
+  ret;
+}
+"#;
+  assert!(has_rule(fa_bad_kv, "unpipelined-tma-loop"));
+
+  let prologue_loop_ok = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry prologue_loop_tma(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<12>;
+  .reg .b64 %rd<4>;
+  mov.u32 %r0, 0;
+$L__pro:
+  cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r1], [%rd0, {%r2, %r3}], [%r4];
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 3;
+  @%p0 bra $L__pro;
+  mov.u32 %r0, 0;
+$L__main:
+$L__w:
+  mbarrier.try_wait.parity.shared::cta.b64 %p1, [%r4], %r7;
+  @!%p1 bra $L__w;
+  cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r1], [%rd0, {%r2, %r3}], [%r4];
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p2, %r0, 32;
+  @%p2 bra $L__main;
+  ret;
+}
+"#;
+  assert!(!has_rule(prologue_loop_ok, "unpipelined-tma-loop"));
+
+  // 4. .minnctapersm overflow and invalid setmaxnreg.inc > 255 caught by register-pressure-cliff.
+  let bad_minncta = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry bad_occ(.param .u64 p) .reqntid 256, 1, 1 .minnctapersm 2 .maxnreg 160 {
+  ret;
+}
+"#;
+  assert!(has_rule(bad_minncta, "register-pressure-cliff"));
+
+  let bad_setmaxnreg = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry bad_setreg(.param .u64 p) .reqntid 256, 1, 1 {
+  setmaxnreg.inc.sync.aligned.u32 264;
+  ret;
+}
+"#;
+  assert!(has_rule(bad_setmaxnreg, "register-pressure-cliff"));
+
+  // 5. TOML custom rule validation catches empty arrays, dotted opcode, empty operand_contains, quoted ints, unknown escapes.
+  for bad_toml in [
+    "[[rule]]\nid = \"e\"\nopcode = []\nmin_loop_depth = 1\nwhy = \"w\"\n",
+    "[[rule]]\nid = \"d\"\nopcode = \"wgmma.mma_async\"\nwhy = \"w\"\n",
+    "[[rule]]\nid = \"m\"\nmods_all = [\".f32\"]\nwhy = \"w\"\n",
+    "[[rule]]\nid = \"o\"\noperand_contains = \"\"\nwhy = \"w\"\n",
+    "[[rule]]\nid = \"q\"\nopcode = \"ld\"\nmin_sm = \"90\"\nwhy = \"w\"\n",
+    "[[rule]]\nid = \"u\"\nopcode = \"ld\"\nwhy = \"bad\\xescape\"\n",
+  ] {
+    assert!(parse_rule_file(bad_toml).is_err(), "expected schema error for:\n{bad_toml}");
+  }
+
+  // 6. Named constant CTA `bar.sync 1, 128` is caught, while dynamic warpgroup `bar.sync %r_wg, 128` is not.
+  let named_bars = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry named_bar(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  mov.u32 %r0, 0;
+$L__b:
+  bar.sync 1, 128;
+  ld.shared.v4.b32 {%r1, %r2, %r3, %r0}, [%r1];
+  bar.sync 2, 128;
+  st.shared.v4.b32 [%r1], {%r1, %r2, %r3, %r0};
+  bar.sync 3, 128;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 8;
+  @%p0 bra $L__b;
+  ret;
+}
+"#;
+  assert!(has_rule(named_bars, "excessive-bar-sync"));
+}

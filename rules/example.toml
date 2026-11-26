@@ -6,7 +6,7 @@
 # profile = "default"
 # allow = ["missing-launch-bounds"]
 # enable = ["legacy-mma-on-hopper-plus"]
-# reject = ["narrow-gmem-in-loop"]
+# reject = ["missing-launch-bounds"]
 
 [[rule]]
 id = "no-f16-cvt-flood-in-loop"

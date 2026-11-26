@@ -30,27 +30,40 @@ class PtxPerfError(RuntimeError):
 
 def _as_str_tuple(val: str | os.PathLike[str] | Sequence[str | os.PathLike[str]]) -> tuple[str, ...]:
   if isinstance(val, (str, os.PathLike)):
-    return (str(val),)
-  return tuple(str(x) for x in val)
+    s = str(val).strip()
+    return (s,) if s else ()
+  return tuple(s for x in val if (s := str(x).strip()))
+
+
+def _resolve_repo_path(raw: str) -> pathlib.Path:
+  p = pathlib.Path(raw).expanduser()
+  return p if p.is_absolute() else (_REPO_ROOT / p)
 
 
 def _cargo_config_target_dir() -> pathlib.Path | None:
   cfg = _REPO_ROOT / ".cargo" / "config.toml"
   if not cfg.is_file():
     return None
-  m = re.search(r'^\s*target-dir\s*=\s*"([^"]+)"', cfg.read_text(encoding="utf-8"), re.MULTILINE)
-  return pathlib.Path(m.group(1)) if m else None
+  try:
+    import tomllib
+
+    data = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    td = data.get("build", {}).get("target-dir")
+    return _resolve_repo_path(td) if isinstance(td, str) and td else None
+  except Exception:
+    m = re.search(r"""^\s*target-dir\s*=\s*["']([^"']+)["']""", cfg.read_text(encoding="utf-8"), re.MULTILINE)
+    return _resolve_repo_path(m.group(1)) if m else None
 
 
 def find_binary(build_if_missing: bool = False) -> pathlib.Path:
   if env_bin := os.environ.get("PTX_VET_BIN"):
-    p = pathlib.Path(env_bin)
+    p = pathlib.Path(env_bin).expanduser()
     if not p.is_file():
       raise FileNotFoundError(f"PTX_VET_BIN points to missing file: {env_bin}")
     return p
   cfg_dir = _cargo_config_target_dir()
   target_dirs = [
-    *([pathlib.Path(d)] if (d := os.environ.get("CARGO_TARGET_DIR")) else []),
+    *([pathlib.Path(d).expanduser()] if (d := os.environ.get("CARGO_TARGET_DIR")) else []),
     *([cfg_dir] if cfg_dir is not None else []),
     pathlib.Path.home() / ".cache" / "cargo-target" / "ptx-vet",
     _REPO_ROOT / "target",
@@ -99,8 +112,10 @@ def vet_ptx(
   deny_warnings: bool = False,
   raise_on_reject: bool = True,
   build_if_missing: bool = False,
+  _binary: pathlib.Path | None = None,
 ) -> dict[str, Any]:
-  cmd = [str(find_binary(build_if_missing=build_if_missing)), "--json"]
+  binary = _binary if _binary is not None else find_binary(build_if_missing=build_if_missing)
+  cmd = [str(binary), "--json"]
   if arch:
     cmd += ["--arch", arch]
   if profile:
@@ -135,11 +150,15 @@ def vet_file(path: str | os.PathLike[str], **kwargs: Any) -> dict[str, Any]:
   return vet_ptx(pathlib.Path(path).read_text(encoding="utf-8", errors="replace"), **kwargs)
 
 
-def dump_mgpu_ptx(fn: Callable[..., Any], *example_args: Any, **example_kwargs: Any) -> dict[str, str]:
+def dump_mgpu_ptx(fn: Callable[..., Any], /, *example_args: Any, **example_kwargs: Any) -> dict[str, str]:
   """Compile a JAX Mosaic GPU Pallas callable and capture all emitted .ptx files."""
+  import contextlib
+
   import jax
 
-  with _DUMP_LOCK, tempfile.TemporaryDirectory(prefix="ptx_vet_mgpu_") as tmpdir:
+  cache_cm = getattr(jax, "enable_compilation_cache", None)
+  cache_ctx = cache_cm(False) if callable(cache_cm) else contextlib.nullcontext()
+  with _DUMP_LOCK, cache_ctx, tempfile.TemporaryDirectory(prefix="ptx_vet_mgpu_") as tmpdir:
     prev_to, prev_ptx = os.environ.get("MOSAIC_GPU_DUMP_TO"), os.environ.get("MOSAIC_GPU_DUMP_PTX")
     os.environ["MOSAIC_GPU_DUMP_TO"] = tmpdir
     os.environ["MOSAIC_GPU_DUMP_PTX"] = "1"
@@ -163,6 +182,7 @@ def dump_mgpu_ptx(fn: Callable[..., Any], *example_args: Any, **example_kwargs: 
 
 def vet_mgpu_kernel(
   fn: Callable[..., Any],
+  /,
   *example_args: Any,
   arch: str | None = None,
   profile: str | None = None,
@@ -177,6 +197,7 @@ def vet_mgpu_kernel(
   example_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
   """Compile a JAX Mosaic GPU kernel, extract its PTX, and run ptx-vet on every module."""
+  binary = find_binary(build_if_missing=build_if_missing)
   dumped = dump_mgpu_ptx(fn, *example_args, **(example_kwargs or {}))
   if not dumped:
     raise RuntimeError("No .ptx files were emitted by Mosaic GPU compilation")
@@ -192,7 +213,7 @@ def vet_mgpu_kernel(
       check_funcs=check_funcs,
       deny_warnings=deny_warnings,
       raise_on_reject=False,
-      build_if_missing=build_if_missing,
+      _binary=binary,
     )
     for name, src in dumped.items()
   }

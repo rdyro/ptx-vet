@@ -59,6 +59,9 @@ impl VetOptions {
 }
 
 pub fn vet_ptx(src: &str, opts: &VetOptions) -> Result<VetReport, ParseError> {
+  if let Err(message) = opts.validate_custom_rules() {
+    return Err(ParseError { line: 0, message });
+  }
   let mut rules = default_rules();
   for custom in &opts.custom_rules {
     rules.push(Box::new(custom.clone()));
@@ -76,10 +79,12 @@ pub fn vet_ptx_with_rules(
   let ctx = ArchContext { arch };
 
   let mut findings: Vec<Finding> = Vec::new();
+  let mut checked_kernels = 0usize;
   for kernel in &module.kernels {
     if !kernel.is_entry && !opts.check_device_funcs {
       continue;
     }
+    checked_kernels += 1;
     for rule in rules {
       let id = rule.id();
       if ctx.arch.sm < rule.min_sm() {
@@ -122,7 +127,13 @@ pub fn vet_ptx_with_rules(
     .or_else(|| module.target.map(ToString::to_string))
     .unwrap_or_else(|| arch.label());
 
-  Ok(VetReport::from_module(&module, target_label, arch.gen().as_str().to_string(), findings))
+  Ok(VetReport::from_module(
+    &module,
+    target_label,
+    arch.gen().as_str().to_string(),
+    checked_kernels,
+    findings,
+  ))
 }
 
 pub struct RuleMeta {
@@ -149,7 +160,7 @@ pub fn all_rule_metadata(extra: &[CustomRuleSpec]) -> Vec<RuleMeta> {
       id: r.id.clone(),
       severity: r.severity,
       tier: r.tier,
-      min_sm: r.min_sm.unwrap_or(0),
+      min_sm: r.effective_min_sm(),
       summary: r.summary.clone(),
     });
   }

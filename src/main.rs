@@ -5,6 +5,7 @@ use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
 
 use ptx_vet::ir::Arch;
+use ptx_vet::report::json_escape;
 use ptx_vet::rules::custom::parse_rule_file;
 use ptx_vet::rules::{Profile, Severity};
 use ptx_vet::{all_rule_metadata, vet_ptx, VetOptions};
@@ -30,9 +31,9 @@ fn print_usage() {
   );
 }
 
-fn split_flag_value<'a>(args: &'a [String], i: &mut usize) -> Option<(&'a str, Option<&'a str>)> {
-  let arg = args.get(*i)?.as_str();
-  if arg.starts_with("--") {
+fn split_flag_value(args: &[String], i: usize) -> Option<(&str, Option<&str>)> {
+  let arg = args.get(i)?.as_str();
+  if arg.starts_with("--") && arg != "--" {
     if let Some((flag, val)) = arg.split_once('=') {
       return Some((flag, Some(val)));
     }
@@ -56,22 +57,10 @@ fn take_value<'a>(
   })
 }
 
-fn json_escape(v: &str) -> String {
-  let mut out = String::with_capacity(v.len() + 2);
-  out.push('"');
-  for ch in v.chars() {
-    match ch {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-      c => out.push(c),
-    }
-  }
-  out.push('"');
-  out
+enum CliRuleOp {
+  Allow(String),
+  Enable(String),
+  Only(String),
 }
 
 fn main() -> ExitCode {
@@ -81,15 +70,28 @@ fn main() -> ExitCode {
   let mut json_out = false;
   let mut deny_warnings = false;
   let mut list_rules = false;
-  let mut no_color = !io::stdout().is_terminal();
+  let mut no_color = !io::stdout().is_terminal() || env::var_os("NO_COLOR").is_some();
 
   let mut cli_profile: Option<Profile> = None;
-  let mut cli_allow: Vec<String> = Vec::new();
-  let mut cli_enable: Vec<String> = Vec::new();
-  let mut cli_only: Vec<String> = Vec::new();
+  let mut cli_rule_ops: Vec<CliRuleOp> = Vec::new();
+  let mut saw_cli_only = false;
+  let mut end_of_opts = false;
 
   let mut i = 0;
-  while let Some((flag, inline_val)) = split_flag_value(&args, &mut i) {
+  while i < args.len() {
+    if end_of_opts {
+      let path = args[i].as_str();
+      if input_path.is_some() {
+        eprintln!("error: expected a single input path, got extra '{path}'");
+        return ExitCode::from(2);
+      }
+      input_path = Some(path.to_string());
+      i += 1;
+      continue;
+    }
+    let Some((flag, inline_val)) = split_flag_value(&args, i) else {
+      break;
+    };
     let reject_val = |flag: &str, v: Option<&str>| -> Result<(), ExitCode> {
       if let Some(val) = v {
         eprintln!("error: flag '{flag}' does not take a value (got '={val}')");
@@ -98,15 +100,17 @@ fn main() -> ExitCode {
       Ok(())
     };
     let parse_id_list = |flag: &str, val: &str| -> Result<Vec<String>, ExitCode> {
-      let ids: Vec<String> =
-        val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
-      if ids.is_empty() {
-        eprintln!("error: {flag} requires at least one non-empty rule ID");
+      let raw: Vec<&str> = val.split(',').map(str::trim).collect();
+      if raw.is_empty() || raw.iter().any(|s| s.is_empty()) {
+        eprintln!("error: {flag} requires non-empty comma-separated rule IDs");
         return Err(ExitCode::from(2));
       }
-      Ok(ids)
+      Ok(raw.into_iter().map(ToString::to_string).collect())
     };
     match flag {
+      "--" => {
+        end_of_opts = true;
+      }
       "-h" | "--help" => {
         if let Err(code) = reject_val(flag, inline_val) {
           return code;
@@ -196,7 +200,7 @@ fn main() -> ExitCode {
           Err(code) => return code,
         };
         match parse_id_list("--allow", val) {
-          Ok(ids) => cli_allow.extend(ids),
+          Ok(ids) => cli_rule_ops.extend(ids.into_iter().map(CliRuleOp::Allow)),
           Err(code) => return code,
         }
       }
@@ -206,7 +210,7 @@ fn main() -> ExitCode {
           Err(code) => return code,
         };
         match parse_id_list("--enable", val) {
-          Ok(ids) => cli_enable.extend(ids),
+          Ok(ids) => cli_rule_ops.extend(ids.into_iter().map(CliRuleOp::Enable)),
           Err(code) => return code,
         }
       }
@@ -215,8 +219,9 @@ fn main() -> ExitCode {
           Ok(v) => v,
           Err(code) => return code,
         };
+        saw_cli_only = true;
         match parse_id_list("--only", val) {
-          Ok(ids) => cli_only.extend(ids),
+          Ok(ids) => cli_rule_ops.extend(ids.into_iter().map(CliRuleOp::Only)),
           Err(code) => return code,
         }
       }
@@ -236,21 +241,30 @@ fn main() -> ExitCode {
     i += 1;
   }
 
-  // CLI flags always take precedence over [config] from --rules files.
+  // CLI flags always take precedence over [config] from --rules files, applied left-to-right.
   if let Some(p) = cli_profile {
     opts.profile = p;
   }
-  for id in cli_enable {
-    opts.allow_rules.remove(&id);
-    opts.enable_rules.insert(id);
+  for op in cli_rule_ops {
+    match op {
+      CliRuleOp::Allow(id) => {
+        opts.enable_rules.remove(&id);
+        opts.only_rules.remove(&id);
+        opts.allow_rules.insert(id);
+      }
+      CliRuleOp::Enable(id) => {
+        opts.allow_rules.remove(&id);
+        opts.enable_rules.insert(id);
+      }
+      CliRuleOp::Only(id) => {
+        opts.allow_rules.remove(&id);
+        opts.only_rules.insert(id);
+      }
+    }
   }
-  for id in cli_only {
-    opts.allow_rules.remove(&id);
-    opts.only_rules.insert(id);
-  }
-  for id in cli_allow {
-    opts.enable_rules.remove(&id);
-    opts.allow_rules.insert(id);
+  if saw_cli_only && opts.only_rules.is_empty() {
+    eprintln!("error: --only rule set is empty after applying --allow (0 rules would run)");
+    return ExitCode::from(2);
   }
 
   if let Err(msg) = opts.validate_custom_rules() {
@@ -258,7 +272,12 @@ fn main() -> ExitCode {
     return ExitCode::from(2);
   }
 
-  let metas = all_rule_metadata(&opts.custom_rules);
+  let mut metas = all_rule_metadata(&opts.custom_rules);
+  for m in &mut metas {
+    if let Some(&sev) = opts.severity_overrides.get(&m.id) {
+      m.severity = sev;
+    }
+  }
   let valid_rules: BTreeSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
   if let Some(unknown) = opts
     .allow_rules

@@ -100,7 +100,7 @@ fn subtle_single_defect_ptx_examples_match_exact_rule_and_severity() {
     );
     assert_eq!(report.findings[0].rule_id, *expected_rule, "{file}: wrong rule");
     assert_eq!(report.findings[0].severity, Severity::Warn, "{file}: expected Warn");
-    assert!(!report.is_rejected(false), "{file}: should not reject without --strict-warnings");
-    assert!(report.is_rejected(true), "{file}: should reject under --strict-warnings");
+    assert!(!report.is_rejected(false), "{file}: should not reject without --deny-warnings");
+    assert!(report.is_rejected(true), "{file}: should reject under --deny-warnings");
   }
 }

@@ -43,11 +43,17 @@ def check_case(
   warns = sum(rep["warn_count"] for rep in reports.values())
   peak_live = max((k["max_live_32bit_regs"] for rep in reports.values() for k in rep["kernels"]), default=0)
   found_ids = {f["rule_id"] for f in all_findings}
+  rejected_ids = {f["rule_id"] for f in all_findings if f["severity"] == "reject"}
   tags = [
     f"{f['severity'].upper()}:{f['rule_id']}(L{f['line']},d={f['loop_depth']},x{f['count']})"
     for f in all_findings
   ]
-  ok = (rejected == expect_rejected) and all(r in found_ids for r in expect_rules)
+  if expect_rejected:
+    ok = rejected and all(r in rejected_ids for r in expect_rules)
+  elif expect_rules:
+    ok = (not rejected) and all(r in found_ids for r in expect_rules)
+  else:
+    ok = (not rejected) and warns == 0
   status = "OK  " if ok else "FAIL"
   verdict = "REJECT" if rejected else ("WARN" if warns else "PASS")
   print(f"[{status}] [{verdict:6s}] {label:50s} | live={peak_live:3d} | {', '.join(tags) or 'clean'}")
@@ -368,7 +374,7 @@ def main() -> int:
 
     lax.fori_loop(0, 8, step, None)
 
-  def make_fma_accum():
+  def make_fma_accum(high_reuse: bool = True):
     def k(ag, bg, og, sa, sb, bars):
       plgpu.copy_gmem_to_smem(ag.at[pl.ds(0, 64), :], sa.at[0], bars.at[0])
       plgpu.copy_gmem_to_smem(bg.at[pl.ds(0, 64), :], sb.at[0], bars.at[0])
@@ -382,7 +388,14 @@ def main() -> int:
           plgpu.copy_gmem_to_smem(bg.at[pl.ds((i + 1) * 64, 64), :], sb.at[nxt], bars.at[nxt])
 
         plgpu.barrier_wait(bars.at[cur])
-        return acc + sa.at[cur][...] * sb.at[cur][...]
+        a = sa.at[cur][...]
+        b = sb.at[cur][...]
+        if not high_reuse:
+          # Bandwidth-bound 1D elementwise sum-of-squares (intensity <= 1 FMA/load; cannot use TC).
+          return acc + a * a
+        # Matrix-like high reuse (> 2 FMAs/load) done on FP32 cores instead of Tensor Cores.
+        a2, b2 = a + jnp.float32(1.0), b + jnp.float32(1.0)
+        return acc + a * b + a * b2 + a2 * b + a2 * b2
 
       og[...] = lax.fori_loop(0, 8, step, jnp.zeros((64, 64), jnp.float32))
 
@@ -482,11 +495,17 @@ def main() -> int:
       expect_rejected=False,
     ),
     check_case(
-      "PASS 12: 2-stage TMA FMA accum (scientific)",
-      make_fma_accum(),
+      "PASS 12: 2-stage TMA high-reuse FMA (scientific)",
+      make_fma_accum(True),
       (x512, x512),
       expect_rejected=False,
       profile="scientific",
+    ),
+    check_case(
+      "PASS 13: 1D bandwidth-bound RMSNorm FMA loop",
+      make_fma_accum(False),
+      (x512, x512),
+      expect_rejected=False,
     ),
     check_case(
       "WARN 2: inline_mgpu div.approx.f32 (missing .ftz)",
@@ -511,8 +530,8 @@ def main() -> int:
       expect_rules=("unpipelined-tma-loop",),
     ),
     check_case(
-      "FAIL 3: 2-stage TMA FMA accum (missed TC)",
-      make_fma_accum(),
+      "FAIL 3: 2-stage TMA high-reuse FMA (missed TC)",
+      make_fma_accum(True),
       (x512, x512),
       expect_rejected=True,
       expect_rules=("f32-fma-loop-missed-tc",),
