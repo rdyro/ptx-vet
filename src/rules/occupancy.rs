@@ -40,8 +40,8 @@ impl Rule for RegisterPressureCliffRule {
       }
     }
 
-    // Initial launch allocation `threads * maxnreg` must fit in the 65,536-register SM file
-    // even if `setmaxnreg` runs later inside the kernel.
+    // Initial launch allocation `threads * maxnreg` (and `* minnctapersm` when specified) must fit
+    // in the 65,536-register SM file even if `setmaxnreg` runs later inside the kernel.
     if let (Some(threads), Some(maxnreg)) = (kernel.directives.threads_per_cta(), kernel.directives.maxnreg) {
       let cta_regs = u64::from(threads).saturating_mul(u64::from(maxnreg));
       if cta_regs > 65_536 {
@@ -59,6 +59,49 @@ impl Rule for RegisterPressureCliffRule {
           ),
           mgpu_fix: "Lower .maxnreg or CTA thread count so initial launch registers/CTA <= 65,536 (before setmaxnreg redistribution).".into(),
         }];
+      }
+      if let Some(min_ctas) = kernel.directives.minnctapersm {
+        let sm_regs = cta_regs.saturating_mul(u64::from(min_ctas));
+        if sm_regs > 65_536 {
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: kernel.line,
+            loop_depth: 0,
+            instruction: format!(".maxnreg {} .minnctapersm {} ({} threads/CTA)", maxnreg, min_ctas, threads),
+            count: 1,
+            why_slow: format!(
+              "{} threads x {} regs x {} CTAs/SM = {} registers exceeds the 65,536-register SM file, forcing spills or launch failure.",
+              threads, maxnreg, min_ctas, sm_regs
+            ),
+            mgpu_fix: "Lower .maxnreg, .minnctapersm, or CTA thread count so threads * maxnreg * minnctapersm <= 65,536.".into(),
+          }];
+        }
+      }
+    }
+
+    // Validate `setmaxnreg.inc` immediate limits (PTX requires multiple of 8 and <= 255).
+    for inst in &kernel.instructions {
+      if inst.opcode == "setmaxnreg" && inst.has_mod("inc") {
+        if let Some(n) = inst.operands.first().and_then(|o| o.as_i64()) {
+          if !(1..=255).contains(&n) || n % 8 != 0 {
+            return vec![Finding {
+              rule_id: self.id().into(),
+              severity: Severity::Reject,
+              kernel: kernel.name.to_string(),
+              line: inst.line,
+              loop_depth: inst.loop_depth,
+              instruction: inst.format_short(),
+              count: 1,
+              why_slow: format!(
+                "setmaxnreg.inc {} violates PTX hardware bounds (must be a multiple of 8 in 24..=255).",
+                n
+              ),
+              mgpu_fix: "Pass a valid multiple-of-8 register budget <= 255 to plgpu.set_max_registers.".into(),
+            }];
+          }
+        }
       }
     }
 
@@ -189,13 +232,19 @@ impl Rule for MissingWarpSpecializationRule {
   fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
     if !ctx.arch.has_setmaxnreg()
       || !kernel.is_entry
-      || !kernel.caps.has_tma
+      || !kernel.caps.has_tma_gmem_to_smem
       || !kernel.caps.has_any_tensor_core()
       || kernel.caps.has_setmaxnreg
     {
       return Vec::new();
     }
     let threads = kernel.directives.threads_per_cta().unwrap_or(0);
+    // Low-register Blackwell tcgen05/TMEM kernels fit comfortably in the SM register file without setmaxnreg.
+    if kernel.caps.has_tcgen05
+      && u64::from(threads).saturating_mul(u64::from(kernel.max_live_32bit_regs)) <= 49_152
+    {
+      return Vec::new();
+    }
     if threads >= 256 {
       return vec![Finding {
         rule_id: self.id().into(),

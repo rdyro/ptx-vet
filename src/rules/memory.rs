@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::cfg::strip_vec_lane;
 use crate::ir::{Instruction, KernelIr, StateSpace};
-use crate::rules::pipeline::{has_nested_compute_loop, is_mbarrier_spin_loop};
+use crate::rules::pipeline::{has_nested_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop};
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct LocalMemSpillRule;
@@ -82,38 +82,57 @@ impl Rule for NarrowSmemStoreRule {
         && !i.has_mod("async")
         && !i.has_mod("bulk")
         && !i.has_mod("release")
+        && !i.has_mod("relaxed")
         && !i.has_mod("volatile")
         && i.transfer_bits() <= 32
     };
 
     let loop_threshold = if kernel.caps.has_stmatrix { 4 } else { 2 };
-    let in_loop: Vec<&Instruction<'_>> =
-      kernel.instructions.iter().filter(|i| i.loop_depth >= 1 && is_narrow(i)).collect();
-    if in_loop.len() >= loop_threshold {
-      let first = in_loop[0];
-      let target_hint = if ctx.arch.has_stmatrix() {
-        "stmatrix.sync.aligned or st.shared.v4.b32"
-      } else {
-        "st.shared.v4.b32 / st.shared.v2.b32"
-      };
-      return vec![Finding {
-        rule_id: self.id().into(),
-        severity: Severity::Reject,
-        kernel: kernel.name.to_string(),
-        line: first.line,
-        loop_depth: first.loop_depth,
-        instruction: first.format_short(),
-        count: in_loop.len(),
-        why_slow: format!(
-          "Narrow {}-bit shared-memory store inside loop wastes 4x LSU issue slots and frequently triggers SMEM bank conflicts instead of {}.",
-          first.transfer_bits(), target_hint
-        ),
-        mgpu_fix: "Attach plgpu.TilingTransform + plgpu.SwizzleTransform to the SMEM ref and match producer register fragment layout so Mosaic lowers to stmatrix or 128-bit st.shared.v4.".into(),
-      }];
+    let target_hint = if ctx.arch.has_stmatrix() {
+      "stmatrix.sync.aligned or st.shared.v4.b32"
+    } else {
+      "st.shared.v4.b32 / st.shared.v2.b32"
+    };
+
+    for lp in &kernel.loops {
+      if is_mbarrier_spin_loop(kernel, lp) {
+        continue;
+      }
+      let is_outer = has_nested_compute_loop(kernel, lp);
+      let mut unpred_narrow: Vec<&Instruction<'_>> = Vec::new();
+      for &bid in &lp.body {
+        if kernel.blocks[bid].loop_depth != lp.depth {
+          continue;
+        }
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if is_narrow(&inst) && inst.predicate.is_none() {
+            unpred_narrow.push(inst);
+          }
+        }
+      }
+      let thresh = if is_outer { 4 } else { loop_threshold };
+      if unpred_narrow.len() >= thresh {
+        let first = unpred_narrow[0];
+        return vec![Finding {
+          rule_id: self.id().into(),
+          severity: if is_outer { Severity::Warn } else { Severity::Reject },
+          kernel: kernel.name.to_string(),
+          line: first.line,
+          loop_depth: first.loop_depth,
+          instruction: first.format_short(),
+          count: unpred_narrow.len(),
+          why_slow: format!(
+            "Narrow {}-bit shared-memory store inside loop wastes 4x LSU issue slots and frequently triggers SMEM bank conflicts instead of {}.",
+            first.transfer_bits(), target_hint
+          ),
+          mgpu_fix: "Attach plgpu.TilingTransform + plgpu.SwizzleTransform to the SMEM ref and match producer register fragment layout so Mosaic lowers to stmatrix or 128-bit st.shared.v4.".into(),
+        }];
+      }
     }
 
     if !kernel.caps.has_stmatrix {
-      let unrolled: Vec<&Instruction<'_>> = kernel.instructions.iter().filter(is_narrow).collect();
+      let unrolled: Vec<&Instruction<'_>> =
+        kernel.instructions.iter().filter(|i| is_narrow(i) && i.predicate.is_none()).collect();
       if unrolled.len() >= 8 {
         let first = unrolled[0];
         return vec![Finding {
@@ -154,38 +173,90 @@ impl Rule for NarrowGmemInLoopRule {
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
     let is_excluded = |i: &Instruction<'_>| {
-      i.has_mod("acquire") || i.has_mod("release") || i.has_mod("volatile") || i.has_mod("bulk")
+      i.has_mod("acquire")
+        || i.has_mod("release")
+        || i.has_mod("relaxed")
+        || i.has_mod("volatile")
+        || i.has_mod("bulk")
     };
 
-    let scalar_loop: Vec<&Instruction<'_>> = kernel
-      .instructions
-      .iter()
-      .filter(|i| {
-        i.loop_depth >= 1
-          && matches!(i.opcode, "ld" | "st")
-          && i.state_space == StateSpace::Global
-          && i.transfer_bits() <= 32
-          && !is_excluded(i)
-      })
-      .collect();
+    let has_vec128_gmem_loop = kernel.instructions.iter().any(|i| {
+      i.loop_depth >= 1
+        && matches!(i.opcode, "ld" | "st")
+        && i.state_space == StateSpace::Global
+        && i.transfer_bits() >= 128
+        && !is_excluded(i)
+    });
 
-    if scalar_loop.len() >= 2
-      || (scalar_loop.len() == 1 && !kernel.caps.has_tma && !kernel.caps.has_cp_async)
-    {
-      let first = scalar_loop[0];
+    let mut best_warn: Option<(&Instruction<'_>, usize)> = None;
+    for lp in &kernel.loops {
+      if is_mbarrier_spin_loop(kernel, lp) {
+        continue;
+      }
+      let is_outer = has_nested_compute_loop(kernel, lp);
+      let mut scalar: Vec<&Instruction<'_>> = Vec::new();
+      for &bid in &lp.body {
+        if kernel.blocks[bid].loop_depth != lp.depth {
+          continue;
+        }
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if matches!(inst.opcode, "ld" | "st")
+            && inst.state_space == StateSpace::Global
+            && inst.transfer_bits() <= 32
+            && !is_excluded(inst)
+          {
+            scalar.push(inst);
+          }
+        }
+      }
+      if scalar.is_empty() {
+        continue;
+      }
+      if is_outer {
+        if scalar.len() >= 4 && best_warn.is_none() {
+          best_warn = Some((scalar[0], scalar.len()));
+        }
+        continue;
+      }
+      if has_vec128_gmem_loop && scalar.len() <= 2 {
+        if best_warn.is_none() {
+          best_warn = Some((scalar[0], scalar.len()));
+        }
+        continue;
+      }
+      if scalar.len() >= 2 || (scalar.len() == 1 && !kernel.caps.has_tma && !kernel.caps.has_cp_async) {
+        let first = scalar[0];
+        return vec![Finding {
+          rule_id: self.id().into(),
+          severity: Severity::Reject,
+          kernel: kernel.name.to_string(),
+          line: first.line,
+          loop_depth: first.loop_depth,
+          instruction: first.format_short(),
+          count: scalar.len(),
+          why_slow: format!(
+            "Unvectorized {}-bit global memory access inside loop multiplies LSU instruction issue by 4x and risks 32B sector waste if misaligned.",
+            first.transfer_bits()
+          ),
+          mgpu_fix: "Keep inner slice dimension contiguous and 16-byte aligned for ld/st.global.v4.b32, or stage tiles via plgpu.copy_gmem_to_smem (TMA).".into(),
+        }];
+      }
+    }
+
+    if let Some((first, count)) = best_warn {
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: Severity::Reject,
+        severity: Severity::Warn,
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,
         instruction: first.format_short(),
-        count: scalar_loop.len(),
+        count,
         why_slow: format!(
-          "Unvectorized {}-bit global memory access inside loop multiplies LSU instruction issue by 4x and risks 32B sector waste if misaligned.",
+          "Unvectorized {}-bit global memory access inside an outer or tail loop (kernel also has wide/nested loops).",
           first.transfer_bits()
         ),
-        mgpu_fix: "Keep inner slice dimension contiguous and 16-byte aligned for ld/st.global.v4.b32, or stage tiles via plgpu.copy_gmem_to_smem (TMA).".into(),
+        mgpu_fix: "Vectorize inner slices to 128-bit .v4.b32 where aligned, or ignore if this is a bounded scalar tail/metadata loop.".into(),
       }];
     }
 
@@ -277,7 +348,10 @@ impl Rule for ManualGmemToSmemRule {
           return;
         }
       }
-      if inst.predicate.is_none() && !(inst.opcode == "st" && inst.state_space == StateSpace::Shared) {
+      if inst.predicate.is_none()
+        && !(inst.opcode == "st" && inst.state_space == StateSpace::Shared)
+        && inst.opcode != "stmatrix"
+      {
         for r in inst.dst_regs() {
           tainted.remove(strip_vec_lane(r));
         }
@@ -286,7 +360,7 @@ impl Rule for ManualGmemToSmemRule {
 
     let nb = kernel.blocks.len();
     let mut out_states: Vec<HashSet<&str>> = vec![HashSet::new(); nb];
-    let max_iters = nb.max(16);
+    let max_iters = nb.saturating_mul(2).max(32);
     let mut changed = true;
     let mut iter = 0usize;
     while changed && iter < max_iters {
@@ -307,17 +381,19 @@ impl Rule for ManualGmemToSmemRule {
       }
     }
 
-    let mut hits: Vec<(usize, u32, String)> = Vec::new();
+    let mut hits: Vec<&Instruction<'_>> = Vec::new();
     for block in &kernel.blocks {
       let mut tainted: HashSet<&str> = HashSet::new();
       for &p in &block.preds {
         tainted.extend(out_states[p].iter().copied());
       }
       for inst in &kernel.instructions[block.inst_range.clone()] {
-        if inst.opcode == "st" && inst.state_space == StateSpace::Shared {
+        let is_smem_sink =
+          (inst.opcode == "st" && inst.state_space == StateSpace::Shared) || inst.opcode == "stmatrix";
+        if is_smem_sink {
           if let Some(val_op) = inst.operands.get(1) {
             if val_op.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))) {
-              hits.push((inst.line, inst.loop_depth, inst.format_short()));
+              hits.push(inst);
             }
           }
         } else {
@@ -326,9 +402,17 @@ impl Rule for ManualGmemToSmemRule {
       }
     }
 
-    let in_loop_hits: Vec<_> = hits.iter().filter(|h| h.1 >= 1).collect();
-    if !in_loop_hits.is_empty() || hits.len() >= 4 {
-      let first = in_loop_hits.first().copied().unwrap_or(&hits[0]);
+    let in_loop_hits: Vec<&Instruction<'_>> = hits.iter().copied().filter(|h| h.loop_depth >= 1).collect();
+    // Allow a single predicated narrow (<=64-bit) GMEM->SMEM broadcast (e.g. tile_id / seqlen)
+    // in an outer persistent loop when the kernel already uses TMA or cp.async for tiles.
+    let only_outer_scalar_broadcast = !in_loop_hits.is_empty()
+      && in_loop_hits.len() == 1
+      && (kernel.caps.has_tma || kernel.caps.has_cp_async)
+      && in_loop_hits[0].predicate.is_some()
+      && in_loop_hits[0].transfer_bits() <= 64
+      && is_in_outer_loop_only(kernel, in_loop_hits[0]);
+    if (!in_loop_hits.is_empty() && !only_outer_scalar_broadcast) || hits.len() >= 4 {
+      let first = in_loop_hits.first().copied().unwrap_or(hits[0]);
       let async_hw = if ctx.arch.has_tma() {
         "TMA (cp.async.bulk.tensor) or cp.async.cg.shared.global"
       } else {
@@ -338,9 +422,9 @@ impl Rule for ManualGmemToSmemRule {
         rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
-        line: first.0,
-        loop_depth: first.1,
-        instruction: first.2.clone(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
         count: if in_loop_hits.is_empty() { hits.len() } else { in_loop_hits.len() },
         why_slow: format!(
           "Manual ld.global -> reg -> st.shared staging routes tile bytes through the register file, doubling register pressure and preventing async overlap via {}.",
@@ -426,26 +510,42 @@ impl Rule for SerializingAtomicsRule {
     let is_mem_atomic = |i: &&Instruction<'_>| {
       i.loop_depth >= 1
         && matches!(i.opcode, "atom" | "red")
+        && !(i.opcode == "red" && i.has_mod("async"))
         && matches!(i.state_space, StateSpace::Global | StateSpace::Shared | StateSpace::Generic)
     };
     let bad: Vec<&Instruction<'_>> = kernel.instructions.iter().filter(is_mem_atomic).collect();
 
     if let Some(first) = bad.first() {
-      // Only downgrade predicated tile-scheduler atomics that sit strictly in an outer loop
-      // enclosing a real nested compute loop (never fooled by mbarrier spin-loops or sibling loops).
+      // Downgrade tile-scheduler atomics (predicated OR conditionally branched) and Split-K
+      // epilogue reductions that sit strictly in an outer loop enclosing a nested compute loop.
       let is_outer_scheduler = |inst: &&Instruction<'_>| {
-        if inst.predicate.is_none() {
-          return false;
-        }
         let enclosing = kernel
           .loops
           .iter()
           .filter(|lp| lp.body.contains(&inst.block_id) && !is_mbarrier_spin_loop(kernel, lp))
           .max_by_key(|lp| lp.depth);
-        enclosing.is_some_and(|lp| has_nested_compute_loop(kernel, lp))
+        let Some(lp) = enclosing else {
+          return false;
+        };
+        if !has_nested_compute_loop(kernel, lp) {
+          return false;
+        }
+        if inst.opcode == "red" || inst.predicate.is_some() {
+          return true;
+        }
+        // Branched leader-thread atomic (`if (tid == 0) atomicAdd(...)` lowered as conditional BB).
+        inst.block_id != lp.header
+          && kernel.blocks[inst.block_id]
+            .preds
+            .iter()
+            .any(|&p| lp.body.contains(&p) && kernel.blocks[p].succs.len() >= 2)
       };
       let all_relaxed_red = bad.iter().all(|i| {
-        i.opcode == "red" && !i.has_mod("acq_rel") && !i.has_mod("sys")
+        i.opcode == "red"
+          && !i.has_mod("acq_rel")
+          && !i.has_mod("release")
+          && !i.has_mod("acquire")
+          && !i.has_mod("sys")
       });
       let sev = if bad.iter().all(is_outer_scheduler) || (all_relaxed_red && bad.len() < 4) {
         Severity::Warn

@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use crate::ir::{DataType, GpuGen, Instruction, KernelIr, StateSpace};
+use crate::rules::pipeline::{has_nested_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop};
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct ScalarSmemForMmaRule;
@@ -27,50 +28,97 @@ impl Rule for ScalarSmemForMmaRule {
         && i.transfer_bits() <= 32
         && !i.has_mod("volatile")
         && !i.has_mod("acquire")
+        && !i.has_mod("relaxed")
     };
 
-    let uses_fast_feed = kernel.caps.has_ldmatrix || kernel.caps.has_wgmma || kernel.caps.has_tcgen05;
+    let has_wide_smem_ld = kernel
+      .instructions
+      .iter()
+      .any(|i| i.opcode == "ld" && i.state_space == StateSpace::Shared && i.transfer_bits() >= 128);
+    let uses_fast_feed =
+      kernel.caps.has_ldmatrix || kernel.caps.has_wgmma || kernel.caps.has_tcgen05 || has_wide_smem_ld;
 
-    let in_loop: Vec<&Instruction<'_>> =
-      kernel.instructions.iter().filter(|i| i.loop_depth >= 1 && is_narrow_smem_ld(i)).collect();
-    let in_loop_sub32: Vec<&Instruction<'_>> =
-      in_loop.iter().copied().filter(|i| i.transfer_bits() <= 16).collect();
+    // Evaluate per-loop so independent loops or persistent outer metadata loads do not sum globally.
+    for lp in &kernel.loops {
+      if is_mbarrier_spin_loop(kernel, lp) {
+        continue;
+      }
+      if uses_fast_feed && has_nested_compute_loop(kernel, lp) {
+        continue;
+      }
+      let mut lp_narrow: Vec<&Instruction<'_>> = Vec::new();
+      let mut lp_sub32: Vec<&Instruction<'_>> = Vec::new();
+      for &bid in &lp.body {
+        if kernel.blocks[bid].loop_depth != lp.depth {
+          continue;
+        }
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if is_narrow_smem_ld(&inst) {
+            lp_narrow.push(inst);
+            if inst.transfer_bits() <= 16 {
+              lp_sub32.push(inst);
+            }
+          }
+        }
+      }
+      let hits = if uses_fast_feed {
+        if lp_sub32.len() >= 4 {
+          Some(lp_sub32)
+        } else if lp_narrow.len() >= 6 {
+          Some(lp_narrow)
+        } else {
+          None
+        }
+      } else if lp_narrow.len() >= 2 {
+        Some(lp_narrow)
+      } else {
+        None
+      };
+      if let Some(hits) = hits {
+        let first = hits[0];
+        return vec![Finding {
+          rule_id: self.id().into(),
+          severity: Severity::Reject,
+          kernel: kernel.name.to_string(),
+          line: first.line,
+          loop_depth: first.loop_depth,
+          instruction: first.format_short(),
+          count: hits.len(),
+          why_slow: format!(
+            "Tensor Core kernel issues narrow {}-bit ld.shared loads instead of warp-cooperative ldmatrix.sync.aligned, WGMMA SMEM descriptors, or ld.shared.v4.b32, burning 4x-8x LSU slots and inviting bank conflicts.",
+            first.transfer_bits()
+          ),
+          mgpu_fix: "Add plgpu.TilingTransform + plgpu.SwizzleTransform to SMEM operand allocations so Mosaic feeds MMA directly via ldmatrix or swizzled SMEM descriptors.".into(),
+        }];
+      }
+    }
+
     let outside_loop: Vec<&Instruction<'_>> =
       kernel.instructions.iter().filter(|i| i.loop_depth == 0 && is_narrow_smem_ld(i)).collect();
-
-    let hits = if uses_fast_feed {
-      if in_loop_sub32.len() >= 2 {
-        in_loop_sub32
-      } else if in_loop.len() >= 6 {
-        in_loop
-      } else if outside_loop.len() >= 8 {
-        outside_loop
-      } else {
-        return Vec::new();
-      }
-    } else if in_loop.len() >= 2 {
-      in_loop
-    } else if outside_loop.len() >= 4 {
-      outside_loop
+    let outside_hit = if uses_fast_feed {
+      (outside_loop.len() >= 8).then_some(Severity::Warn)
     } else {
-      return Vec::new();
+      (outside_loop.len() >= 4).then_some(Severity::Reject)
     };
-
-    let first = hits[0];
-    vec![Finding {
-      rule_id: self.id().into(),
-      severity: Severity::Reject,
-      kernel: kernel.name.to_string(),
-      line: first.line,
-      loop_depth: first.loop_depth,
-      instruction: first.format_short(),
-      count: hits.len(),
-      why_slow: format!(
-        "Tensor Core kernel issues narrow {}-bit ld.shared loads instead of warp-cooperative ldmatrix.sync.aligned, WGMMA SMEM descriptors, or ld.shared.v4.b32, burning 4x-8x LSU slots and inviting bank conflicts.",
-        first.transfer_bits()
-      ),
-      mgpu_fix: "Add plgpu.TilingTransform + plgpu.SwizzleTransform to SMEM operand allocations so Mosaic feeds MMA directly via ldmatrix or swizzled SMEM descriptors.".into(),
-    }]
+    if let Some(sev) = outside_hit {
+      let first = outside_loop[0];
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: sev,
+        kernel: kernel.name.to_string(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
+        count: outside_loop.len(),
+        why_slow: format!(
+          "Tensor Core kernel issues {} narrow {}-bit ld.shared loads instead of warp-cooperative ldmatrix.sync.aligned, WGMMA SMEM descriptors, or ld.shared.v4.b32.",
+          outside_loop.len(),
+          first.transfer_bits()
+        ),
+        mgpu_fix: "Add plgpu.TilingTransform + plgpu.SwizzleTransform to SMEM operand allocations so Mosaic feeds MMA directly via ldmatrix or swizzled SMEM descriptors.".into(),
+      }];
+    }
+    Vec::new()
   }
 }
 
@@ -99,9 +147,8 @@ impl Rule for HotLoopLayoutRelayoutRule {
       })
       .collect();
 
-    if dynamic_shfl_idx.len() >= 2
-      || (!dynamic_shfl_idx.is_empty() && kernel.caps.has_any_tensor_core())
-    {
+    let has_inner_dynamic = dynamic_shfl_idx.iter().any(|i| !is_in_outer_loop_only(kernel, i));
+    if dynamic_shfl_idx.len() >= 2 || (has_inner_dynamic && kernel.caps.has_any_tensor_core()) {
       let first = dynamic_shfl_idx[0];
       return vec![Finding {
         rule_id: self.id().into(),
@@ -173,31 +220,37 @@ impl Rule for F32FmaLoopMissedTcRule {
       return Vec::new();
     }
 
-    let is_reg_reg_fp_fma = |inst: &Instruction<'_>| -> Option<usize> {
-      if inst.opcode != "fma" {
+    let is_reg_reg_fp_fma = |inst: &Instruction<'_>| -> Option<(usize, bool)> {
+      if !matches!(inst.opcode, "fma" | "mad") {
         return None;
       }
-      let weight = match inst.dtype {
-        Some(DataType::F32 | DataType::F16 | DataType::Bf16) => 1,
-        Some(DataType::F32x2 | DataType::F16x2 | DataType::Bf16x2) => 2,
+      let (weight, is_packed_16) = match inst.dtype {
+        Some(DataType::F32 | DataType::F16 | DataType::Bf16) => (1, false),
+        Some(DataType::F32x2) => (2, false),
+        Some(DataType::F16x2 | DataType::Bf16x2) => (2, true),
         _ => return None,
       };
       let mul_a_is_reg = inst.operands.get(1).is_some_and(|o| !o.regs().is_empty());
       let mul_b_is_reg = inst.operands.get(2).is_some_and(|o| !o.regs().is_empty());
-      if mul_a_is_reg && mul_b_is_reg { Some(weight) } else { None }
+      if mul_a_is_reg && mul_b_is_reg { Some((weight, is_packed_16)) } else { None }
     };
 
     for lp in &kernel.loops {
+      if is_mbarrier_spin_loop(kernel, lp) {
+        continue;
+      }
       // Pass 1: collect all FMA destinations and propagate across `mov` aliases (handles rotated blocks and phi-movs).
       let mut fma_defs: HashSet<&str> = HashSet::new();
       let mut loop_insts: Vec<&Instruction<'_>> = Vec::new();
+      let mut any_packed_16 = false;
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
         }
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           loop_insts.push(inst);
-          if is_reg_reg_fp_fma(inst).is_some() {
+          if let Some((_, packed16)) = is_reg_reg_fp_fma(inst) {
+            any_packed_16 |= packed16;
             for d in inst.dst_regs() {
               fma_defs.insert(d);
             }
@@ -219,15 +272,15 @@ impl Rule for F32FmaLoopMissedTcRule {
         }
       }
 
-      // Pass 2: count weighted FMAs, accumulating FMAs (addend is a register produced by an FMA/phi-mov), and loads.
+      // Pass 2: count weighted FMAs, accumulating FMAs (addend produced by an FMA/phi-mov), and loaded FP lanes.
       let mut first_fma: Option<&Instruction<'_>> = None;
       let mut fma_ops = 0usize;
       let mut accum_fmas = 0usize;
-      let mut load_elems_32b = 0usize;
+      let mut load_lanes = 0usize;
       let mut has_async_load = false;
 
       for inst in &loop_insts {
-        if let Some(weight) = is_reg_reg_fp_fma(inst) {
+        if let Some((weight, _)) = is_reg_reg_fp_fma(inst) {
           if first_fma.is_none() {
             first_fma = Some(inst);
           }
@@ -237,17 +290,20 @@ impl Rule for F32FmaLoopMissedTcRule {
             accum_fmas += weight;
           }
         } else if inst.opcode == "ld" && matches!(inst.state_space, StateSpace::Global | StateSpace::Shared) {
-          load_elems_32b += (inst.transfer_bits().div_ceil(32)) as usize;
+          let elem_bits = if any_packed_16 { 16u32 } else { 32u32 };
+          load_lanes += inst.transfer_bits().div_ceil(elem_bits) as usize;
         } else if inst.is_tma_gmem_to_smem() || inst.is_cp_async() {
           has_async_load = true;
         }
       }
 
-      // Require actual accumulation (`accum_fmas >= 1`) even for high_intensity so Horner polynomials
-      // (`fma %f2, %f1, %x, 0f...` with constant addends -> accum_fmas == 0) never false-trigger.
-      let high_intensity =
-        accum_fmas >= 1 && !(has_async_load && load_elems_32b == 0) && fma_ops > load_elems_32b * 2;
-      if (fma_ops >= 16 && accum_fmas >= 2) || (fma_ops >= 8 && (accum_fmas >= 4 || high_intensity)) {
+      // Require actual reuse (> 1 FMA per loaded element) so 1D bandwidth-bound RMSNorm / LayerNorm /
+      // dot-product / Hadamard loops (<= 1 FMA/element, cannot use Tensor Cores) never false-trigger.
+      let reuse_gt_one = if load_lanes > 0 { fma_ops > load_lanes } else { !has_async_load };
+      let high_intensity = accum_fmas >= 1 && reuse_gt_one && fma_ops > load_lanes.saturating_mul(2);
+      if reuse_gt_one
+        && ((fma_ops >= 16 && accum_fmas >= 2) || (fma_ops >= 8 && (accum_fmas >= 4 || high_intensity)))
+      {
         let first = first_fma.unwrap();
         return vec![Finding {
           rule_id: self.id().into(),
@@ -290,50 +346,136 @@ impl Rule for WgmmaSyncHazardRule {
       return Vec::new();
     }
 
-    let mut mma_idxs: Vec<usize> = Vec::new();
-    let mut fence_idxs: Vec<usize> = Vec::new();
-    let mut commit_idxs: Vec<usize> = Vec::new();
-    let mut wait_idxs: Vec<usize> = Vec::new();
-    for (idx, inst) in kernel.instructions.iter().enumerate() {
+    let mut mma_count = 0usize;
+    let mut fence_count = 0usize;
+    let mut commit_count = 0usize;
+    let mut wait_count = 0usize;
+    let mut first_mma: Option<&Instruction<'_>> = None;
+    for inst in &kernel.instructions {
       if inst.opcode != "wgmma" {
         continue;
       }
       if inst.has_mod("mma_async") {
-        mma_idxs.push(idx);
+        mma_count += 1;
+        if first_mma.is_none() {
+          first_mma = Some(inst);
+        }
       } else if inst.has_mod("fence") {
-        fence_idxs.push(idx);
+        fence_count += 1;
       } else if inst.has_mod("commit_group") {
-        commit_idxs.push(idx);
+        commit_count += 1;
       } else if inst.has_mod("wait_group") {
-        wait_idxs.push(idx);
+        wait_count += 1;
       }
     }
 
     let mut out = Vec::new();
-    let first_mma = &kernel.instructions[mma_idxs[0]];
-    let first_fence_idx = fence_idxs.first().copied();
-    let last_commit_idx = commit_idxs.last().copied();
-    let last_wait_idx = wait_idxs.last().copied();
-    let last_mma_idx = *mma_idxs.last().unwrap();
+    let Some(first_mma) = first_mma else {
+      return out;
+    };
 
-    let ordering_broken = first_fence_idx.is_none_or(|f| f > mma_idxs[0])
-      || last_commit_idx.is_none_or(|c| c < last_mma_idx)
-      || last_wait_idx.is_none_or(|w| w < last_commit_idx.unwrap_or(usize::MAX));
+    // CFG reachability check 1: can any wgmma.mma_async be reached from entry without a preceding wgmma.fence?
+    let mut unfenced_mma: Option<&Instruction<'_>> = None;
+    if !kernel.blocks.is_empty() {
+      let mut seen = BTreeSet::new();
+      let mut q = VecDeque::new();
+      seen.insert(0usize);
+      q.push_back(0usize);
+      while let Some(bid) = q.pop_front() {
+        let mut fenced = false;
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if inst.opcode == "wgmma" && inst.has_mod("fence") {
+            fenced = true;
+            break;
+          }
+          if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
+            unfenced_mma = Some(inst);
+            break;
+          }
+        }
+        if unfenced_mma.is_some() {
+          break;
+        }
+        if !fenced {
+          for &s in &kernel.blocks[bid].succs {
+            if seen.insert(s) {
+              q.push_back(s);
+            }
+          }
+        }
+      }
+    }
 
-    if ordering_broken {
+    // CFG forward dataflow check 2: track whether an uncommitted MMA or an in-flight committed group
+    // can reach a kernel exit (`ret`/`exit` or no successors) without `commit_group` + `wait_group 0`.
+    let nb = kernel.blocks.len();
+    let mut uncommitted_in = vec![false; nb];
+    let mut uncommitted_out = vec![false; nb];
+    let mut inflight_in = vec![false; nb];
+    let mut inflight_out = vec![false; nb];
+    let mut changed = true;
+    let mut iters = 0usize;
+    let max_iters = nb.saturating_mul(4).max(32);
+    while changed && iters < max_iters {
+      changed = false;
+      iters += 1;
+      for b in &kernel.blocks {
+        let mut unc = b.preds.iter().any(|&p| uncommitted_out[p]);
+        let mut inf = b.preds.iter().any(|&p| inflight_out[p]);
+        for inst in &kernel.instructions[b.inst_range.clone()] {
+          if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
+            unc = true;
+          } else if inst.opcode == "wgmma" && inst.has_mod("commit_group") {
+            if unc {
+              unc = false;
+              inf = true;
+            }
+          } else if inst.opcode == "wgmma"
+            && inst.has_mod("wait_group")
+            && inst.operands.first().and_then(|o| o.as_i64()) == Some(0)
+          {
+            inf = false;
+          }
+        }
+        if unc != uncommitted_out[b.id]
+          || inf != inflight_out[b.id]
+          || uncommitted_in[b.id] != b.preds.iter().any(|&p| uncommitted_out[p])
+          || inflight_in[b.id] != b.preds.iter().any(|&p| inflight_out[p])
+        {
+          uncommitted_in[b.id] = b.preds.iter().any(|&p| uncommitted_out[p]);
+          inflight_in[b.id] = b.preds.iter().any(|&p| inflight_out[p]);
+          uncommitted_out[b.id] = unc;
+          inflight_out[b.id] = inf;
+          changed = true;
+        }
+      }
+    }
+    let undrained_exit = kernel.blocks.iter().any(|b| {
+      let is_exit = b.succs.is_empty()
+        || b
+          .inst_range
+          .end
+          .checked_sub(1)
+          .filter(|&i| i >= b.inst_range.start)
+          .is_some_and(|i| matches!(kernel.instructions[i].opcode, "ret" | "exit"));
+      is_exit && (uncommitted_out[b.id] || inflight_out[b.id])
+    });
+
+    if unfenced_mma.is_some() || undrained_exit {
+      let offender = unfenced_mma.unwrap_or(first_mma);
       out.push(Finding {
         rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
-        line: first_mma.line,
-        loop_depth: first_mma.loop_depth,
-        instruction: first_mma.format_short(),
-        count: mma_idxs.len(),
+        line: offender.line,
+        loop_depth: offender.loop_depth,
+        instruction: offender.format_short(),
+        count: mma_count,
         why_slow: format!(
-          "wgmma.mma_async emitted with invalid/missing ordering ({} fence, {} commit_group, {} wait_group); every wgmma group requires a preceding fence and trailing commit_group + wait_group.",
-          fence_idxs.len(), commit_idxs.len(), wait_idxs.len()
+          "wgmma.mma_async has invalid/missing synchronization along a CFG path ({} fence, {} commit_group, {} wait_group); every wgmma group requires a preceding fence and trailing commit_group + wait_group 0 before exit.",
+          fence_count, commit_count, wait_count
         ),
-        mgpu_fix: "Bracket plgpu.wgmma with wgmma.fence before the async group and plgpu.wgmma_wait after commit_group.".into(),
+        mgpu_fix: "Bracket plgpu.wgmma with wgmma.fence before the async group and plgpu.wgmma_wait(0) after commit_group before reading results or returning.".into(),
       });
       return out;
     }
@@ -398,67 +540,86 @@ impl Rule for Tcgen05SyncHazardRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    if !kernel.caps.has_tcgen05 {
+    if !kernel.caps.has_tcgen05 && !kernel.caps.has_tcgen05_tmem {
       return Vec::new();
     }
+
+    // 1. Check tcgen05/tcgen06 MMA -> commit + mbarrier wait ordering.
     let mmas: Vec<&Instruction<'_>> = kernel
       .instructions
       .iter()
       .filter(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("mma"))
       .collect();
-    let commits: Vec<&Instruction<'_>> = kernel
-      .instructions
-      .iter()
-      .filter(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("commit"))
-      .collect();
-    let wait_bars: HashSet<String> = kernel
-      .instructions
-      .iter()
-      .filter(|i| i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait")))
-      .filter_map(Instruction::barrier_operand_key)
-      .collect();
-    let has_any_wait = kernel
-      .instructions
-      .iter()
-      .any(|i| i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait")));
+    if let Some(first_mma) = mmas.first() {
+      let commits: Vec<&Instruction<'_>> = kernel
+        .instructions
+        .iter()
+        .filter(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("commit"))
+        .collect();
+      let wait_bars: HashSet<String> = kernel
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait")))
+        .filter_map(Instruction::barrier_operand_key)
+        .collect();
+      let has_any_wait = kernel
+        .instructions
+        .iter()
+        .any(|i| i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait")));
 
-    let commit_bar_awaited = !commits.is_empty()
-      && has_any_wait
-      && commits.iter().any(|c| match c.barrier_operand_key() {
-        Some(b) => wait_bars.is_empty() || wait_bars.contains(&b),
+      // Verify via CFG reachability that an uncommitted MMA cannot reach kernel exit.
+      let mma_reaches_exit_uncommitted = reaches_exit_without(
+        kernel,
+        |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("mma"),
+        |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("commit"),
+      );
+
+      // In warp-specialized kernels (`setmaxnreg`), MMA and epilogue warps hold the mbarrier address
+      // in distinct SSA registers, so enforce exact barrier-name match only when non-warp-specialized
+      // or when using static symbol names.
+      let bar_matched = commits.iter().any(|c| match c.barrier_operand_key() {
+        Some(b) => {
+          let is_static_sym = !b.contains('%');
+          if kernel.caps.has_setmaxnreg && !is_static_sym {
+            true
+          } else {
+            wait_bars.is_empty() || wait_bars.contains(&b)
+          }
+        }
         None => true,
       });
 
-    if !commit_bar_awaited {
-      let first = mmas[0];
-      return vec![Finding {
-        rule_id: self.id().into(),
-        severity: Severity::Reject,
-        kernel: kernel.name.to_string(),
-        line: first.line,
-        loop_depth: first.loop_depth,
-        instruction: first.format_short(),
-        count: mmas.len(),
-        why_slow: format!(
-          "Async tcgen05/tcgen06 MMA emitted without matching commit ({}) and mbarrier wait on the commit barrier; TMEM accumulator reads will race with in-flight UMMA execution.",
-          commits.len()
-        ),
-        mgpu_fix: "Call plgpu.tcgen05_commit_arrive(bar) after plgpu.tcgen05_mma and plgpu.barrier_wait(bar) on the same barrier before reading TMEM.".into(),
-      }];
+      if mma_reaches_exit_uncommitted || commits.is_empty() || !has_any_wait || !bar_matched {
+        return vec![Finding {
+          rule_id: self.id().into(),
+          severity: Severity::Reject,
+          kernel: kernel.name.to_string(),
+          line: first_mma.line,
+          loop_depth: first_mma.loop_depth,
+          instruction: first_mma.format_short(),
+          count: mmas.len(),
+          why_slow: format!(
+            "Async tcgen05/tcgen06 MMA emitted without matching trailing commit ({}) and mbarrier wait; TMEM accumulator reads will race with in-flight UMMA execution.",
+            commits.len()
+          ),
+          mgpu_fix: "Call plgpu.tcgen05_commit_arrive(bar) after plgpu.tcgen05_mma and plgpu.barrier_wait(bar) before reading TMEM.".into(),
+        }];
+      }
     }
 
-    // Check that TMEM loads (`tcgen05.ld` / `tcgen06.ld`) are followed by `tcgen05.wait::ld`.
+    // 2. Check TMEM loads (`tcgen05.ld` / `tcgen06.ld`) are followed by exact `wait::ld`.
     let tmem_lds: Vec<&Instruction<'_>> = kernel
       .instructions
       .iter()
       .filter(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("ld"))
       .collect();
-    let has_wait_ld = kernel
-      .instructions
-      .iter()
-      .any(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("wait"));
     if let Some(first_ld) = tmem_lds.first() {
-      if !has_wait_ld {
+      let ld_missing_wait = reaches_exit_without(
+        kernel,
+        |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("ld"),
+        |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_exact_mod("wait::ld"),
+      );
+      if ld_missing_wait {
         return vec![Finding {
           rule_id: self.id().into(),
           severity: Severity::Reject,
@@ -467,13 +628,82 @@ impl Rule for Tcgen05SyncHazardRule {
           loop_depth: first_ld.loop_depth,
           instruction: first_ld.format_short(),
           count: tmem_lds.len(),
-          why_slow: "tcgen05.ld / tcgen06.ld emitted without tcgen05.wait::ld; reading destination registers before wait::ld is an async TMEM hazard.".into(),
+          why_slow: "tcgen05.ld / tcgen06.ld reaches exit without a subsequent tcgen05.wait::ld; reading destination registers before wait::ld is an async TMEM hazard.".into(),
           mgpu_fix: "Call plgpu.wait_load_tmem() after plgpu.async_load_tmem() before consuming TMEM register fragments.".into(),
+        }];
+      }
+    }
+
+    // 3. Check TMEM stores (`tcgen05.st` / `tcgen06.st`) are followed by exact `wait::st`.
+    let tmem_sts: Vec<&Instruction<'_>> = kernel
+      .instructions
+      .iter()
+      .filter(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("st"))
+      .collect();
+    if let Some(first_st) = tmem_sts.first() {
+      let st_missing_wait = reaches_exit_without(
+        kernel,
+        |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("st"),
+        |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_exact_mod("wait::st"),
+      );
+      if st_missing_wait {
+        return vec![Finding {
+          rule_id: self.id().into(),
+          severity: Severity::Reject,
+          kernel: kernel.name.to_string(),
+          line: first_st.line,
+          loop_depth: first_st.loop_depth,
+          instruction: first_st.format_short(),
+          count: tmem_sts.len(),
+          why_slow: "tcgen05.st / tcgen06.st reaches exit without a subsequent tcgen05.wait::st; reusing source registers or launching MMA before wait::st is an async TMEM hazard.".into(),
+          mgpu_fix: "Emit tcgen05.wait::st.sync.aligned after async TMEM stores before subsequent MMA or return.".into(),
         }];
       }
     }
     Vec::new()
   }
+}
+
+/// Forward CFG reachability: true if some `gen_fn` instruction can reach a kernel exit block
+/// without passing through a `kill_fn` instruction along that path.
+fn reaches_exit_without<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K) -> bool
+where
+  G: Fn(&Instruction<'a>) -> bool,
+  K: Fn(&Instruction<'a>) -> bool,
+{
+  let nb = kernel.blocks.len();
+  let mut pending_out = vec![false; nb];
+  let mut changed = true;
+  let mut iters = 0usize;
+  let max_iters = nb.saturating_mul(4).max(32);
+  while changed && iters < max_iters {
+    changed = false;
+    iters += 1;
+    for b in &kernel.blocks {
+      let mut pend = b.preds.iter().any(|&p| pending_out[p]);
+      for inst in &kernel.instructions[b.inst_range.clone()] {
+        if gen_fn(inst) {
+          pend = true;
+        } else if kill_fn(inst) {
+          pend = false;
+        }
+      }
+      if pend != pending_out[b.id] {
+        pending_out[b.id] = pend;
+        changed = true;
+      }
+    }
+  }
+  kernel.blocks.iter().any(|b| {
+    let is_exit = b.succs.is_empty()
+      || b
+        .inst_range
+        .end
+        .checked_sub(1)
+        .filter(|&i| i >= b.inst_range.start)
+        .is_some_and(|i| matches!(kernel.instructions[i].opcode, "ret" | "exit"));
+    is_exit && pending_out[b.id]
+  })
 }
 
 pub struct LegacyMmaOnHopperPlusRule;
@@ -504,11 +734,21 @@ impl Rule for LegacyMmaOnHopperPlusRule {
     if !kernel.caps.has_mma || kernel.caps.has_wgmma || kernel.caps.has_tcgen05 {
       return Vec::new();
     }
-    // Neither wgmma nor tcgen05 supports FP64, so exclude mma.sync...f64.
+    // Exclude MMA types unsupported by wgmma/tcgen05 (f64, s4, u4, and b1 on Blackwell DC/Rubin).
+    let is_blackwell_plus = matches!(ctx.arch.gen(), GpuGen::BlackwellDc | GpuGen::Rubin);
     let mmas: Vec<&Instruction<'_>> = kernel
       .instructions
       .iter()
-      .filter(|i| i.opcode == "mma" && !i.has_exact_mod("f64"))
+      .filter(|i| {
+        if i.opcode != "mma" {
+          return false;
+        }
+        let exempt = i.has_exact_mod("f64")
+          || i.has_exact_mod("s4")
+          || i.has_exact_mod("u4")
+          || (is_blackwell_plus && i.has_exact_mod("b1"));
+        !exempt
+      })
       .collect();
     if let Some(first) = mmas.first() {
       return vec![Finding {

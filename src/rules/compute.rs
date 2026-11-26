@@ -1,4 +1,5 @@
 use crate::ir::{DataType, Instruction, KernelIr};
+use crate::rules::pipeline::is_in_outer_loop_only;
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct AccidentalFp64Rule;
@@ -28,9 +29,10 @@ impl Rule for AccidentalFp64Rule {
       .collect();
 
     if let Some(first) = fp64_ops.first() {
+      let only_prologue_cvt = fp64_ops.iter().all(|i| i.opcode == "cvt" && i.loop_depth == 0);
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: Severity::Reject,
+        severity: if only_prologue_cvt { Severity::Warn } else { Severity::Reject },
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,
@@ -69,9 +71,10 @@ impl Rule for IntDivRemInLoopRule {
       .collect();
 
     if let Some(first) = bad.first() {
+      let all_outer = bad.iter().all(|i| is_in_outer_loop_only(kernel, i));
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: Severity::Reject,
+        severity: if all_outer { Severity::Warn } else { Severity::Reject },
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,
@@ -115,9 +118,10 @@ impl Rule for UnapproxFp32InLoopRule {
       .collect();
 
     if let Some(first) = exact.first() {
+      let all_outer = exact.iter().all(|i| is_in_outer_loop_only(kernel, i));
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: Severity::Reject,
+        severity: if all_outer { Severity::Warn } else { Severity::Reject },
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,

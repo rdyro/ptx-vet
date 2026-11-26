@@ -4,24 +4,45 @@ use crate::ir::{Instruction, KernelIr, NaturalLoop};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
 /// True for PTX inline-asm spin-wait loops (`LAB: mbarrier.try_wait...; @!P bra LAB;`),
-/// which act as a single blocking wait rather than a real nested compute/pipeline loop.
+/// including backoff/vote/warp-sync helpers, which act as a single blocking wait rather than
+/// a nested compute/pipeline loop.
 pub(crate) fn is_mbarrier_spin_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
   let mut has_mbarrier_wait = false;
   let mut inst_count = 0usize;
   for &bid in &lp.body {
     for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
       inst_count += 1;
+      if inst_count > 20 {
+        return false;
+      }
       if inst.opcode == "mbarrier" && (inst.has_mod("try_wait") || inst.has_mod("test_wait")) {
         has_mbarrier_wait = true;
-      } else if !matches!(
+      } else if matches!(
         inst.opcode,
-        "bra" | "setp" | "selp" | "mov" | "nanosleep" | "not" | "and" | "or" | "xor"
-      ) {
+        "ld"
+          | "st"
+          | "cp"
+          | "atom"
+          | "red"
+          | "mma"
+          | "wgmma"
+          | "tcgen05"
+          | "tcgen06"
+          | "ldmatrix"
+          | "stmatrix"
+          | "fma"
+          | "mad"
+          | "mul"
+          | "div"
+          | "rem"
+          | "call"
+      ) || (matches!(inst.opcode, "bar" | "barrier") && !inst.has_mod("warp"))
+      {
         return false;
       }
     }
   }
-  has_mbarrier_wait && inst_count <= 10
+  has_mbarrier_wait
 }
 
 pub(crate) fn has_nested_compute_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
@@ -30,6 +51,17 @@ pub(crate) fn has_nested_compute_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -
       && lp.body.contains(&other.header)
       && !is_mbarrier_spin_loop(kernel, other)
   })
+}
+
+/// True if `inst` sits inside a non-spin loop whose innermost enclosing loop itself contains
+/// a real nested compute loop (e.g. a persistent outer tile loop around a K-loop).
+pub(crate) fn is_in_outer_loop_only(kernel: &KernelIr<'_>, inst: &Instruction<'_>) -> bool {
+  let enclosing = kernel
+    .loops
+    .iter()
+    .filter(|lp| lp.body.contains(&inst.block_id) && !is_mbarrier_spin_loop(kernel, lp))
+    .max_by_key(|lp| lp.depth);
+  enclosing.is_some_and(|lp| has_nested_compute_loop(kernel, lp))
 }
 
 fn nested_loop_has<'a, F: Fn(&Instruction<'a>) -> bool>(
@@ -67,13 +99,17 @@ impl Rule for UnpipelinedAsyncWaitRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    let mut hits: Vec<&Instruction<'_>> = Vec::new();
+    let mut hits: Vec<(&Instruction<'_>, Severity)> = Vec::new();
 
     for lp in &kernel.loops {
+      if is_mbarrier_spin_loop(kernel, lp) {
+        continue;
+      }
       let has_nested_loop = has_nested_compute_loop(kernel, lp);
       let mut has_own_cp_async = false;
       let mut has_own_tma_store = false;
       let mut has_own_wgmma = false;
+      let mut has_softmax_ops = false;
       let mut lp_waits: Vec<(&Instruction<'_>, WaitKind)> = Vec::new();
 
       for &bid in &lp.body {
@@ -83,10 +119,12 @@ impl Rule for UnpipelinedAsyncWaitRule {
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           if inst.is_cp_async() {
             has_own_cp_async = true;
-          } else if inst.is_tma() && !inst.is_tma_gmem_to_smem() {
+          } else if inst.is_tma_smem_to_gmem() {
             has_own_tma_store = true;
           } else if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
             has_own_wgmma = true;
+          } else if matches!(inst.opcode, "ex2" | "rcp" | "shfl") {
+            has_softmax_ops = true;
           }
 
           let is_cp_wait_all = inst.opcode == "cp" && inst.has_mod("async") && inst.has_mod("wait_all");
@@ -121,28 +159,35 @@ impl Rule for UnpipelinedAsyncWaitRule {
       for (inst, kind) in lp_waits {
         match kind {
           WaitKind::CpAsync => {
-            if !inner_has_cp_async && (has_own_cp_async || (!has_nested_loop && kernel.caps.has_cp_async)) {
-              hits.push(inst);
+            if !inner_has_cp_async && has_own_cp_async {
+              hits.push((inst, Severity::Reject));
             }
           }
           WaitKind::TmaBulk => {
-            if !has_nested_loop && (has_own_tma_store || inst.has_mod("read")) {
-              hits.push(inst);
+            if !has_nested_loop && has_own_tma_store {
+              hits.push((inst, Severity::Reject));
             }
           }
           WaitKind::Wgmma => {
-            if !inner_has_wgmma && (has_own_wgmma || (!has_nested_loop && kernel.caps.has_wgmma)) {
-              hits.push(inst);
+            if !inner_has_wgmma && has_own_wgmma {
+              // Single-warpgroup FlashAttention legitimately drains QK wgmma before online softmax.
+              let sev = if has_softmax_ops { Severity::Warn } else { Severity::Reject };
+              hits.push((inst, sev));
             }
           }
         }
       }
     }
 
-    if let Some(first) = hits.first() {
+    if let Some(&(first, _)) = hits.first() {
+      let sev = if hits.iter().any(|&(_, s)| s == Severity::Reject) {
+        Severity::Reject
+      } else {
+        Severity::Warn
+      };
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: Severity::Reject,
+        severity: sev,
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,
@@ -195,16 +240,11 @@ impl Rule for UnpipelinedTmaLoopRule {
         continue;
       }
 
-      // Check whether any TMA global->shared prefetch exists in a block that can reach `lp.header`
-      // from outside `lp.body` (handles depth-0 prologues and persistent outer loops, while ignoring
-      // post-loop or unrelated sibling TMA loads).
+      // Check whether any unawaited TMA global->shared prefetch exists in a block reaching `lp.header`
+      // from outside `lp.body` (handles both straight-line prologues and prologue prefetch loops,
+      // while ignoring unrelated already-awaited loads such as FlashAttention's pre-loop Q load).
       let pre_header_blocks = blocks_reaching_header_outside_loop(kernel, &lp.body, lp.header);
-      let has_prologue_prefetch = pre_header_blocks.iter().any(|&bid| {
-        kernel.blocks[bid].loop_depth < lp.depth
-          && kernel.instructions[kernel.blocks[bid].inst_range.clone()]
-            .iter()
-            .any(Instruction::is_tma_gmem_to_smem)
-      });
+      let has_prologue_prefetch = has_unawaited_prologue_tma(kernel, &pre_header_blocks);
       if has_prologue_prefetch {
         continue;
       }
@@ -230,6 +270,12 @@ impl Rule for UnpipelinedTmaLoopRule {
       for &(tma_idx, tma) in &tma_loads {
         let reachable = reachable_within_loop(kernel, &lp.body, lp.header, tma.block_id);
         let tma_bar = tma.barrier_operand_key();
+        let tma_bar_regs: Vec<&str> = tma
+          .operands
+          .iter()
+          .rev()
+          .find(|op| matches!(op, crate::ir::Operand::Mem { .. }))
+          .map_or_else(Vec::new, crate::ir::Operand::regs);
         for &(w_idx, w) in &waits {
           let same_iter_after = if w.block_id == tma.block_id {
             w_idx > tma_idx
@@ -239,8 +285,19 @@ impl Rule for UnpipelinedTmaLoopRule {
           if !same_iter_after {
             continue;
           }
+          // If the same barrier register is explicitly overwritten with a different value between
+          // TMA and try_wait in the same block, it refers to a different pipeline slot.
+          if w.block_id == tma.block_id && !tma_bar_regs.is_empty() {
+            let redefined = (tma_idx + 1..w_idx).any(|k| {
+              let mid = &kernel.instructions[k];
+              mid.opcode != "mov" && mid.dst_regs().iter().any(|d| tma_bar_regs.contains(d))
+            });
+            if redefined {
+              continue;
+            }
+          }
           let bar_matches = match (tma_bar.as_deref(), w.barrier_operand_key().as_deref()) {
-            (Some(a), Some(b)) => a == b,
+            (Some(a), Some(b)) => a == b || same_block_mov_alias(kernel, tma_idx, w_idx, a, b),
             _ => true,
           };
           if bar_matches {
@@ -261,6 +318,95 @@ impl Rule for UnpipelinedTmaLoopRule {
     }
     Vec::new()
   }
+}
+
+/// True if `pre_blocks` contains a TMA global->shared load that is NOT already awaited on the
+/// same barrier by a reachable `mbarrier.try_wait`/`test_wait` inside `pre_blocks`.
+fn has_unawaited_prologue_tma(kernel: &KernelIr<'_>, pre_blocks: &BTreeSet<usize>) -> bool {
+  for &bid in pre_blocks {
+    let range = kernel.blocks[bid].inst_range.clone();
+    for idx in range.clone() {
+      let inst = &kernel.instructions[idx];
+      if !inst.is_tma_gmem_to_smem() {
+        continue;
+      }
+      let tma_bar = inst.barrier_operand_key();
+      // Check later instructions in the same block.
+      let awaited_same = (idx + 1..range.end).any(|k| {
+        let w = &kernel.instructions[k];
+        w.opcode == "mbarrier"
+          && (w.has_mod("try_wait") || w.has_mod("test_wait"))
+          && match (tma_bar.as_deref(), w.barrier_operand_key().as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+          }
+      });
+      if awaited_same {
+        continue;
+      }
+      // Check blocks reachable from `bid` within `pre_blocks`.
+      let mut visited = BTreeSet::new();
+      let mut queue = VecDeque::new();
+      for &s in &kernel.blocks[bid].succs {
+        if pre_blocks.contains(&s) && visited.insert(s) {
+          queue.push_back(s);
+        }
+      }
+      let mut awaited_later = false;
+      while let Some(u) = queue.pop_front() {
+        for w in &kernel.instructions[kernel.blocks[u].inst_range.clone()] {
+          if w.opcode == "mbarrier"
+            && (w.has_mod("try_wait") || w.has_mod("test_wait"))
+            && match (tma_bar.as_deref(), w.barrier_operand_key().as_deref()) {
+              (Some(a), Some(b)) => a == b,
+              _ => false,
+            }
+          {
+            awaited_later = true;
+            break;
+          }
+        }
+        if awaited_later {
+          break;
+        }
+        for &s in &kernel.blocks[u].succs {
+          if pre_blocks.contains(&s) && visited.insert(s) {
+            queue.push_back(s);
+          }
+        }
+      }
+      if !awaited_later {
+        return true;
+      }
+    }
+  }
+  false
+}
+
+/// True if `b` is `[%dst]` where a `mov %dst, %src` between `tma_idx` and `w_idx` copies from `a`'s `[%src]`.
+fn same_block_mov_alias(kernel: &KernelIr<'_>, tma_idx: usize, w_idx: usize, a: &str, b: &str) -> bool {
+  if kernel.instructions[tma_idx].block_id != kernel.instructions[w_idx].block_id {
+    return false;
+  }
+  let Some(a_reg) = a.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+    return false;
+  };
+  let Some(b_reg) = b.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+    return false;
+  };
+  let mut aliases: BTreeSet<&str> = BTreeSet::new();
+  aliases.insert(a_reg);
+  for k in tma_idx + 1..w_idx {
+    let inst = &kernel.instructions[k];
+    if inst.opcode == "mov" {
+      if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
+        if src.regs().iter().any(|r| aliases.contains(r)) {
+          aliases.extend(dst.regs());
+        }
+      }
+    }
+  }
+  aliases.contains(b_reg)
 }
 
 /// Blocks outside `loop_body` that can reach `header` via predecessors without re-entering `loop_body`.
@@ -333,12 +479,8 @@ impl Rule for ExcessiveBarSyncRule {
       }
       match i.operands.len() {
         0 | 1 => true,
-        _ => match (
-          i.operands.first().and_then(|o| o.as_i64()),
-          i.operands.get(1).and_then(|o| o.as_i64()),
-          cta_threads,
-        ) {
-          (Some(0), Some(cnt), Some(cta)) => cnt == cta,
+        _ => match (i.operands.get(1).and_then(|o| o.as_i64()), cta_threads) {
+          (Some(cnt), Some(cta)) => cnt == cta,
           _ => false,
         },
       }
@@ -404,7 +546,10 @@ impl Rule for ExcessiveBarSyncRule {
       if is_mbarrier_spin_loop(kernel, lp) || has_nested_compute_loop(kernel, lp) {
         continue;
       }
-      let mut bars: Vec<&Instruction<'_>> = Vec::new();
+      // Count max CTA bar.sync along any acyclic path inside the loop (so mutually exclusive
+      // uniform branches are not double-counted).
+      let mut blk_bar_counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+      let mut first_bar: Option<&Instruction<'_>> = None;
       let mut cp_waits = 0usize;
       let mut mbar_waits = 0usize;
       let mut wgmma_waits = 0usize;
@@ -413,9 +558,13 @@ impl Rule for ExcessiveBarSyncRule {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
         }
+        let mut cnt = 0usize;
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           if is_cta_bar(inst) {
-            bars.push(inst);
+            cnt += 1;
+            if first_bar.is_none() {
+              first_bar = Some(inst);
+            }
           } else if inst.opcode == "cp" && inst.has_mod("async") && inst.has_mod("wait_group") {
             cp_waits += 1;
           } else if inst.opcode == "mbarrier"
@@ -426,7 +575,9 @@ impl Rule for ExcessiveBarSyncRule {
             wgmma_waits += 1;
           }
         }
+        blk_bar_counts.insert(bid, cnt);
       }
+      let max_path_bars = max_loop_path_weight(kernel, lp, &blk_bar_counts);
       // Also count nested mbarrier spin-wait loops directly owned by `lp` (at lp.depth + 1).
       for other in &kernel.loops {
         if other.header != lp.header
@@ -440,12 +591,12 @@ impl Rule for ExcessiveBarSyncRule {
 
       let async_stages = cp_waits.max(mbar_waits).max(wgmma_waits);
       let effective_bars = if async_stages >= 2 {
-        bars.len().div_ceil(async_stages)
+        max_path_bars.div_ceil(async_stages)
       } else {
-        bars.len()
+        max_path_bars
       };
       if effective_bars >= 3 {
-        let first = bars[0];
+        let first = first_bar.unwrap();
         return vec![Finding {
           rule_id: self.id().into(),
           severity: Severity::Reject,
@@ -453,10 +604,10 @@ impl Rule for ExcessiveBarSyncRule {
           line: first.line,
           loop_depth: first.loop_depth,
           instruction: first.format_short(),
-          count: bars.len(),
+          count: max_path_bars,
           why_slow: format!(
-            "{} full-CTA bar.sync barriers inside one loop body stall all warps repeatedly every iteration and collapse warp-level latency hiding.",
-            bars.len()
+            "{} full-CTA bar.sync barriers on one loop iteration path stall all warps repeatedly and collapse warp-level latency hiding.",
+            max_path_bars
           ),
           mgpu_fix: "Switch from CTA-wide bar.sync to double-buffered SMEM stages with asynchronous plgpu.Barrier (mbarrier) and warp specialization.".into(),
         }];
@@ -465,7 +616,7 @@ impl Rule for ExcessiveBarSyncRule {
         && !kernel.caps.has_wgmma
         && !kernel.caps.has_tcgen05
       {
-        let first = bars[0];
+        let first = first_bar.unwrap();
         return vec![Finding {
           rule_id: self.id().into(),
           severity: Severity::Warn,
@@ -473,7 +624,7 @@ impl Rule for ExcessiveBarSyncRule {
           line: first.line,
           loop_depth: first.loop_depth,
           instruction: first.format_short(),
-          count: bars.len(),
+          count: max_path_bars,
           why_slow: "Two CTA bar.sync barriers per loop iteration (typical single-buffer load-sync-compute-sync) serialize memory load and compute phases.".into(),
           mgpu_fix: "Double-buffer SMEM (max_concurrent_steps >= 2) to eliminate one barrier per iteration and overlap loads with compute.".into(),
         }];
@@ -481,4 +632,38 @@ impl Rule for ExcessiveBarSyncRule {
     }
     Vec::new()
   }
+}
+
+fn max_loop_path_weight(
+  kernel: &KernelIr<'_>,
+  lp: &NaturalLoop,
+  weights: &std::collections::HashMap<usize, usize>,
+) -> usize {
+  fn dfs(
+    u: usize,
+    kernel: &KernelIr<'_>,
+    lp: &NaturalLoop,
+    weights: &std::collections::HashMap<usize, usize>,
+    visiting: &mut BTreeSet<usize>,
+    memo: &mut std::collections::HashMap<usize, usize>,
+  ) -> usize {
+    if let Some(&cached) = memo.get(&u) {
+      return cached;
+    }
+    let own = weights.get(&u).copied().unwrap_or(0);
+    visiting.insert(u);
+    let mut best_child = 0usize;
+    for &s in &kernel.blocks[u].succs {
+      if s != lp.header && lp.body.contains(&s) && !visiting.contains(&s) {
+        best_child = best_child.max(dfs(s, kernel, lp, weights, visiting, memo));
+      }
+    }
+    visiting.remove(&u);
+    let res = own + best_child;
+    memo.insert(u, res);
+    res
+  }
+  let mut visiting = BTreeSet::new();
+  let mut memo = std::collections::HashMap::new();
+  dfs(lp.header, kernel, lp, weights, &mut visiting, &mut memo)
 }
