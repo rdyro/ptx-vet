@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 
+use crate::cfg::strip_vec_lane;
 use crate::ir::{Instruction, KernelIr, StateSpace};
+use crate::rules::pipeline::{has_nested_compute_loop, is_mbarrier_spin_loop};
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct LocalMemSpillRule;
@@ -78,12 +80,16 @@ impl Rule for NarrowSmemStoreRule {
       i.opcode == "st"
         && i.state_space == StateSpace::Shared
         && !i.has_mod("async")
+        && !i.has_mod("bulk")
+        && !i.has_mod("release")
+        && !i.has_mod("volatile")
         && i.transfer_bits() <= 32
     };
 
+    let loop_threshold = if kernel.caps.has_stmatrix { 4 } else { 2 };
     let in_loop: Vec<&Instruction<'_>> =
       kernel.instructions.iter().filter(|i| i.loop_depth >= 1 && is_narrow(i)).collect();
-    if in_loop.len() >= 2 {
+    if in_loop.len() >= loop_threshold {
       let first = in_loop[0];
       let target_hint = if ctx.arch.has_stmatrix() {
         "stmatrix.sync.aligned or st.shared.v4.b32"
@@ -147,8 +153,8 @@ impl Rule for NarrowGmemInLoopRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    let is_sync_flag = |i: &Instruction<'_>| {
-      i.has_mod("acquire") || i.has_mod("release") || i.has_mod("volatile")
+    let is_excluded = |i: &Instruction<'_>| {
+      i.has_mod("acquire") || i.has_mod("release") || i.has_mod("volatile") || i.has_mod("bulk")
     };
 
     let scalar_loop: Vec<&Instruction<'_>> = kernel
@@ -159,7 +165,7 @@ impl Rule for NarrowGmemInLoopRule {
           && matches!(i.opcode, "ld" | "st")
           && i.state_space == StateSpace::Global
           && i.transfer_bits() <= 32
-          && !is_sync_flag(i)
+          && !is_excluded(i)
       })
       .collect();
 
@@ -192,7 +198,7 @@ impl Rule for NarrowGmemInLoopRule {
             && matches!(i.opcode, "ld" | "st")
             && i.state_space == StateSpace::Global
             && i.transfer_bits() == 64
-            && !is_sync_flag(i)
+            && !is_excluded(i)
         })
         .collect();
       if b64_loop.len() >= 4 {
@@ -239,45 +245,63 @@ impl Rule for ManualGmemToSmemRule {
       return Vec::new();
     }
 
-    // Small fixed-point forward dataflow so rotated/reordered CFG blocks are handled accurately.
-    let mut out_states: Vec<HashMap<&str, usize>> = vec![HashMap::new(); kernel.blocks.len()];
+    fn step_inst<'a>(inst: &Instruction<'a>, tainted: &mut HashSet<&'a str>) {
+      if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
+        for r in inst.dst_regs() {
+          tainted.insert(strip_vec_lane(r));
+        }
+        return;
+      }
+      if inst.opcode == "mov" {
+        if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
+          if src.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))) {
+            for r in dst.regs() {
+              tainted.insert(strip_vec_lane(r));
+            }
+            return;
+          }
+        }
+      } else if inst.opcode == "selp" {
+        let a_taint = inst
+          .operands
+          .get(1)
+          .is_some_and(|o| o.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))));
+        let b_taint = inst
+          .operands
+          .get(2)
+          .is_some_and(|o| o.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))));
+        if a_taint || b_taint {
+          for r in inst.dst_regs() {
+            tainted.insert(strip_vec_lane(r));
+          }
+          return;
+        }
+      }
+      if inst.predicate.is_none() && !(inst.opcode == "st" && inst.state_space == StateSpace::Shared) {
+        for r in inst.dst_regs() {
+          tainted.remove(strip_vec_lane(r));
+        }
+      }
+    }
+
+    let nb = kernel.blocks.len();
+    let mut out_states: Vec<HashSet<&str>> = vec![HashSet::new(); nb];
+    let max_iters = nb.max(16);
     let mut changed = true;
     let mut iter = 0usize;
-    while changed && iter < 8 {
+    while changed && iter < max_iters {
       changed = false;
       iter += 1;
       for block in &kernel.blocks {
-        let mut gmem_regs: HashMap<&str, usize> = HashMap::new();
+        let mut tainted: HashSet<&str> = HashSet::new();
         for &p in &block.preds {
-          for (&r, &l) in &out_states[p] {
-            gmem_regs.entry(r).or_insert(l);
-          }
+          tainted.extend(out_states[p].iter().copied());
         }
         for inst in &kernel.instructions[block.inst_range.clone()] {
-          if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
-            for r in inst.dst_regs() {
-              gmem_regs.insert(r, inst.line);
-            }
-          } else if inst.opcode == "mov" {
-            if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-              if let Some(l) = src.regs().into_iter().find_map(|r| gmem_regs.get(r).copied()) {
-                for r in dst.regs() {
-                  gmem_regs.insert(r, l);
-                }
-                continue;
-              }
-            }
-            for r in inst.dst_regs() {
-              gmem_regs.remove(r);
-            }
-          } else if !(inst.opcode == "st" && inst.state_space == StateSpace::Shared) {
-            for r in inst.dst_regs() {
-              gmem_regs.remove(r);
-            }
-          }
+          step_inst(inst, &mut tainted);
         }
-        if out_states[block.id] != gmem_regs {
-          out_states[block.id] = gmem_regs;
+        if out_states[block.id] != tainted {
+          out_states[block.id] = tainted;
           changed = true;
         }
       }
@@ -285,39 +309,19 @@ impl Rule for ManualGmemToSmemRule {
 
     let mut hits: Vec<(usize, u32, String)> = Vec::new();
     for block in &kernel.blocks {
-      let mut gmem_regs: HashMap<&str, usize> = HashMap::new();
+      let mut tainted: HashSet<&str> = HashSet::new();
       for &p in &block.preds {
-        for (&r, &l) in &out_states[p] {
-          gmem_regs.entry(r).or_insert(l);
-        }
+        tainted.extend(out_states[p].iter().copied());
       }
       for inst in &kernel.instructions[block.inst_range.clone()] {
-        if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
-          for r in inst.dst_regs() {
-            gmem_regs.insert(r, inst.line);
-          }
-          continue;
-        }
-        if inst.opcode == "mov" {
-          if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-            if let Some(l) = src.regs().into_iter().find_map(|r| gmem_regs.get(r).copied()) {
-              for r in dst.regs() {
-                gmem_regs.insert(r, l);
-              }
-              continue;
-            }
-          }
-        }
         if inst.opcode == "st" && inst.state_space == StateSpace::Shared {
           if let Some(val_op) = inst.operands.get(1) {
-            if val_op.regs().into_iter().any(|r| gmem_regs.contains_key(r)) {
+            if val_op.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))) {
               hits.push((inst.line, inst.loop_depth, inst.format_short()));
             }
           }
-          continue;
-        }
-        for r in inst.dst_regs() {
-          gmem_regs.remove(r);
+        } else {
+          step_inst(inst, &mut tainted);
         }
       }
     }
@@ -431,11 +435,20 @@ impl Rule for SerializingAtomicsRule {
       .collect();
 
     if let Some(first) = bad.first() {
-      // Predicated single-thread tile-scheduler atomics in an outer persistent loop are a Warn, not Reject.
-      let all_outer_predicated = bad
-        .iter()
-        .all(|i| i.predicate.is_some() && i.loop_depth < kernel.caps.max_loop_depth);
-      let sev = if all_outer_predicated { Severity::Warn } else { Severity::Reject };
+      // Only downgrade predicated tile-scheduler atomics that sit strictly in an outer loop
+      // enclosing a real nested compute loop (never fooled by mbarrier spin-loops or sibling loops).
+      let is_outer_scheduler = |inst: &&Instruction<'_>| {
+        if inst.predicate.is_none() {
+          return false;
+        }
+        let enclosing = kernel
+          .loops
+          .iter()
+          .filter(|lp| lp.body.contains(&inst.block_id) && !is_mbarrier_spin_loop(kernel, lp))
+          .max_by_key(|lp| lp.depth);
+        enclosing.is_some_and(|lp| has_nested_compute_loop(kernel, lp))
+      };
+      let sev = if bad.iter().all(is_outer_scheduler) { Severity::Warn } else { Severity::Reject };
       return vec![Finding {
         rule_id: self.id().into(),
         severity: sev,

@@ -20,6 +20,7 @@ pub struct CustomRuleSpec {
   pub min_sm: Option<u32>,
   pub max_sm: Option<u32>,
   pub gens: Vec<GpuGen>,
+  pub require_accelerated: Option<bool>,
   pub opcodes: Vec<String>,
   pub mods_all: Vec<String>,
   pub mods_any: Vec<String>,
@@ -108,11 +109,8 @@ impl CustomRuleSpec {
         return false;
       }
     }
-    if !self.dtypes.is_empty() {
-      let Some(dt) = inst.dtype else { return false };
-      if !self.dtypes.contains(&dt) {
-        return false;
-      }
+    if !self.dtypes.is_empty() && !self.dtypes.iter().any(|&dt| inst.has_dtype(dt)) {
+      return false;
     }
     if let Some(min_b) = self.min_bits {
       if inst.transfer_bits() < min_b {
@@ -182,6 +180,11 @@ impl Rule for CustomRuleSpec {
     if !self.gens.is_empty() && !self.gens.contains(&ctx.arch.gen()) {
       return Vec::new();
     }
+    if let Some(req_acc) = self.require_accelerated {
+      if ctx.arch.is_accelerated() != req_acc {
+        return Vec::new();
+      }
+    }
     if let Some(req_tc) = self.require_tensor_core {
       if kernel.caps.has_any_tensor_core() != req_tc {
         return Vec::new();
@@ -205,8 +208,10 @@ impl Rule for CustomRuleSpec {
 
     let kind_tag = if kernel.is_entry { ".entry" } else { ".func" };
 
-    // Kernel-only rule (no instruction filters, e.g. `min_live_regs = 180` + `min_threads = 256`).
     if !self.has_inst_filters() {
+      if kernel.instructions.is_empty() {
+        return Vec::new();
+      }
       return match self.mode {
         RuleMode::Forbid => vec![Finding {
           rule_id: self.id.clone(),
@@ -225,13 +230,16 @@ impl Rule for CustomRuleSpec {
 
     let matches: Vec<&Instruction<'_>> =
       kernel.instructions.iter().filter(|i| self.matches_inst(i)).collect();
+    let threshold = self.min_count.max(1);
 
     match self.mode {
       RuleMode::Forbid => {
-        if matches.len() < self.min_count {
+        if matches.len() < threshold {
           return Vec::new();
         }
-        let first = matches[0];
+        let Some(&first) = matches.first() else {
+          return Vec::new();
+        };
         vec![Finding {
           rule_id: self.id.clone(),
           severity: self.severity,
@@ -245,7 +253,7 @@ impl Rule for CustomRuleSpec {
         }]
       }
       RuleMode::Require => {
-        if kernel.instructions.is_empty() || matches.len() >= self.min_count {
+        if kernel.instructions.is_empty() || matches.len() >= threshold {
           return Vec::new();
         }
         vec![Finding {
@@ -258,7 +266,7 @@ impl Rule for CustomRuleSpec {
             "{kind_tag} {} (matched {} < required {})",
             kernel.name,
             matches.len(),
-            self.min_count
+            threshold
           ),
           count: 1,
           why_slow: self.why.clone(),
@@ -286,16 +294,18 @@ impl TomlValue {
     }
   }
 
-  fn into_list(self) -> Vec<String> {
-    match self {
+  fn into_non_empty_list(self, line: usize, key: &str) -> Result<Vec<String>, RuleSchemaError> {
+    let items: Vec<String> = match self {
       TomlValue::Array(v) => v,
-      TomlValue::Scalar(s) => s
-        .split(',')
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .map(ToString::to_string)
-        .collect(),
+      TomlValue::Scalar(s) => s.split(',').map(|x| x.trim().to_string()).collect(),
+    };
+    if items.iter().any(|x| x.trim().is_empty()) {
+      return Err(RuleSchemaError {
+        line,
+        message: format!("field '{key}' contains an empty item"),
+      });
     }
+    Ok(items)
   }
 }
 
@@ -303,6 +313,67 @@ impl TomlValue {
 struct RawRule {
   start_line: usize,
   fields: BTreeMap<String, (usize, TomlValue)>,
+}
+
+/// Joins multi-line `[...]` array statements into logical lines, preserving starting line numbers.
+fn collect_logical_lines(src: &str) -> Result<Vec<(usize, String)>, RuleSchemaError> {
+  let mut out = Vec::new();
+  let mut pending_line = 0usize;
+  let mut buf = String::new();
+  let mut bracket_depth = 0i32;
+
+  for (idx, raw_line) in src.lines().enumerate() {
+    let line_no = idx + 1;
+    let stripped = strip_comment(raw_line).trim();
+    if stripped.is_empty() {
+      continue;
+    }
+    if bracket_depth == 0 {
+      pending_line = line_no;
+      buf.clear();
+      buf.push_str(stripped);
+    } else {
+      buf.push(' ');
+      buf.push_str(stripped);
+    }
+    // Only track multi-line brackets for key = [...] statements, not section headers.
+    if buf.contains('=') {
+      bracket_depth += net_bracket_delta(stripped);
+    }
+    if bracket_depth <= 0 {
+      bracket_depth = 0;
+      out.push((pending_line, std::mem::take(&mut buf)));
+    }
+  }
+  if bracket_depth > 0 {
+    return Err(RuleSchemaError {
+      line: pending_line,
+      message: "unterminated array literal (missing ']')".into(),
+    });
+  }
+  Ok(out)
+}
+
+fn net_bracket_delta(line: &str) -> i32 {
+  let mut delta = 0i32;
+  let mut in_double = false;
+  let mut in_single = false;
+  let mut escape = false;
+  for ch in line.chars() {
+    if escape {
+      escape = false;
+      continue;
+    }
+    match ch {
+      '\\' if in_double => escape = true,
+      '"' if !in_single => in_double = !in_double,
+      '\'' if !in_double => in_single = !in_single,
+      '[' if !in_double && !in_single => delta += 1,
+      ']' if !in_double && !in_single => delta -= 1,
+      _ => {}
+    }
+  }
+  delta
 }
 
 /// Parses a zero-dependency TOML-subset rule file (`[config]` + `[[rule]]` tables).
@@ -317,12 +388,7 @@ pub fn parse_rule_file(src: &str) -> Result<LoadedRuleFile, RuleSchemaError> {
   let mut overrides = RuleFileOverrides::default();
   let mut raw_rules: Vec<RawRule> = Vec::new();
 
-  for (idx, raw_line) in src.lines().enumerate() {
-    let line_no = idx + 1;
-    let line = strip_comment(raw_line).trim();
-    if line.is_empty() {
-      continue;
-    }
+  for (line_no, line) in collect_logical_lines(src)? {
     if line == "[config]" {
       section = Section::Config;
       continue;
@@ -361,24 +427,24 @@ pub fn parse_rule_file(src: &str) -> Result<LoadedRuleFile, RuleSchemaError> {
           })?);
         }
         "allow" => {
-          for id in val.into_list() {
+          for id in val.into_non_empty_list(line_no, key)? {
             overrides.enable.remove(&id);
             overrides.allow.insert(id);
           }
         }
         "enable" => {
-          for id in val.into_list() {
+          for id in val.into_non_empty_list(line_no, key)? {
             overrides.allow.remove(&id);
             overrides.enable.insert(id);
           }
         }
         "reject" => {
-          for id in val.into_list() {
+          for id in val.into_non_empty_list(line_no, key)? {
             overrides.severity_overrides.insert(id, Severity::Reject);
           }
         }
         "warn" => {
-          for id in val.into_list() {
+          for id in val.into_non_empty_list(line_no, key)? {
             overrides.severity_overrides.insert(id, Severity::Warn);
           }
         }
@@ -430,6 +496,7 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
     "min_sm",
     "max_sm",
     "gen",
+    "require_accelerated",
     "opcode",
     "mods_all",
     "mods_any",
@@ -471,8 +538,11 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
       }),
     }
   };
-  let get_list = |k: &str| -> Option<(usize, Vec<String>)> {
-    raw.fields.get(k).map(|(l, v)| (*l, v.clone().into_list()))
+  let get_list = |k: &str| -> Result<Option<(usize, Vec<String>)>, RuleSchemaError> {
+    match raw.fields.get(k) {
+      None => Ok(None),
+      Some((l, v)) => Ok(Some((*l, v.clone().into_non_empty_list(*l, k)?))),
+    }
   };
 
   let id = req_non_empty("id")?;
@@ -497,14 +567,16 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
   };
   let mode = match get_scalar("mode")? {
     None => RuleMode::Forbid,
-    Some((_, ref v)) if v == "forbid" => RuleMode::Forbid,
-    Some((_, ref v)) if v == "require" => RuleMode::Require,
-    Some((l, v)) => {
-      return Err(RuleSchemaError {
-        line: l,
-        message: format!("invalid mode '{v}' (expected forbid or require)"),
-      });
-    }
+    Some((l, v)) => match v.trim().to_ascii_lowercase().as_str() {
+      "forbid" => RuleMode::Forbid,
+      "require" => RuleMode::Require,
+      _ => {
+        return Err(RuleSchemaError {
+          line: l,
+          message: format!("invalid mode '{v}' (expected forbid or require)"),
+        });
+      }
+    },
   };
 
   let parse_u32_opt = |k: &str| -> Result<Option<u32>, RuleSchemaError> {
@@ -556,6 +628,7 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
     }
   }
 
+  let has_min_count = raw.fields.contains_key("min_count");
   let min_count = match parse_u32_opt("min_count")? {
     None => 1,
     Some(0) => {
@@ -568,7 +641,7 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
   };
 
   let mut gens = Vec::new();
-  if let Some((l, items)) = get_list("gen") {
+  if let Some((l, items)) = get_list("gen")? {
     for g in items {
       gens.push(GpuGen::parse(&g).ok_or_else(|| RuleSchemaError {
         line: l,
@@ -586,7 +659,7 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
   };
 
   let mut dtypes = Vec::new();
-  if let Some((l, items)) = get_list("dtype") {
+  if let Some((l, items)) = get_list("dtype")? {
     for d in items {
       dtypes.push(DataType::parse(&d).ok_or_else(|| RuleSchemaError {
         line: l,
@@ -605,10 +678,11 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
     min_sm,
     max_sm,
     gens,
-    opcodes: get_list("opcode").map_or_else(Vec::new, |(_, v)| v),
-    mods_all: get_list("mods_all").map_or_else(Vec::new, |(_, v)| v),
-    mods_any: get_list("mods_any").map_or_else(Vec::new, |(_, v)| v),
-    mods_none: get_list("mods_none").map_or_else(Vec::new, |(_, v)| v),
+    require_accelerated: parse_bool_opt("require_accelerated")?,
+    opcodes: get_list("opcode")?.map_or_else(Vec::new, |(_, v)| v),
+    mods_all: get_list("mods_all")?.map_or_else(Vec::new, |(_, v)| v),
+    mods_any: get_list("mods_any")?.map_or_else(Vec::new, |(_, v)| v),
+    mods_none: get_list("mods_none")?.map_or_else(Vec::new, |(_, v)| v),
     state_space,
     dtypes,
     min_bits,
@@ -635,6 +709,12 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
     return Err(RuleSchemaError {
       line: raw.start_line,
       message: format!("[[rule]] '{}' with mode = \"require\" must specify at least one instruction filter", spec.id),
+    });
+  }
+  if has_min_count && !spec.has_inst_filters() {
+    return Err(RuleSchemaError {
+      line: raw.start_line,
+      message: format!("[[rule]] '{}' sets min_count without any instruction filter", spec.id),
     });
   }
   Ok(spec)
@@ -742,7 +822,6 @@ fn parse_string_or_bare(
     };
     return Ok((rest[..end].to_string(), start + 1 + end + 1));
   }
-  // Bare scalar (integer, bool, or bare identifier).
   let mut end = start;
   while end < bytes.len() {
     let b = bytes[end];
@@ -753,6 +832,9 @@ fn parse_string_or_bare(
       break;
     }
     end += 1;
+  }
+  if end == start {
+    return Err(RuleSchemaError { line, message: "expected value before ',' or ']'".into() });
   }
   Ok((raw[start..end].to_string(), end))
 }

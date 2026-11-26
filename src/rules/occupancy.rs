@@ -40,9 +40,11 @@ impl Rule for RegisterPressureCliffRule {
       }
     }
 
+    // Initial launch allocation `threads * maxnreg` must fit in the 65,536-register SM file
+    // even if `setmaxnreg` runs later inside the kernel.
     if let (Some(threads), Some(maxnreg)) = (kernel.directives.threads_per_cta(), kernel.directives.maxnreg) {
       let cta_regs = u64::from(threads).saturating_mul(u64::from(maxnreg));
-      if cta_regs > 65_536 && !kernel.caps.has_setmaxnreg {
+      if cta_regs > 65_536 {
         return vec![Finding {
           rule_id: self.id().into(),
           severity: Severity::Reject,
@@ -52,15 +54,34 @@ impl Rule for RegisterPressureCliffRule {
           instruction: format!(".maxnreg {} with {} threads/CTA", maxnreg, threads),
           count: 1,
           why_slow: format!(
-            "{} threads x {} regs = {} registers/CTA exceeds the 65,536-register SM file without dynamic setmaxnreg reallocation.",
+            "{} threads x {} regs = {} registers/CTA exceeds the 65,536-register SM file at launch.",
             threads, maxnreg, cta_regs
           ),
-          mgpu_fix: "Use warp-specialized setmaxnreg.dec/inc (via Mosaic warp specialization) or lower thread count / maxnreg.".into(),
+          mgpu_fix: "Lower .maxnreg or CTA thread count so initial launch registers/CTA <= 65,536 (before setmaxnreg redistribution).".into(),
         }];
       }
     }
 
     let live = kernel.max_live_32bit_regs;
+    if let Some(threads) = kernel.directives.threads_per_cta() {
+      let est_cta_regs = u64::from(threads).saturating_mul(u64::from(live));
+      if kernel.directives.maxnreg.is_none() && est_cta_regs > 65_536 && !kernel.caps.has_setmaxnreg {
+        return vec![Finding {
+          rule_id: self.id().into(),
+          severity: Severity::Warn,
+          kernel: kernel.name.to_string(),
+          line: kernel.line,
+          loop_depth: 0,
+          instruction: format!("{} threads/CTA x {} peak_live_regs = {} regs/CTA", threads, live, est_cta_regs),
+          count: 1,
+          why_slow: format!(
+            "Estimated CTA register footprint ({} threads x {} live regs = {}) exceeds the 65,536-register SM file without setmaxnreg, risking ptxas spills.",
+            threads, live, est_cta_regs
+          ),
+          mgpu_fix: "Use warp-specialized setmaxnreg redistribution, reduce tile accumulators, or shrink CTA thread count.".into(),
+        }];
+      }
+    }
     if live >= 256 && !kernel.caps.has_setmaxnreg {
       return vec![Finding {
         rule_id: self.id().into(),

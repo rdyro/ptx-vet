@@ -110,6 +110,7 @@ impl Rule for UnapproxFp32InLoopRule {
           && i.dtype == Some(DataType::F32)
           && matches!(i.opcode, "div" | "sqrt" | "rcp")
           && !i.has_exact_mod("approx")
+          && !(i.opcode == "div" && i.has_exact_mod("full") && i.has_exact_mod("ftz"))
       })
       .collect();
 

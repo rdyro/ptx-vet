@@ -13,6 +13,7 @@
 {
   .reg .pred %p<4>;
   .reg .b32 %r<32>;
+  .reg .f32 %f<16>;
   .reg .b64 %rd<16>;
   .shared .align 128 .b8 smem_tiles[32768];
   mov.u32 %r1, %tid.x;
@@ -25,8 +26,8 @@ $L__wait:
   mbarrier.try_wait.parity.shared.b64 %p2, [%r7], %r8, %r9;
   @!%p2 bra $L__wait;
   wgmma.fence.sync.aligned;
-  wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%r10, %r11, %r12, %r13}, %rd2, %rd3, 1, 1, 1, 0, 0;
-  wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 {%r10, %r11, %r12, %r13}, %rd4, %rd5, 1, 1, 1, 0, 0;
+  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f10, %f11, %f12, %f13}, %rd2, %rd3, 1, 1, 1, 0, 0;
+  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f10, %f11, %f12, %f13}, %rd4, %rd5, 1, 1, 1, 0, 0;
   wgmma.commit_group.sync.aligned;
   wgmma.wait_group.sync.aligned 1;
   cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
@@ -34,6 +35,6 @@ $L__wait:
   setp.lt.s32 %p1, %r3, 64;
   @%p1 bra $L__kloop;
   wgmma.wait_group.sync.aligned 0;
-  st.global.v4.b32 [%rd6], {%r10, %r11, %r12, %r13};
+  st.global.v4.f32 [%rd6], {%f10, %f11, %f12, %f13};
   ret;
 }
