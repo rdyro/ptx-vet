@@ -188,17 +188,23 @@ impl StateSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
   Pred,
+  B1,
+  B4,
   B8,
   B16,
   B32,
   B64,
   B128,
+  U4,
   U8,
   U16,
+  U16x2,
   U32,
   U64,
+  S4,
   S8,
   S16,
+  S16x2,
   S32,
   S64,
   F16,
@@ -224,6 +230,7 @@ pub enum DataType {
   E5m2,
   E5m2x2,
   E5m2x4,
+  Ue8m0,
   Ue8m0x2,
   Ue4m3,
   S2f6x2,
@@ -241,17 +248,23 @@ impl DataType {
     };
     match base {
       "pred" => Some(Self::Pred),
+      "b1" => Some(Self::B1),
+      "b4" => Some(Self::B4),
       "b8" => Some(Self::B8),
       "b16" => Some(Self::B16),
       "b32" => Some(Self::B32),
       "b64" => Some(Self::B64),
       "b128" => Some(Self::B128),
+      "u4" => Some(Self::U4),
       "u8" => Some(Self::U8),
       "u16" => Some(Self::U16),
+      "u16x2" => Some(Self::U16x2),
       "u32" => Some(Self::U32),
       "u64" => Some(Self::U64),
+      "s4" => Some(Self::S4),
       "s8" | "i8" => Some(Self::S8),
       "s16" => Some(Self::S16),
+      "s16x2" => Some(Self::S16x2),
       "s32" => Some(Self::S32),
       "s64" => Some(Self::S64),
       "f16" => Some(Self::F16),
@@ -262,7 +275,7 @@ impl DataType {
       "f32x2" => Some(Self::F32x2),
       "f64" => Some(Self::F64),
       "tf32" => Some(Self::Tf32),
-      "e2m1" => Some(Self::E2m1),
+      "e2m1" | "mxf4" | "mxf4nvf4" => Some(Self::E2m1),
       "e2m1x2" => Some(Self::E2m1x2),
       "e2m1x4" => Some(Self::E2m1x4),
       "e2m3" => Some(Self::E2m3),
@@ -271,12 +284,13 @@ impl DataType {
       "e3m2" => Some(Self::E3m2),
       "e3m2x2" => Some(Self::E3m2x2),
       "e3m2x4" => Some(Self::E3m2x4),
-      "e4m3" | "f8f6f4" => Some(Self::E4m3),
+      "e4m3" | "f8f6f4" | "mxf8f6f4" => Some(Self::E4m3),
       "e4m3x2" => Some(Self::E4m3x2),
       "e4m3x4" => Some(Self::E4m3x4),
       "e5m2" => Some(Self::E5m2),
       "e5m2x2" => Some(Self::E5m2x2),
       "e5m2x4" => Some(Self::E5m2x4),
+      "ue8m0" => Some(Self::Ue8m0),
       "ue8m0x2" => Some(Self::Ue8m0x2),
       "ue4m3" => Some(Self::Ue4m3),
       "s2f6x2" => Some(Self::S2f6x2),
@@ -286,9 +300,18 @@ impl DataType {
 
   pub fn bit_width(self) -> u32 {
     match self {
-      Self::Pred => 1,
-      Self::E2m1 => 4,
-      Self::B8 | Self::U8 | Self::S8 | Self::E4m3 | Self::E5m2 | Self::E2m1x2 | Self::E2m3 | Self::E3m2 | Self::Ue4m3 => 8,
+      Self::Pred | Self::B1 => 1,
+      Self::B4 | Self::U4 | Self::S4 | Self::E2m1 => 4,
+      Self::B8
+      | Self::U8
+      | Self::S8
+      | Self::E4m3
+      | Self::E5m2
+      | Self::E2m1x2
+      | Self::E2m3
+      | Self::E3m2
+      | Self::Ue8m0
+      | Self::Ue4m3 => 8,
       Self::B16
       | Self::U16
       | Self::S16
@@ -304,6 +327,8 @@ impl DataType {
       Self::B32
       | Self::U32
       | Self::S32
+      | Self::U16x2
+      | Self::S16x2
       | Self::F32
       | Self::Tf32
       | Self::F16x2
@@ -319,7 +344,21 @@ impl DataType {
   }
 
   pub fn is_int(self) -> bool {
-    matches!(self, Self::U8 | Self::U16 | Self::U32 | Self::U64 | Self::S8 | Self::S16 | Self::S32 | Self::S64)
+    matches!(
+      self,
+      Self::U4
+        | Self::U8
+        | Self::U16
+        | Self::U16x2
+        | Self::U32
+        | Self::U64
+        | Self::S4
+        | Self::S8
+        | Self::S16
+        | Self::S16x2
+        | Self::S32
+        | Self::S64
+    )
   }
 }
 
@@ -396,6 +435,7 @@ pub enum Operand<'a> {
   Mem { base: Option<&'a str>, regs: Vec<&'a str>, offset: Option<i64>, raw: String },
   Imm(&'a str),
   NegImm(&'a str),
+  ConstInt(i64, String),
   Ident(&'a str),
   SymExpr(String),
 }
@@ -421,6 +461,7 @@ impl<'a> Operand<'a> {
     match self {
       Operand::Imm(s) => parse_ptx_int(s),
       Operand::NegImm(s) => parse_ptx_int(s).map(|v| v.saturating_neg()),
+      Operand::ConstInt(v, _) => Some(*v),
       _ => None,
     }
   }
@@ -428,7 +469,7 @@ impl<'a> Operand<'a> {
   pub fn format(&self, out: &mut String) {
     match self {
       Operand::Reg(r) | Operand::Imm(r) | Operand::Ident(r) => out.push_str(r),
-      Operand::SymExpr(s) => out.push_str(s),
+      Operand::SymExpr(s) | Operand::ConstInt(_, s) => out.push_str(s),
       Operand::NegImm(r) => {
         out.push('-');
         out.push_str(r);
@@ -485,7 +526,11 @@ pub fn parse_ptx_int(s: &str) -> Option<i64> {
     u64::from_str_radix(clean, 2).ok().map(|v| v as i64)
   } else {
     let clean = s.trim_end_matches(['U', 'u']);
-    clean.parse::<i64>().ok().or_else(|| clean.parse::<u64>().ok().map(|v| v as i64))
+    if clean.len() > 1 && clean.starts_with('0') && clean.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+      u64::from_str_radix(clean, 8).ok().map(|v| v as i64)
+    } else {
+      clean.parse::<i64>().ok().or_else(|| clean.parse::<u64>().ok().map(|v| v as i64))
+    }
   }
 }
 
@@ -525,6 +570,21 @@ impl<'a> Instruction<'a> {
       // Each matrix fragment occupies one 32-bit register per thread (.x1=32b, .x2=64b, .x4=128b).
       return 32u32.saturating_mul(u32::from(self.vec_width.max(1)));
     }
+    if self.is_cp_async() {
+      if let Some(bytes) = self.operands.get(2).and_then(Operand::as_i64).filter(|&b| b > 0) {
+        return (bytes as u32).saturating_mul(8);
+      }
+    }
+    if matches!(self.opcode, "tcgen05" | "tcgen06") && (self.has_mod("ld") || self.has_mod("st")) {
+      let lane_bits = if self.has_mod("16x256b") {
+        128u32
+      } else if self.has_mod("16x128b") {
+        64u32
+      } else {
+        32u32
+      };
+      return lane_bits.saturating_mul(u32::from(self.vec_width.max(1)));
+    }
     let elem = self.dtype.map_or(32, DataType::bit_width);
     elem.saturating_mul(u32::from(self.vec_width.max(1)))
   }
@@ -542,7 +602,7 @@ impl<'a> Instruction<'a> {
       return None;
     }
     match self.operands.first()? {
-      Operand::Ident(lbl) => Some(*lbl),
+      Operand::Ident(lbl) | Operand::Reg(lbl) => Some(*lbl),
       _ => None,
     }
   }
@@ -552,7 +612,7 @@ impl<'a> Instruction<'a> {
       return None;
     }
     self.operands.iter().rev().find_map(|op| match op {
-      Operand::Ident(lbl) => Some(*lbl),
+      Operand::Ident(lbl) | Operand::Reg(lbl) => Some(*lbl),
       _ => None,
     })
   }
@@ -582,6 +642,16 @@ impl<'a> Instruction<'a> {
     matches!((shared_pos, global_pos), (Some(s), Some(g)) if s < g)
   }
 
+  /// True for TMA shared -> global stores (destination `.global` appears before source `.shared*`).
+  pub fn is_tma_smem_to_gmem(&self) -> bool {
+    if !self.is_tma() {
+      return false;
+    }
+    let shared_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("shared"));
+    let global_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("global"));
+    matches!((shared_pos, global_pos), (Some(s), Some(g)) if g < s)
+  }
+
   pub fn is_cp_async(&self) -> bool {
     self.opcode == "cp"
       && self.has_mod("async")
@@ -592,21 +662,42 @@ impl<'a> Instruction<'a> {
       && !self.has_mod("mbarrier")
   }
 
-  /// Extract the raw barrier operand string from TMA load, tcgen05/06 commit, or mbarrier instructions.
-  pub fn barrier_operand_key(&self) -> Option<&str> {
-    if self.is_tma_gmem_to_smem() {
-      return self.operands.iter().rev().find_map(|op| match op {
-        Operand::Mem { raw, .. } => Some(raw.as_str()),
-        _ => None,
-      });
+  /// Extract a canonicalized barrier operand key (`[%r7+0]` == `[%r7]`, `[bar+0x8]` == `[bar+8]`).
+  pub fn barrier_operand_key(&self) -> Option<String> {
+    fn canonical_mem(op: &Operand<'_>) -> Option<String> {
+      let Operand::Mem { base, regs, offset, raw } = op else {
+        return None;
+      };
+      let simple = !raw.contains('{')
+        && !raw.contains(',')
+        && !raw.contains('*')
+        && !raw.contains('/')
+        && !raw.contains('<')
+        && !raw.contains('>')
+        && regs.len() <= 1;
+      if !simple {
+        return Some(raw.clone());
+      }
+      let off = offset.unwrap_or(0);
+      if let Some(b) = base {
+        return Some(if off == 0 { format!("[{b}]") } else { format!("[{b}{off:+}]") });
+      }
+      if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let sym = inner.split(['+', '-']).next().unwrap_or(inner).trim();
+        if !sym.is_empty() {
+          return Some(if off == 0 { format!("[{sym}]") } else { format!("[{sym}{off:+}]") });
+        }
+      }
+      Some(raw.clone())
+    }
+
+    if self.is_tma_gmem_to_smem() || (self.is_tma() && self.has_mod("mbarrier")) {
+      return self.operands.iter().rev().find_map(canonical_mem);
     }
     if self.opcode == "mbarrier"
       || (matches!(self.opcode, "tcgen05" | "tcgen06") && self.has_mod("commit"))
     {
-      return self.operands.iter().find_map(|op| match op {
-        Operand::Mem { raw, .. } => Some(raw.as_str()),
-        _ => None,
-      });
+      return self.operands.iter().find_map(canonical_mem);
     }
     None
   }
@@ -640,6 +731,9 @@ impl<'a> Instruction<'a> {
       }
       return Vec::new();
     }
+    if matches!(self.opcode, "bar" | "barrier") && self.has_mod("red") {
+      return self.operands.first().map_or_else(Vec::new, Operand::regs);
+    }
     if matches!(
       self.opcode,
       "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "membar" | "ret" | "exit" | "trap" | "cp" | "red" | "nanosleep" | "setmaxnreg" | "prefetch" | "prefetchu"
@@ -658,6 +752,15 @@ impl<'a> Instruction<'a> {
       if p.reg != "_" {
         out.push(p.reg);
       }
+    }
+    if self.opcode == "bra" {
+      return out;
+    }
+    if self.opcode == "brx" {
+      if let Some(idx_op) = self.operands.first() {
+        out.extend(idx_op.regs());
+      }
+      return out;
     }
     if self.opcode == "call" {
       let start = usize::from(matches!(self.operands.first(), Some(Operand::ParamList(_))));
@@ -694,6 +797,8 @@ impl<'a> Instruction<'a> {
     }
     let first_is_dst = if matches!(self.opcode, "tcgen05" | "tcgen06" | "wgmma") {
       false
+    } else if matches!(self.opcode, "bar" | "barrier") && self.has_mod("red") {
+      true
     } else {
       !matches!(
         self.opcode,
@@ -760,6 +865,7 @@ pub struct KernelCaps {
   pub has_mma: bool,
   pub has_wgmma: bool,
   pub has_tcgen05: bool,
+  pub has_tcgen05_tmem: bool,
   pub has_tma: bool,
   pub has_tma_gmem_to_smem: bool,
   pub has_cp_async: bool,

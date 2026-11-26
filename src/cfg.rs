@@ -216,7 +216,7 @@ pub(crate) fn build_cfg_and_loops<'a>(
   }
 
   let (doms, rpo) = compute_dominators(&blocks);
-  let loops = detect_natural_loops(&blocks, &instructions, &doms);
+  let loops = detect_natural_loops(&blocks, &instructions, &doms, &rpo);
 
   for lp in &loops {
     for &b in &lp.body {
@@ -326,6 +326,7 @@ fn detect_natural_loops(
   blocks: &[BasicBlock<'_>],
   instructions: &[Instruction<'_>],
   idom: &[Option<usize>],
+  rpo: &[usize],
 ) -> Vec<NaturalLoop> {
   let mut by_header: BTreeMap<usize, (BTreeSet<usize>, usize)> = BTreeMap::new();
 
@@ -363,10 +364,109 @@ fn detect_natural_loops(
     }
   }
 
+  // Tarjan SCC fallback: catch irreducible / mid-entry loops missed by single-dominator back-edges.
+  let mut covered: BTreeSet<usize> = BTreeSet::new();
+  for (body, _) in by_header.values() {
+    covered.extend(body.iter().copied());
+  }
+  let mut rpo_pos: HashMap<usize, usize> = HashMap::with_capacity(rpo.len());
+  for (pos, &bid) in rpo.iter().enumerate() {
+    rpo_pos.insert(bid, pos);
+  }
+  for scc in tarjan_sccs(blocks, idom) {
+    let is_cyclic = scc.len() >= 2 || blocks[scc[0]].succs.contains(&scc[0]);
+    if !is_cyclic || scc.iter().all(|b| covered.contains(b)) {
+      continue;
+    }
+    let header = scc
+      .iter()
+      .copied()
+      .min_by_key(|b| rpo_pos.get(b).copied().unwrap_or(usize::MAX))
+      .unwrap_or(scc[0]);
+    let back_line = scc
+      .iter()
+      .copied()
+      .filter(|&b| blocks[b].succs.contains(&header))
+      .filter_map(|b| {
+        blocks[b]
+          .inst_range
+          .end
+          .checked_sub(1)
+          .filter(|&i| i >= blocks[b].inst_range.start)
+          .map(|i| instructions[i].line)
+      })
+      .next()
+      .unwrap_or(0);
+    let body: BTreeSet<usize> = scc.into_iter().collect();
+    let entry = by_header.entry(header).or_insert_with(|| (BTreeSet::new(), back_line));
+    entry.0.extend(body);
+  }
+
   by_header
     .into_iter()
     .map(|(header, (body, back_edge_line))| NaturalLoop { header, body, depth: 1, back_edge_line })
     .collect()
+}
+
+fn tarjan_sccs(blocks: &[BasicBlock<'_>], idom: &[Option<usize>]) -> Vec<Vec<usize>> {
+  let n = blocks.len();
+  let mut index = vec![usize::MAX; n];
+  let mut lowlink = vec![0usize; n];
+  let mut on_stack = vec![false; n];
+  let mut tarjan_stack: Vec<usize> = Vec::new();
+  let mut cur_idx = 0usize;
+  let mut sccs = Vec::new();
+
+  for start in 0..n {
+    if idom[start].is_none() || index[start] != usize::MAX {
+      continue;
+    }
+    // Iterative Tarjan DFS: `(node, next_succ_idx)`.
+    let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+    index[start] = cur_idx;
+    lowlink[start] = cur_idx;
+    cur_idx += 1;
+    tarjan_stack.push(start);
+    on_stack[start] = true;
+
+    while let Some((v, si)) = call_stack.last_mut() {
+      let v_id = *v;
+      if *si < blocks[v_id].succs.len() {
+        let w = blocks[v_id].succs[*si];
+        *si += 1;
+        if idom[w].is_none() {
+          continue;
+        }
+        if index[w] == usize::MAX {
+          index[w] = cur_idx;
+          lowlink[w] = cur_idx;
+          cur_idx += 1;
+          tarjan_stack.push(w);
+          on_stack[w] = true;
+          call_stack.push((w, 0));
+        } else if on_stack[w] {
+          lowlink[v_id] = lowlink[v_id].min(index[w]);
+        }
+      } else {
+        call_stack.pop();
+        if let Some(&(parent, _)) = call_stack.last() {
+          lowlink[parent] = lowlink[parent].min(lowlink[v_id]);
+        }
+        if lowlink[v_id] == index[v_id] {
+          let mut comp = Vec::new();
+          while let Some(w) = tarjan_stack.pop() {
+            on_stack[w] = false;
+            comp.push(w);
+            if w == v_id {
+              break;
+            }
+          }
+          sccs.push(comp);
+        }
+      }
+    }
+  }
+  sccs
 }
 
 fn is_ptx_special_reg(r: &str) -> bool {
@@ -389,7 +489,15 @@ fn is_ptx_special_reg(r: &str) -> bool {
   }
   matches!(
     r,
-    "%laneid"
+    "%tid"
+      | "%ntid"
+      | "%ctaid"
+      | "%nctaid"
+      | "%clusterid"
+      | "%nclusterid"
+      | "%cluster_ctaid"
+      | "%cluster_nctaid"
+      | "%laneid"
       | "%warpid"
       | "%nwarpid"
       | "%smid"
@@ -423,8 +531,8 @@ fn has_vec_lane_suffix(name: &str) -> bool {
 }
 
 /// Bitset-based CFG liveness analysis estimating peak simultaneous live 32-bit registers.
-/// Uses a forward reaching-defs pass so single-def predicated SSA writes do not leak live to entry,
-/// while preserving live ranges across conditional overwrites and partial vector-lane writes.
+/// Uses a forward reaching-defs pass so predicated/partial-lane writes do not leak live to entry
+/// across loops or preceding blocks, while preserving loop-carried values and synthetic free inputs.
 pub(crate) fn compute_max_live_32bit_regs<'a>(
   instructions: &[Instruction<'a>],
   inst_scopes: &[usize],
@@ -432,6 +540,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   rpo: &[usize],
   scope_parents: &[Option<usize>],
   reg_decls: &RegDeclMap<'a>,
+  entry_defined_regs: &[&'a str],
 ) -> u32 {
   if blocks.is_empty() || instructions.is_empty() {
     return 0;
@@ -471,6 +580,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     Some(id)
   };
 
+  let entry_ids: Vec<usize> = entry_defined_regs.iter().filter_map(|&r| intern(r, 0)).collect();
   let mut inst_defs: Vec<Vec<(usize, bool)>> = Vec::with_capacity(instructions.len());
   let mut inst_uses: Vec<Vec<usize>> = Vec::with_capacity(instructions.len());
   for (idx, inst) in instructions.iter().enumerate() {
@@ -494,11 +604,17 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   let max_iters = nb.saturating_mul(2).max(256);
 
   // Forward reaching-defs pass (registers that may already have a definition upon entering each block).
+  let mut entry_seed = vec![0u64; words];
+  for id in entry_ids {
+    entry_seed[id / 64] |= 1u64 << (id % 64);
+  }
   let mut blk_gen_def = vec![vec![0u64; words]; nb];
+  let mut ever_def = entry_seed.clone();
   for (bid, b) in blocks.iter().enumerate() {
     for idx in b.inst_range.clone() {
       for &(d, _) in &inst_defs[idx] {
         blk_gen_def[bid][d / 64] |= 1u64 << (d % 64);
+        ever_def[d / 64] |= 1u64 << (d % 64);
       }
     }
   }
@@ -520,7 +636,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     iters += 1;
     for &bid in &rpo_all {
       for w in 0..words {
-        let mut in_w = 0u64;
+        let mut in_w = if bid == 0 { entry_seed[w] } else { 0u64 };
         for &p in &blocks[bid].preds {
           in_w |= reach_out[p][w];
         }
@@ -534,8 +650,8 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     }
   }
 
-  // Per-instruction kill decision: unpredicated non-lane write always kills; predicated non-lane write
-  // kills iff no prior definition can reach it (prevents single-def SSA leaks back to kernel entry).
+  // Per-instruction kill decision: unpredicated full write always kills; predicated or first-lane write
+  // kills iff no prior definition can reach it (prevents SSA/lane-init leaks back to entry).
   let mut inst_kills: Vec<Vec<usize>> = vec![Vec::new(); instructions.len()];
   let mut cur_reach = vec![0u64; words];
   for (bid, b) in blocks.iter().enumerate() {
@@ -545,7 +661,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
       for &(d, is_partial) in &inst_defs[idx] {
         let (w, bit) = (d / 64, 1u64 << (d % 64));
         let had_prior = (cur_reach[w] & bit) != 0;
-        if !is_partial && (!is_pred || !had_prior) {
+        if (!is_partial && !is_pred) || !had_prior {
           inst_kills[idx].push(d);
         }
         cur_reach[w] |= bit;
@@ -583,7 +699,9 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
         for &s in &blocks[bid].succs {
           out_w |= live_in[s][w];
         }
-        let in_w = blk_use[bid][w] | (out_w & !blk_def[bid][w]);
+        // Mask out registers defined elsewhere that cannot yet have been defined at this block boundary.
+        out_w &= reach_out[bid][w] | !ever_def[w];
+        let in_w = (blk_use[bid][w] | (out_w & !blk_def[bid][w])) & (reach_in[bid][w] | !ever_def[w]);
         if out_w != live_out[bid][w] || in_w != live_in[bid][w] {
           live_out[bid][w] = out_w;
           live_in[bid][w] = in_w;

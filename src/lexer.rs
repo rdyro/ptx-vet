@@ -22,6 +22,10 @@ pub enum TokenKind<'a> {
   Star,
   Slash,
   LShift,
+  RShift,
+  Amp,
+  Caret,
+  Tilde,
   Equals,
 }
 
@@ -169,6 +173,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
       i += 2;
       continue;
     }
+    if b == b'>' && i + 1 < len && bytes[i + 1] == b'>' {
+      tokens.push(Token { kind: TokenKind::RShift, line });
+      i += 2;
+      continue;
+    }
     let kind = match b {
       b'{' => TokenKind::LBrace,
       b'}' => TokenKind::RBrace,
@@ -184,6 +193,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
       b'@' => TokenKind::At,
       b'!' => TokenKind::Bang,
       b'|' => TokenKind::Pipe,
+      b'&' => TokenKind::Amp,
+      b'^' => TokenKind::Caret,
+      b'~' => TokenKind::Tilde,
       b'+' => TokenKind::Plus,
       b'-' => TokenKind::Minus,
       b'*' => TokenKind::Star,

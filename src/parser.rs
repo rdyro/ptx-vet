@@ -272,11 +272,13 @@ impl<'a, 't> Parser<'a, 't> {
             kernels.push(kernel);
           }
         }
-        TokenKind::Ident(".shared") => {
+        TokenKind::Ident(s) if directive_head(s) == Some("shared") => {
           let (_, bytes) = self.parse_mem_decl();
           global_shared_bytes = global_shared_bytes.saturating_add(bytes);
         }
-        TokenKind::Ident(".global") | TokenKind::Ident(".const") | TokenKind::Ident(".tex") => {
+        TokenKind::Ident(s)
+          if matches!(directive_head(s), Some("global" | "const" | "tex")) =>
+        {
           self.bump();
           self.skip_until_semi();
         }
@@ -303,8 +305,16 @@ impl<'a, 't> Parser<'a, 't> {
     let start_tok = self.bump().unwrap();
     let start_line = start_tok.line;
 
+    let mut regs = RegSummary::default();
+    let mut reg_decls = RegDeclMap::default();
+    let mut entry_defined_regs: Vec<&'a str> = Vec::new();
+
     if matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
-      self.skip_balanced_parens();
+      if !is_entry {
+        self.parse_func_reg_params(&mut regs, &mut reg_decls, None);
+      } else {
+        self.skip_balanced_parens();
+      }
     }
 
     let name = match self.bump() {
@@ -313,7 +323,11 @@ impl<'a, 't> Parser<'a, 't> {
     };
 
     if matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
-      self.skip_balanced_parens();
+      if !is_entry {
+        self.parse_func_reg_params(&mut regs, &mut reg_decls, Some(&mut entry_defined_regs));
+      } else {
+        self.skip_balanced_parens();
+      }
     }
 
     let mut directives = KernelDirectives::default();
@@ -364,8 +378,6 @@ impl<'a, 't> Parser<'a, 't> {
     }
 
     self.bump(); // consume '{'
-    let mut regs = RegSummary::default();
-    let mut reg_decls = RegDeclMap::default();
     let mut local_decls = Vec::new();
     let mut shared_bytes = 0u64;
     let mut items = Vec::new();
@@ -396,15 +408,15 @@ impl<'a, 't> Parser<'a, 't> {
         TokenKind::Ident(".extern") | TokenKind::Ident(".visible") | TokenKind::Ident(".weak") => {
           self.bump();
         }
-        TokenKind::Ident(".reg") => {
+        TokenKind::Ident(s) if directive_head(s) == Some("reg") => {
           self.parse_reg_decl(&mut regs, &mut reg_decls, cur_scope);
         }
-        TokenKind::Ident(".local") => {
+        TokenKind::Ident(s) if directive_head(s) == Some("local") => {
           let decl_line = tok.line;
           let (decl_name, bytes) = self.parse_mem_decl();
           local_decls.push(LocalDecl { name: decl_name, bytes, line: decl_line });
         }
-        TokenKind::Ident(".shared") => {
+        TokenKind::Ident(s) if directive_head(s) == Some("shared") => {
           let (_, bytes) = self.parse_mem_decl();
           shared_bytes = shared_bytes.saturating_add(bytes);
         }
@@ -414,13 +426,12 @@ impl<'a, 't> Parser<'a, 't> {
         TokenKind::Ident(".file") => {
           self.skip_file_directive(tok.line);
         }
-        TokenKind::Ident(".pragma")
-        | TokenKind::Ident(".param")
-        | TokenKind::Ident(".const")
-        | TokenKind::Ident(".global")
-        | TokenKind::Ident(".callprototype")
-        | TokenKind::Ident(".calltargets")
-        | TokenKind::Ident(".branchtargets") => {
+        TokenKind::Ident(s)
+          if matches!(
+            directive_head(s),
+            Some("pragma" | "param" | "const" | "global" | "callprototype" | "calltargets" | "branchtargets")
+          ) =>
+        {
           self.bump();
           self.skip_until_semi();
         }
@@ -456,8 +467,15 @@ impl<'a, 't> Parser<'a, 't> {
 
     let (instructions, inst_scopes, blocks, loops, rpo) =
       build_cfg_and_loops(items, &scope_parents, &branch_targets);
-    let max_live_32bit_regs =
-      compute_max_live_32bit_regs(&instructions, &inst_scopes, &blocks, &rpo, &scope_parents, &reg_decls);
+    let max_live_32bit_regs = compute_max_live_32bit_regs(
+      &instructions,
+      &inst_scopes,
+      &blocks,
+      &rpo,
+      &scope_parents,
+      &reg_decls,
+      &entry_defined_regs,
+    );
     let mut caps = KernelCaps::default();
     for b in &blocks {
       caps.max_loop_depth = caps.max_loop_depth.max(b.loop_depth);
@@ -467,8 +485,13 @@ impl<'a, 't> Parser<'a, 't> {
         caps.has_mma = true;
       } else if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
         caps.has_wgmma = true;
-      } else if matches!(inst.opcode, "tcgen05" | "tcgen06") && inst.has_mod("mma") {
-        caps.has_tcgen05 = true;
+      } else if matches!(inst.opcode, "tcgen05" | "tcgen06") {
+        if inst.has_mod("mma") {
+          caps.has_tcgen05 = true;
+        }
+        if inst.has_mod("ld") || inst.has_mod("st") || inst.has_mod("alloc") || inst.has_mod("commit") {
+          caps.has_tcgen05_tmem = true;
+        }
       } else if inst.is_tma() {
         caps.has_tma = true;
         if inst.is_tma_gmem_to_smem() {
@@ -549,34 +572,86 @@ impl<'a, 't> Parser<'a, 't> {
     dims
   }
 
-  fn parse_reg_decl(&mut self, regs: &mut RegSummary, reg_decls: &mut RegDeclMap<'a>, scope_id: usize) {
-    self.bump(); // consume .reg
-    let mut vec_width = 1u32;
-    let mut dtype = DataType::B32;
-    while let Some(Token { kind: TokenKind::Ident(s), .. }) = self.peek() {
-      if let Some(rest) = s.strip_prefix('.') {
-        match rest {
-          "v2" => vec_width = 2,
-          "v4" => vec_width = 4,
-          "v8" => vec_width = 8,
-          _ => {
-            if let Some(dt) = DataType::parse(rest) {
-              dtype = dt;
+  fn parse_func_reg_params(
+    &mut self,
+    regs: &mut RegSummary,
+    reg_decls: &mut RegDeclMap<'a>,
+    mut seed_inputs: Option<&mut Vec<&'a str>>,
+  ) {
+    if !matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
+      return;
+    }
+    self.bump();
+    let mut depth = 1u32;
+    while let Some(tok) = self.peek() {
+      match tok.kind {
+        TokenKind::LParen => {
+          depth += 1;
+          self.bump();
+        }
+        TokenKind::RParen => {
+          depth -= 1;
+          self.bump();
+          if depth == 0 {
+            return;
+          }
+        }
+        TokenKind::Ident(s) if depth == 1 && directive_head(s) == Some("reg") => {
+          let (vec_width, dtype) = self.consume_reg_qualifiers();
+          let slots_per_reg = reg_slots_per_var(dtype, vec_width);
+          if let Some(Token { kind: TokenKind::Ident(reg_name), .. }) = self.peek() {
+            if !reg_name.starts_with('.') {
+              self.bump();
+              reg_decls.insert_exact(0, reg_name, slots_per_reg);
+              regs.add(dtype, vec_width);
+              if let Some(ref mut seeds) = seed_inputs {
+                seeds.push(reg_name);
+              }
             }
           }
         }
+        _ => {
+          self.bump();
+        }
+      }
+    }
+  }
+
+  fn consume_reg_qualifiers(&mut self) -> (u32, DataType) {
+    let mut vec_width = 1u32;
+    let mut dtype = DataType::B32;
+    let apply_dot = |s: &str, vw: &mut u32, dt: &mut DataType| {
+      for part in s.split('.').filter(|p| !p.is_empty()) {
+        match part {
+          "reg" => {}
+          "v2" => *vw = 2,
+          "v4" => *vw = 4,
+          "v8" => *vw = 8,
+          _ => {
+            if let Some(parsed) = DataType::parse(part) {
+              *dt = parsed;
+            }
+          }
+        }
+      }
+    };
+    if let Some(Token { kind: TokenKind::Ident(first), .. }) = self.bump() {
+      apply_dot(first, &mut vec_width, &mut dtype);
+    }
+    while let Some(Token { kind: TokenKind::Ident(s), .. }) = self.peek() {
+      if s.starts_with('.') {
+        apply_dot(s, &mut vec_width, &mut dtype);
         self.bump();
       } else {
         break;
       }
     }
-    let slots_per_reg = match dtype.bit_width() {
-      1 => 0,
-      4 | 8 | 16 | 32 => vec_width,
-      64 => vec_width.saturating_mul(2),
-      128 => vec_width.saturating_mul(4),
-      _ => vec_width,
-    };
+    (vec_width, dtype)
+  }
+
+  fn parse_reg_decl(&mut self, regs: &mut RegSummary, reg_decls: &mut RegDeclMap<'a>, scope_id: usize) {
+    let (vec_width, dtype) = self.consume_reg_qualifiers();
+    let slots_per_reg = reg_slots_per_var(dtype, vec_width);
     loop {
       match self.peek() {
         None | Some(Token { kind: TokenKind::Semi, .. }) => {
@@ -616,13 +691,39 @@ impl<'a, 't> Parser<'a, 't> {
   }
 
   fn parse_mem_decl(&mut self) -> (&'a str, u64) {
-    self.bump(); // consume .local or .shared
     let mut elem_bytes = 1u64;
     let mut vec_width = 1u64;
     let mut first_name: Option<&'a str> = None;
     let mut total_bytes = 0u64;
     let mut cur_elems = 1u64;
     let mut have_var = false;
+
+    let apply_mem_dot = |s: &str, elem: &mut u64, vw: &mut u64| -> bool {
+      let mut saw_align = false;
+      for part in s.split('.').filter(|p| !p.is_empty()) {
+        match part {
+          "local" | "shared" | "global" | "const" | "tex" | "param" => {}
+          "align" => saw_align = true,
+          "v2" => *vw = 2,
+          "v4" => *vw = 4,
+          "v8" => *vw = 8,
+          _ => {
+            if let Some(dt) = DataType::parse(part) {
+              *elem = u64::from(dt.bit_width().div_ceil(8));
+            }
+          }
+        }
+      }
+      saw_align
+    };
+
+    if let Some(Token { kind: TokenKind::Ident(head), .. }) = self.bump() {
+      if apply_mem_dot(head, &mut elem_bytes, &mut vec_width)
+        && matches!(self.peek().map(|t| t.kind), Some(TokenKind::Number(_)))
+      {
+        self.bump();
+      }
+    }
 
     let flush_var = |total: &mut u64, have: &mut bool, cur: &mut u64, elem: u64, vec_w: u64| {
       if *have {
@@ -643,23 +744,13 @@ impl<'a, 't> Parser<'a, 't> {
           flush_var(&mut total_bytes, &mut have_var, &mut cur_elems, elem_bytes, vec_width);
           self.bump();
         }
-        TokenKind::Ident(".align") => {
-          self.bump();
-          self.bump();
-        }
         TokenKind::Ident(s) if s.starts_with('.') => {
-          let rest = &s[1..];
-          match rest {
-            "v2" => vec_width = 2,
-            "v4" => vec_width = 4,
-            "v8" => vec_width = 8,
-            _ => {
-              if let Some(dt) = DataType::parse(rest) {
-                elem_bytes = u64::from(dt.bit_width().div_ceil(8));
-              }
-            }
-          }
           self.bump();
+          if apply_mem_dot(s, &mut elem_bytes, &mut vec_width)
+            && matches!(self.peek().map(|t| t.kind), Some(TokenKind::Number(_)))
+          {
+            self.bump();
+          }
         }
         TokenKind::Ident(s) => {
           if first_name.is_none() {
@@ -828,6 +919,7 @@ impl<'a, 't> Parser<'a, 't> {
         let mut offset: Option<i64> = None;
         let mut raw = String::from("[");
         let mut sign = 1i64;
+        let mut brace_depth = 0u32;
         while let Some(t) = self.bump() {
           match t.kind {
             TokenKind::RBracket => {
@@ -836,7 +928,7 @@ impl<'a, 't> Parser<'a, 't> {
             }
             TokenKind::Ident(s) => {
               if s.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, s) {
-                if base.is_none() {
+                if brace_depth == 0 && base.is_none() {
                   base = Some(s);
                 }
                 regs.push(s);
@@ -844,24 +936,44 @@ impl<'a, 't> Parser<'a, 't> {
               raw.push_str(s);
             }
             TokenKind::Plus => {
-              sign = 1;
+              if brace_depth == 0 {
+                sign = 1;
+              }
               raw.push('+');
             }
             TokenKind::Minus => {
-              sign = -1;
+              if brace_depth == 0 {
+                sign = -1;
+              }
               raw.push('-');
             }
             TokenKind::Number(n) => {
-              if let Some(v) = parse_ptx_int(n) {
-                let delta = v.saturating_mul(sign);
-                offset = Some(offset.unwrap_or(0).saturating_add(delta));
+              if brace_depth == 0 {
+                if let Some(v) = parse_ptx_int(n) {
+                  let delta = v.saturating_mul(sign);
+                  offset = Some(offset.unwrap_or(0).saturating_add(delta));
+                }
+                sign = 1;
               }
-              sign = 1;
               raw.push_str(n);
             }
+            TokenKind::Star => raw.push('*'),
+            TokenKind::Slash => raw.push('/'),
+            TokenKind::LShift => raw.push_str("<<"),
+            TokenKind::RShift => raw.push_str(">>"),
+            TokenKind::Amp => raw.push('&'),
+            TokenKind::Caret => raw.push('^'),
+            TokenKind::Pipe => raw.push('|'),
+            TokenKind::Tilde => raw.push('~'),
             TokenKind::Comma => raw.push_str(", "),
-            TokenKind::LBrace => raw.push('{'),
-            TokenKind::RBrace => raw.push('}'),
+            TokenKind::LBrace => {
+              brace_depth += 1;
+              raw.push('{');
+            }
+            TokenKind::RBrace => {
+              brace_depth = brace_depth.saturating_sub(1);
+              raw.push('}');
+            }
             TokenKind::LParen => raw.push('('),
             TokenKind::RParen => raw.push(')'),
             _ => {}
@@ -869,19 +981,7 @@ impl<'a, 't> Parser<'a, 't> {
         }
         Some(Operand::Mem { base, regs, offset, raw })
       }
-      TokenKind::Minus => {
-        self.bump();
-        if let Some(Token { kind: TokenKind::Number(n), .. }) = self.peek() {
-          self.bump();
-          Some(Operand::NegImm(n))
-        } else {
-          Some(Operand::Imm("-"))
-        }
-      }
-      TokenKind::Number(n) => {
-        self.bump();
-        Some(Operand::Imm(n))
-      }
+      TokenKind::Minus | TokenKind::Tilde | TokenKind::Number(_) => self.parse_const_operand(),
       TokenKind::Ident(s) => {
         self.bump();
         if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Pipe)) {
@@ -954,6 +1054,138 @@ impl<'a, 't> Parser<'a, 't> {
       _ => None,
     }
   }
+
+  fn parse_const_operand(&mut self) -> Option<Operand<'a>> {
+    // Fast path for single `Number` or `-Number` without trailing binary operators.
+    let first = self.peek()?;
+    let is_binop = |k: TokenKind<'_>| {
+      matches!(
+        k,
+        TokenKind::Plus
+          | TokenKind::Minus
+          | TokenKind::Star
+          | TokenKind::Slash
+          | TokenKind::LShift
+          | TokenKind::RShift
+          | TokenKind::Amp
+          | TokenKind::Caret
+          | TokenKind::Pipe
+      )
+    };
+    if let TokenKind::Number(n) = first.kind {
+      if !self.peek_n(1).is_some_and(|t| is_binop(t.kind)) {
+        self.bump();
+        return Some(Operand::Imm(n));
+      }
+    } else if matches!(first.kind, TokenKind::Minus) {
+      if let Some(Token { kind: TokenKind::Number(n), .. }) = self.peek_n(1) {
+        if !self.peek_n(2).is_some_and(|t| is_binop(t.kind)) {
+          self.bump();
+          self.bump();
+          return Some(Operand::NegImm(n));
+        }
+      }
+    }
+
+    let mut expr_tokens = Vec::new();
+    let mut raw = String::new();
+    let mut paren_depth = 0u32;
+    while let Some(t) = self.peek() {
+      match t.kind {
+        TokenKind::Comma | TokenKind::Semi | TokenKind::RBrace if paren_depth == 0 => break,
+        TokenKind::LParen => {
+          paren_depth += 1;
+          raw.push('(');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::RParen if paren_depth > 0 => {
+          paren_depth -= 1;
+          raw.push(')');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Number(n) => {
+          raw.push_str(n);
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Plus => {
+          raw.push('+');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Minus => {
+          raw.push('-');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Star => {
+          raw.push('*');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Slash => {
+          raw.push('/');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::LShift => {
+          raw.push_str("<<");
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::RShift => {
+          raw.push_str(">>");
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Amp => {
+          raw.push('&');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Caret => {
+          raw.push('^');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Pipe => {
+          raw.push('|');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        TokenKind::Tilde => {
+          raw.push('~');
+          expr_tokens.push(t.kind);
+          self.bump();
+        }
+        _ => break,
+      }
+    }
+    if expr_tokens.is_empty() {
+      return None;
+    }
+    if let Some(val) = eval_const_i64_expr(&expr_tokens) {
+      Some(Operand::ConstInt(val, raw))
+    } else {
+      Some(Operand::SymExpr(raw))
+    }
+  }
+}
+
+fn directive_head(s: &str) -> Option<&str> {
+  s.strip_prefix('.').and_then(|rest| rest.split('.').next())
+}
+
+fn reg_slots_per_var(dtype: DataType, vec_width: u32) -> u32 {
+  match dtype.bit_width() {
+    1 => 0,
+    4 | 8 | 16 | 32 => vec_width,
+    64 => vec_width.saturating_mul(2),
+    128 => vec_width.saturating_mul(4),
+    _ => vec_width,
+  }
 }
 
 fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u16, Option<DataType>) {
@@ -995,54 +1227,130 @@ fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u16, Option<DataTyp
     }
   }
 
+  if state_space == StateSpace::Generic
+    && matches!(opcode, "tcgen05" | "tcgen06")
+    && modifiers
+      .iter()
+      .any(|m| matches!(m.split("::").next().unwrap_or(m), "ld" | "st" | "mma" | "cp" | "shift"))
+  {
+    state_space = StateSpace::Tensor;
+  }
+
   (opcode, modifiers, state_space, vec_width, dtype)
 }
 
-/// Evaluates simple constant integer array dimension expressions (`128 * 64`, `1024 / 4`, `1 << 10`, `2 + 3 * 4`).
+/// Evaluates constant integer expressions with C/PTX operator precedence and parentheses.
 fn eval_const_dim_expr(tokens: &[TokenKind<'_>]) -> Option<u64> {
+  eval_const_i64_expr(tokens).map(|v| v.max(0) as u64)
+}
+
+fn eval_const_i64_expr(tokens: &[TokenKind<'_>]) -> Option<i64> {
+  struct Expr<'a, 't> {
+    toks: &'t [TokenKind<'a>],
+    pos: usize,
+  }
+  impl<'a, 't> Expr<'a, 't> {
+    fn peek(&self) -> Option<TokenKind<'a>> {
+      self.toks.get(self.pos).copied()
+    }
+    fn parse_bitor(&mut self) -> Option<i64> {
+      let mut lhs = self.parse_bitxor()?;
+      while matches!(self.peek(), Some(TokenKind::Pipe)) {
+        self.pos += 1;
+        lhs |= self.parse_bitxor()?;
+      }
+      Some(lhs)
+    }
+    fn parse_bitxor(&mut self) -> Option<i64> {
+      let mut lhs = self.parse_bitand()?;
+      while matches!(self.peek(), Some(TokenKind::Caret)) {
+        self.pos += 1;
+        lhs ^= self.parse_bitand()?;
+      }
+      Some(lhs)
+    }
+    fn parse_bitand(&mut self) -> Option<i64> {
+      let mut lhs = self.parse_shift()?;
+      while matches!(self.peek(), Some(TokenKind::Amp)) {
+        self.pos += 1;
+        lhs &= self.parse_shift()?;
+      }
+      Some(lhs)
+    }
+    fn parse_shift(&mut self) -> Option<i64> {
+      let mut lhs = self.parse_add()?;
+      while let Some(op @ (TokenKind::LShift | TokenKind::RShift)) = self.peek() {
+        self.pos += 1;
+        let sh = self.parse_add()?.clamp(0, 63) as u32;
+        lhs = match op {
+          TokenKind::LShift => lhs.wrapping_shl(sh),
+          TokenKind::RShift => lhs.wrapping_shr(sh),
+          _ => unreachable!(),
+        };
+      }
+      Some(lhs)
+    }
+    fn parse_add(&mut self) -> Option<i64> {
+      let mut lhs = self.parse_mul()?;
+      while let Some(op @ (TokenKind::Plus | TokenKind::Minus)) = self.peek() {
+        self.pos += 1;
+        let rhs = self.parse_mul()?;
+        lhs = match op {
+          TokenKind::Plus => lhs.saturating_add(rhs),
+          TokenKind::Minus => lhs.saturating_sub(rhs),
+          _ => unreachable!(),
+        };
+      }
+      Some(lhs)
+    }
+    fn parse_mul(&mut self) -> Option<i64> {
+      let mut lhs = self.parse_unary()?;
+      while let Some(op @ (TokenKind::Star | TokenKind::Slash)) = self.peek() {
+        self.pos += 1;
+        let rhs = self.parse_unary()?;
+        lhs = match op {
+          TokenKind::Star => lhs.saturating_mul(rhs),
+          TokenKind::Slash => lhs.checked_div(rhs).unwrap_or(0),
+          _ => unreachable!(),
+        };
+      }
+      Some(lhs)
+    }
+    fn parse_unary(&mut self) -> Option<i64> {
+      match self.peek()? {
+        TokenKind::Plus => {
+          self.pos += 1;
+          self.parse_unary()
+        }
+        TokenKind::Minus => {
+          self.pos += 1;
+          self.parse_unary().map(i64::saturating_neg)
+        }
+        TokenKind::Tilde => {
+          self.pos += 1;
+          self.parse_unary().map(|v| !v)
+        }
+        TokenKind::LParen => {
+          self.pos += 1;
+          let v = self.parse_bitor()?;
+          if !matches!(self.peek(), Some(TokenKind::RParen)) {
+            return None;
+          }
+          self.pos += 1;
+          Some(v)
+        }
+        TokenKind::Number(n) => {
+          self.pos += 1;
+          parse_ptx_int(n)
+        }
+        _ => None,
+      }
+    }
+  }
   if tokens.is_empty() {
     return None;
   }
-  // Pass 1: fold `*`, `/`, and `<<` (higher precedence than `+`/`-`).
-  let mut terms: Vec<u64> = Vec::new();
-  let mut add_ops: Vec<TokenKind<'_>> = Vec::new();
-  let mut i = 0usize;
-
-  let mut cur = match tokens.get(i)? {
-    TokenKind::Number(n) => parse_ptx_int(n)?.max(0) as u64,
-    _ => return None,
-  };
-  i += 1;
-
-  while i < tokens.len() {
-    let op = tokens[i];
-    i += 1;
-    let rhs = match tokens.get(i)? {
-      TokenKind::Number(n) => parse_ptx_int(n)?.max(0) as u64,
-      _ => return None,
-    };
-    i += 1;
-    match op {
-      TokenKind::Star => cur = cur.saturating_mul(rhs),
-      TokenKind::Slash => cur = cur.checked_div(rhs).unwrap_or(0),
-      TokenKind::LShift => cur = cur.checked_shl(rhs.min(63) as u32).unwrap_or(u64::MAX),
-      TokenKind::Plus | TokenKind::Minus => {
-        terms.push(cur);
-        add_ops.push(op);
-        cur = rhs;
-      }
-      _ => return None,
-    }
-  }
-  terms.push(cur);
-
-  let mut acc = terms[0];
-  for (op, &rhs) in add_ops.iter().zip(terms.iter().skip(1)) {
-    match op {
-      TokenKind::Plus => acc = acc.saturating_add(rhs),
-      TokenKind::Minus => acc = acc.saturating_sub(rhs),
-      _ => {}
-    }
-  }
-  Some(acc)
+  let mut e = Expr { toks: tokens, pos: 0 };
+  let val = e.parse_bitor()?;
+  (e.pos == tokens.len()).then_some(val)
 }

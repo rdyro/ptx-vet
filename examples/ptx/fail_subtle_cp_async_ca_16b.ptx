@@ -23,8 +23,8 @@
 $L__kloop:
   cp.async.wait_group 1;
   bar.sync 0;
-  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r4, %r5, %r6, %r7}, [%r1];
-  ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%r8, %r9}, [%r2];
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r4, %r5, %r6, %r7}, [%r1];
+  ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%r8, %r9}, [%r2];
   mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r4, %r5, %r6, %r7}, {%r8, %r9}, {%f0, %f1, %f2, %f3};
   // Subtle bug: .ca instead of .cg on 16B tile load pollutes L1 data cache.
   cp.async.ca.shared.global [%r3], [%rd2], 16;

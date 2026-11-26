@@ -411,7 +411,7 @@ impl Rule for Tcgen05SyncHazardRule {
       .iter()
       .filter(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("commit"))
       .collect();
-    let wait_bars: HashSet<&str> = kernel
+    let wait_bars: HashSet<String> = kernel
       .instructions
       .iter()
       .filter(|i| i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait")))
@@ -425,7 +425,7 @@ impl Rule for Tcgen05SyncHazardRule {
     let commit_bar_awaited = !commits.is_empty()
       && has_any_wait
       && commits.iter().any(|c| match c.barrier_operand_key() {
-        Some(b) => wait_bars.is_empty() || wait_bars.contains(b),
+        Some(b) => wait_bars.is_empty() || wait_bars.contains(&b),
         None => true,
       });
 

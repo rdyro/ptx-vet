@@ -239,7 +239,7 @@ impl Rule for UnpipelinedTmaLoopRule {
           if !same_iter_after {
             continue;
           }
-          let bar_matches = match (tma_bar, w.barrier_operand_key()) {
+          let bar_matches = match (tma_bar.as_deref(), w.barrier_operand_key().as_deref()) {
             (Some(a), Some(b)) => a == b,
             _ => true,
           };
