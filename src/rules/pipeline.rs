@@ -326,6 +326,12 @@ impl Rule for ExcessiveBarSyncRule {
     }
 
     for lp in &kernel.loops {
+      // Only enforce per-iteration barrier budgets on innermost loops; outer persistent tile loops
+      // legitimately bracket inner pipelines with prologue prefetch and epilogue drain barriers.
+      let has_nested_loop = lp.body.iter().any(|&bid| kernel.blocks[bid].loop_depth > lp.depth);
+      if has_nested_loop {
+        continue;
+      }
       let mut bars: Vec<&Instruction<'_>> = Vec::new();
       let mut async_stages = 0usize;
       for &bid in &lp.body {
