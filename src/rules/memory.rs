@@ -423,16 +423,12 @@ impl Rule for SerializingAtomicsRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    let bad: Vec<&Instruction<'_>> = kernel
-      .instructions
-      .iter()
-      .filter(|i| {
-        i.loop_depth >= 1
-          && ((i.opcode == "atom"
-            && matches!(i.state_space, StateSpace::Global | StateSpace::Shared | StateSpace::Generic))
-            || (i.opcode == "red" && (i.has_mod("acq_rel") || i.has_mod("sys"))))
-      })
-      .collect();
+    let is_mem_atomic = |i: &&Instruction<'_>| {
+      i.loop_depth >= 1
+        && matches!(i.opcode, "atom" | "red")
+        && matches!(i.state_space, StateSpace::Global | StateSpace::Shared | StateSpace::Generic)
+    };
+    let bad: Vec<&Instruction<'_>> = kernel.instructions.iter().filter(is_mem_atomic).collect();
 
     if let Some(first) = bad.first() {
       // Only downgrade predicated tile-scheduler atomics that sit strictly in an outer loop
@@ -448,7 +444,14 @@ impl Rule for SerializingAtomicsRule {
           .max_by_key(|lp| lp.depth);
         enclosing.is_some_and(|lp| has_nested_compute_loop(kernel, lp))
       };
-      let sev = if bad.iter().all(is_outer_scheduler) { Severity::Warn } else { Severity::Reject };
+      let all_relaxed_red = bad.iter().all(|i| {
+        i.opcode == "red" && !i.has_mod("acq_rel") && !i.has_mod("sys")
+      });
+      let sev = if bad.iter().all(is_outer_scheduler) || (all_relaxed_red && bad.len() < 4) {
+        Severity::Warn
+      } else {
+        Severity::Reject
+      };
       return vec![Finding {
         rule_id: self.id().into(),
         severity: sev,
@@ -457,8 +460,8 @@ impl Rule for SerializingAtomicsRule {
         loop_depth: first.loop_depth,
         instruction: first.format_short(),
         count: bad.len(),
-        why_slow: "Atomics inside a loop serialize contending threads on L2/SMEM banks and stall memory pipelines every iteration.".into(),
-        mgpu_fix: "Accumulate partial results in registers inside the loop, warp/CTA reduce once, and emit a single atomic or store in the epilogue.".into(),
+        why_slow: "Atomics or global/shared reductions inside a loop serialize contending threads on L2/SMEM banks and stall memory pipelines every iteration.".into(),
+        mgpu_fix: "Accumulate partial results in registers inside the loop, warp/CTA reduce once, and emit a single plgpu.atomic_add or store in the epilogue.".into(),
       }];
     }
     Vec::new()

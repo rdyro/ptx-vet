@@ -1,0 +1,33 @@
+// Slightly wrong vectorized manual staging: 128-bit ld.global.v4 + selp zero-fill + st.shared.v4 in loop
+// Vectorized widths pass narrow-gmem/narrow-smem, but selp taint catches manual-gmem-to-smem-staging!
+// Expected: REJECT (manual-gmem-to-smem-staging only)
+.version 8.5
+.target sm_90
+.address_size 64
+
+.visible .entry subtle_masked_manual_staging(
+  .param .u64 in_ptr,
+  .param .u64 out_ptr
+)
+.maxntid 128, 1, 1
+{
+  .reg .pred %p<3>;
+  .reg .b32 %r<16>;
+  .reg .b64 %rd<4>;
+  .shared .align 128 .b8 smem[16384];
+  mov.u32 %r0, 0;
+$L__stage:
+  @%p1 ld.global.v4.b32 {%r4, %r5, %r6, %r7}, [%rd0];
+  selp.b32 %r8, %r4, 0, %p1;
+  selp.b32 %r9, %r5, 0, %p1;
+  selp.b32 %r10, %r6, 0, %p1;
+  selp.b32 %r11, %r7, 0, %p1;
+  st.shared.v4.b32 [%r1], {%r8, %r9, %r10, %r11};
+  bar.sync 0;
+  ld.shared.v4.b32 {%r12, %r13, %r14, %r15}, [%r1];
+  st.global.v4.b32 [%rd1], {%r12, %r13, %r14, %r15};
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p2, %r0, 32;
+  @%p2 bra $L__stage;
+  ret;
+}

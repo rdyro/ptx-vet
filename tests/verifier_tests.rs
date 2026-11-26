@@ -1057,3 +1057,95 @@ $L__w:
 "#;
   assert!(has_rule(mismatch, "tcgen05-sync-hazard"));
 }
+
+#[test]
+fn div_full_without_ftz_warns_and_relaxed_red_in_loop_scales_severity() {
+  // div.full.f32 without .ftz is fast full-range div (Warn, not Reject).
+  let div_full_no_ftz = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry div_full_warn(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .f32 %f<4>;
+  mov.u32 %r0, 0;
+$L__k:
+  div.full.f32 %f1, %f2, %f3;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 16;
+  @%p0 bra $L__k;
+  ret;
+}
+"#;
+  let rep = vet_ptx(div_full_no_ftz, &VetOptions::default()).unwrap();
+  assert_eq!(rep.findings.len(), 1);
+  assert_eq!(rep.findings[0].rule_id, "unapprox-fp32-in-loop");
+  assert_eq!(rep.findings[0].severity, Severity::Warn);
+
+  // Relaxed red.global: 1 in loop -> Warn; 4 in loop -> Reject; outside loop -> Pass.
+  let red_one = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry red_one(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .f32 %f<2>;
+  .reg .b64 %rd<2>;
+  mov.u32 %r0, 0;
+$L__k:
+  red.global.relaxed.gpu.add.f32 [%rd0], %f0;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 16;
+  @%p0 bra $L__k;
+  ret;
+}
+"#;
+  let rep_one = vet_ptx(red_one, &VetOptions::default()).unwrap();
+  assert!(rep_one
+    .findings
+    .iter()
+    .any(|f| f.rule_id == "serializing-atomics-in-loop" && f.severity == Severity::Warn));
+
+  let red_tile = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry red_tile(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .f32 %f<4>;
+  .reg .b64 %rd<4>;
+  mov.u32 %r0, 0;
+$L__k:
+  red.global.relaxed.gpu.add.f32 [%rd0], %f0;
+  red.global.relaxed.gpu.add.f32 [%rd1], %f1;
+  red.global.relaxed.gpu.add.f32 [%rd2], %f2;
+  red.global.relaxed.gpu.add.f32 [%rd3], %f3;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 16;
+  @%p0 bra $L__k;
+  ret;
+}
+"#;
+  let rep_tile = vet_ptx(red_tile, &VetOptions::default()).unwrap();
+  assert!(rep_tile
+    .findings
+    .iter()
+    .any(|f| f.rule_id == "serializing-atomics-in-loop" && f.severity == Severity::Reject));
+
+  let red_epi = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry red_epi(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .f32 %f<2>;
+  .reg .b64 %rd<2>;
+  red.global.relaxed.gpu.add.f32 [%rd0], %f0;
+  ret;
+}
+"#;
+  let rep_epi = vet_ptx(red_epi, &VetOptions::default()).unwrap();
+  assert!(rep_epi.findings.is_empty(), "epilogue red.global.relaxed should pass: {:?}", rep_epi.findings);
+}

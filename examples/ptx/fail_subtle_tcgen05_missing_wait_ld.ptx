@@ -1,0 +1,39 @@
+// Slightly wrong Blackwell DC (sm_100a) tcgen05 GEMM: 1 deleted line (missing tcgen05.wait::ld after tcgen05.ld)
+// Expected: REJECT (tcgen05-sync-hazard only)
+.version 9.1
+.target sm_100a
+.address_size 64
+
+.visible .entry subtle_tcgen05_missing_wait_ld(
+  .param .u64 a_tmap,
+  .param .u64 b_tmap,
+  .param .u64 c_ptr
+)
+.maxntid 128, 1, 1
+.reqnctapercluster 2, 1, 1
+{
+  .reg .pred %p<4>;
+  .reg .b32 %r<32>;
+  .reg .b64 %rd<16>;
+  .shared .align 128 .b8 smem_buf[65536];
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+  mov.u32 %r0, 0;
+$L__kloop:
+$L__tma_wait:
+  mbarrier.try_wait.parity.shared.b64 %p1, [%r7], %r8, %r9;
+  @!%p1 bra $L__tma_wait;
+  ld.shared.b32 %r2, [%r1];
+  tcgen05.mma.cta_group::1.kind::f16 [%r2], %rd2, %rd3, %r3, %p2;
+  tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p3, %r0, 32;
+  @%p3 bra $L__kloop;
+$L__mma_wait:
+  mbarrier.try_wait.parity.shared.b64 %p1, [%r10], %r11, %r9;
+  @!%p1 bra $L__mma_wait;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r16, %r17, %r18, %r19}, [%r2];
+  // Subtle bug: missing `tcgen05.wait::ld.sync.aligned;` before consuming TMEM-loaded registers!
+  st.global.v4.b32 [%rd6], {%r16, %r17, %r18, %r19};
+  ret;
+}

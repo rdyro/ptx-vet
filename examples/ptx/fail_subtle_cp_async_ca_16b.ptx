@@ -1,0 +1,38 @@
+// Slightly wrong Ampere (sm_80) pipelined MMA GEMM: 1-char cache qualifier bug (.ca instead of .cg on 16B cp.async)
+// Expected: REJECT (cp-async-l1-pollution only)
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry subtle_cp_async_ca_16b(
+  .param .u64 a_ptr,
+  .param .u64 b_ptr,
+  .param .u64 c_ptr
+)
+.maxntid 128, 1, 1
+.minnctapersm 2
+{
+  .reg .pred %p<2>;
+  .reg .b32 %r<24>;
+  .reg .f32 %f<8>;
+  .reg .b64 %rd<8>;
+  .shared .align 128 .b8 smem[32768];
+  cp.async.cg.shared.global [%r1], [%rd1], 16;
+  cp.async.commit_group;
+  mov.u32 %r0, 0;
+$L__kloop:
+  cp.async.wait_group 1;
+  bar.sync 0;
+  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r4, %r5, %r6, %r7}, [%r1];
+  ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%r8, %r9}, [%r2];
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r4, %r5, %r6, %r7}, {%r8, %r9}, {%f0, %f1, %f2, %f3};
+  // Subtle bug: .ca instead of .cg on 16B tile load pollutes L1 data cache.
+  cp.async.ca.shared.global [%r3], [%rd2], 16;
+  cp.async.commit_group;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 64;
+  @%p0 bra $L__kloop;
+  cp.async.wait_group 0;
+  st.global.v4.f32 [%rd4], {%f0, %f1, %f2, %f3};
+  ret;
+}
