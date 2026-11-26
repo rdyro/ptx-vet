@@ -30,10 +30,31 @@ impl VetOptions {
     if let Some(p) = loaded.overrides.profile {
       self.profile = p;
     }
-    self.allow_rules.extend(loaded.overrides.allow);
-    self.enable_rules.extend(loaded.overrides.enable);
+    for id in loaded.overrides.allow {
+      self.enable_rules.remove(&id);
+      self.allow_rules.insert(id);
+    }
+    for id in loaded.overrides.enable {
+      self.allow_rules.remove(&id);
+      self.enable_rules.insert(id);
+    }
     self.severity_overrides.extend(loaded.overrides.severity_overrides);
     self.custom_rules.extend(loaded.rules);
+  }
+
+  /// Validates that custom rules have unique IDs that do not collide with built-in rule IDs.
+  pub fn validate_custom_rules(&self) -> Result<(), String> {
+    let builtins: BTreeSet<String> = default_rules().into_iter().map(|r| r.id().to_string()).collect();
+    let mut seen = BTreeSet::new();
+    for c in &self.custom_rules {
+      if builtins.contains(&c.id) {
+        return Err(format!("custom rule id '{}' collides with a built-in rule", c.id));
+      }
+      if !seen.insert(&c.id) {
+        return Err(format!("duplicate custom rule id '{}'", c.id));
+      }
+    }
+    Ok(())
   }
 }
 
@@ -61,6 +82,9 @@ pub fn vet_ptx_with_rules(
     }
     for rule in rules {
       let id = rule.id();
+      if ctx.arch.sm < rule.min_sm() {
+        continue;
+      }
       if opts.allow_rules.contains(id) {
         continue;
       }

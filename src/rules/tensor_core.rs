@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::ir::{DataType, GpuGen, Instruction, KernelIr, StateSpace};
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
@@ -26,21 +28,32 @@ impl Rule for ScalarSmemForMmaRule {
         && !i.has_mod("volatile")
     };
 
+    let uses_fast_feed = kernel.caps.has_ldmatrix || kernel.caps.has_wgmma || kernel.caps.has_tcgen05;
+
     let in_loop: Vec<&Instruction<'_>> =
       kernel.instructions.iter().filter(|i| i.loop_depth >= 1 && is_narrow_smem_ld(i)).collect();
-    let bulk: Vec<&Instruction<'_>> = if in_loop.is_empty() {
-      kernel.instructions.iter().filter(is_narrow_smem_ld).collect()
-    } else {
-      Vec::new()
-    };
+    let in_loop_sub32: Vec<&Instruction<'_>> =
+      in_loop.iter().copied().filter(|i| i.transfer_bits() <= 16).collect();
+    let outside_loop: Vec<&Instruction<'_>> =
+      kernel.instructions.iter().filter(|i| i.loop_depth == 0 && is_narrow_smem_ld(i)).collect();
 
-    let uses_fast_feed = kernel.caps.has_ldmatrix || kernel.caps.has_wgmma || kernel.caps.has_tcgen05;
-    let loop_threshold = if uses_fast_feed { 4 } else { 2 };
-
-    let hits = if in_loop.len() >= loop_threshold {
+    // When fast TC feeds (ldmatrix/wgmma/tcgen05) are active, allow up to 5 32-bit scalar SMEM reads
+    // (TMEM base addr, online softmax m/l stats, tile scheduler metadata), while rejecting sub-32-bit
+    // scalar element loads or large unvectorized bursts.
+    let hits = if uses_fast_feed {
+      if in_loop_sub32.len() >= 2 {
+        in_loop_sub32
+      } else if in_loop.len() >= 6 {
+        in_loop
+      } else if outside_loop.len() >= 8 {
+        outside_loop
+      } else {
+        return Vec::new();
+      }
+    } else if in_loop.len() >= 2 {
       in_loop
-    } else if bulk.len() >= 4 {
-      bulk
+    } else if outside_loop.len() >= 4 {
+      outside_loop
     } else {
       return Vec::new();
     };
@@ -70,23 +83,24 @@ impl Rule for HotLoopLayoutRelayoutRule {
     "hot-loop-layout-relayout"
   }
   fn summary(&self) -> &str {
-    "Rejects non-butterfly shfl.sync.idx or dense prmt.b32 floods inside loops (silent layout relayout)"
+    "Rejects dynamic-lane shfl.sync.idx or dense prmt.b32 floods inside loops (silent layout relayout)"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    let shfl_idx: Vec<&Instruction<'_>> = kernel
+    // Only dynamic-lane shfl.sync.idx (register lane operand) indicates layout relayout;
+    // constant-immediate lane indices (e.g. 0 or 31) are uniform warp broadcasts.
+    let dynamic_shfl_idx: Vec<&Instruction<'_>> = kernel
       .instructions
       .iter()
-      .filter(|i| i.loop_depth >= 1 && i.opcode == "shfl" && i.has_exact_mod("idx"))
-      .collect();
-
-    let non_bcast_shfl: Vec<&Instruction<'_>> = shfl_idx
-      .iter()
-      .copied()
-      .filter(|i| i.operands.get(2).and_then(|o| o.as_i64()) != Some(0))
+      .filter(|i| {
+        i.loop_depth >= 1
+          && i.opcode == "shfl"
+          && i.has_exact_mod("idx")
+          && i.operands.get(2).and_then(|o| o.as_i64()).is_none()
+      })
       .collect();
 
     let prmts: Vec<&Instruction<'_>> = kernel
@@ -96,12 +110,10 @@ impl Rule for HotLoopLayoutRelayoutRule {
       .collect();
 
     let mut out = Vec::new();
-    if non_bcast_shfl.len() >= 2
-      || (!non_bcast_shfl.is_empty() && kernel.caps.has_any_tensor_core())
-      || shfl_idx.len() >= 4
+    if dynamic_shfl_idx.len() >= 2
+      || (!dynamic_shfl_idx.is_empty() && kernel.caps.has_any_tensor_core())
     {
-      let hits = if !non_bcast_shfl.is_empty() { &non_bcast_shfl } else { &shfl_idx };
-      let first = hits[0];
+      let first = dynamic_shfl_idx[0];
       out.push(Finding {
         rule_id: self.id().into(),
         severity: Severity::Reject,
@@ -109,8 +121,8 @@ impl Rule for HotLoopLayoutRelayoutRule {
         line: first.line,
         loop_depth: first.loop_depth,
         instruction: first.format_short(),
-        count: hits.len(),
-        why_slow: "In-loop shfl.sync.idx cross-lane permutations indicate an implicit register-layout conversion between producer and consumer, stalling the inner loop on warp shuffle bandwidth.".into(),
+        count: dynamic_shfl_idx.len(),
+        why_slow: "In-loop dynamic shfl.sync.idx cross-lane permutations indicate an implicit register-layout conversion between producer and consumer, stalling the inner loop on warp shuffle bandwidth.".into(),
         mgpu_fix: "Align fragment layouts explicitly (e.g. plgpu.Layout.WGMMA / WGMMA_ROW) or pass through swizzled SMEM; inspect MOSAIC_GPU_DUMP_CONSTRAINT_SYSTEM=1.".into(),
       });
     } else if prmts.len() >= 4 {
@@ -157,8 +169,10 @@ impl Rule for F32FmaLoopMissedTcRule {
 
     for lp in &kernel.loops {
       let mut fmas: Vec<&Instruction<'_>> = Vec::new();
+      let mut fma_defs: HashSet<&str> = HashSet::new();
       let mut accum_fmas = 0usize;
-      let mut load_elements = 0usize;
+      let mut load_elems_32b = 0usize;
+      let mut has_async_load = false;
 
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
@@ -185,18 +199,29 @@ impl Rule for F32FmaLoopMissedTcRule {
             }
             let dst = inst.operands.first().map(|o| o.regs()).unwrap_or_default();
             let addend = inst.operands.get(3).map(|o| o.regs()).unwrap_or_default();
-            if !dst.is_empty() && dst.iter().any(|d| addend.contains(d)) {
+            // Count both in-place accumulation (`dst == addend`) and SSA chained accumulation
+            // (addend produced by an earlier FMA in this loop, as emitted by LLVM unrolled GEMMs).
+            if !dst.is_empty()
+              && (dst.iter().any(|d| addend.contains(d))
+                || addend.iter().any(|a| fma_defs.contains(a)))
+            {
               accum_fmas += 1;
+            }
+            for d in dst {
+              fma_defs.insert(d);
             }
             fmas.push(inst);
           } else if inst.opcode == "ld" && matches!(inst.state_space, StateSpace::Global | StateSpace::Shared) {
-            load_elements += usize::from(inst.vec_width.max(1));
+            load_elems_32b += (inst.transfer_bits().div_ceil(32)) as usize;
+          } else if inst.is_tma_gmem_to_smem() || inst.is_cp_async() {
+            has_async_load = true;
           }
         }
       }
 
+      let high_intensity = !has_async_load && fmas.len() > load_elems_32b * 2;
       if (fmas.len() >= 16 && accum_fmas >= 2)
-        || (fmas.len() >= 8 && (accum_fmas >= 4 || fmas.len() > load_elements * 2))
+        || (fmas.len() >= 8 && (accum_fmas >= 4 || high_intensity))
       {
         let first = fmas[0];
         return vec![Finding {
@@ -208,7 +233,7 @@ impl Rule for F32FmaLoopMissedTcRule {
           instruction: first.format_short(),
           count: fmas.len(),
           why_slow: format!(
-            "Inner loop executes {} floating-point FMAs ({} self-accumulating) with zero Tensor Core instructions, forfeiting 8x-32x matrix throughput.",
+            "Inner loop executes {} floating-point FMAs ({} accumulating) with zero Tensor Core instructions, forfeiting 8x-32x matrix throughput.",
             fmas.len(), accum_fmas
           ),
           mgpu_fix: "Lower contractions via plgpu.wgmma (Hopper), plgpu.tcgen05_mma (Blackwell DC), plgpu.mma (Ampere/Ada/RTX 50), or tiled jnp.dot.".into(),
@@ -387,7 +412,6 @@ impl Rule for LegacyMmaOnHopperPlusRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
-    // Consumer Blackwell (sm_120/sm_121) lacks wgmma and tcgen05, so mma.sync IS the native Tensor Core op there!
     let expected = match ctx.arch.gen() {
       GpuGen::Hopper if ctx.arch.has_wgmma() => "wgmma.mma_async (plgpu.wgmma)",
       GpuGen::BlackwellDc | GpuGen::Rubin if ctx.arch.has_tcgen05() => "tcgen05.mma (plgpu.tcgen05_mma)",

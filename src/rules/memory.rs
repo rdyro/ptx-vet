@@ -115,7 +115,7 @@ impl Rule for NarrowSmemStoreRule {
           severity: Severity::Warn,
           kernel: kernel.name.to_string(),
           line: first.line,
-          loop_depth: 0,
+          loop_depth: first.loop_depth,
           instruction: first.format_short(),
           count: unrolled.len(),
           why_slow: format!(
@@ -147,6 +147,10 @@ impl Rule for NarrowGmemInLoopRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    let is_sync_flag = |i: &Instruction<'_>| {
+      i.has_mod("acquire") || i.has_mod("release") || i.has_mod("volatile")
+    };
+
     let scalar_loop: Vec<&Instruction<'_>> = kernel
       .instructions
       .iter()
@@ -155,6 +159,7 @@ impl Rule for NarrowGmemInLoopRule {
           && matches!(i.opcode, "ld" | "st")
           && i.state_space == StateSpace::Global
           && i.transfer_bits() <= 32
+          && !is_sync_flag(i)
       })
       .collect();
 
@@ -187,6 +192,7 @@ impl Rule for NarrowGmemInLoopRule {
             && matches!(i.opcode, "ld" | "st")
             && i.state_space == StateSpace::Global
             && i.transfer_bits() == 64
+            && !is_sync_flag(i)
         })
         .collect();
       if b64_loop.len() >= 4 {
@@ -233,19 +239,58 @@ impl Rule for ManualGmemToSmemRule {
       return Vec::new();
     }
 
+    // Small fixed-point forward dataflow so rotated/reordered CFG blocks are handled accurately.
     let mut out_states: Vec<HashMap<&str, usize>> = vec![HashMap::new(); kernel.blocks.len()];
-    let mut hits: Vec<(usize, u32, String)> = Vec::new();
-
-    for block in &kernel.blocks {
-      let mut gmem_regs: HashMap<&str, usize> = HashMap::new();
-      for &p in &block.preds {
-        if p < block.id {
+    let mut changed = true;
+    let mut iter = 0usize;
+    while changed && iter < 8 {
+      changed = false;
+      iter += 1;
+      for block in &kernel.blocks {
+        let mut gmem_regs: HashMap<&str, usize> = HashMap::new();
+        for &p in &block.preds {
           for (&r, &l) in &out_states[p] {
             gmem_regs.entry(r).or_insert(l);
           }
         }
+        for inst in &kernel.instructions[block.inst_range.clone()] {
+          if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
+            for r in inst.dst_regs() {
+              gmem_regs.insert(r, inst.line);
+            }
+          } else if inst.opcode == "mov" {
+            if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
+              if let Some(l) = src.regs().into_iter().find_map(|r| gmem_regs.get(r).copied()) {
+                for r in dst.regs() {
+                  gmem_regs.insert(r, l);
+                }
+                continue;
+              }
+            }
+            for r in inst.dst_regs() {
+              gmem_regs.remove(r);
+            }
+          } else if !(inst.opcode == "st" && inst.state_space == StateSpace::Shared) {
+            for r in inst.dst_regs() {
+              gmem_regs.remove(r);
+            }
+          }
+        }
+        if out_states[block.id] != gmem_regs {
+          out_states[block.id] = gmem_regs;
+          changed = true;
+        }
       }
+    }
 
+    let mut hits: Vec<(usize, u32, String)> = Vec::new();
+    for block in &kernel.blocks {
+      let mut gmem_regs: HashMap<&str, usize> = HashMap::new();
+      for &p in &block.preds {
+        for (&r, &l) in &out_states[p] {
+          gmem_regs.entry(r).or_insert(l);
+        }
+      }
       for inst in &kernel.instructions[block.inst_range.clone()] {
         if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
           for r in inst.dst_regs() {
@@ -255,8 +300,7 @@ impl Rule for ManualGmemToSmemRule {
         }
         if inst.opcode == "mov" {
           if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-            let src_line = src.regs().into_iter().find_map(|r| gmem_regs.get(r).copied());
-            if let Some(l) = src_line {
+            if let Some(l) = src.regs().into_iter().find_map(|r| gmem_regs.get(r).copied()) {
               for r in dst.regs() {
                 gmem_regs.insert(r, l);
               }
@@ -276,7 +320,6 @@ impl Rule for ManualGmemToSmemRule {
           gmem_regs.remove(r);
         }
       }
-      out_states[block.id] = gmem_regs;
     }
 
     let in_loop_hits: Vec<_> = hits.iter().filter(|h| h.1 >= 1).collect();
@@ -316,7 +359,7 @@ impl Rule for CpAsyncL1PollutionRule {
     "Flags cp.async.ca on 16-byte global-to-shared copies that should use .cg to bypass L1"
   }
   fn default_severity(&self) -> Severity {
-    Severity::Warn
+    Severity::Reject
   }
   fn min_sm(&self) -> u32 {
     80
@@ -388,9 +431,14 @@ impl Rule for SerializingAtomicsRule {
       .collect();
 
     if let Some(first) = bad.first() {
+      // Predicated single-thread tile-scheduler atomics in an outer persistent loop are a Warn, not Reject.
+      let all_outer_predicated = bad
+        .iter()
+        .all(|i| i.predicate.is_some() && i.loop_depth < kernel.caps.max_loop_depth);
+      let sev = if all_outer_predicated { Severity::Warn } else { Severity::Reject };
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: Severity::Reject,
+        severity: sev,
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,
@@ -414,7 +462,7 @@ impl Rule for GenericAddrSpaceRule {
     "Flags generic-address-space ld/st inside loops lacking explicit .global/.shared qualifier"
   }
   fn default_severity(&self) -> Severity {
-    Severity::Warn
+    Severity::Reject
   }
   fn is_memory_or_pipeline(&self) -> bool {
     true
@@ -468,12 +516,9 @@ impl Rule for MissingTmaOnHopperPlusRule {
   fn min_sm(&self) -> u32 {
     90
   }
-  fn is_memory_or_pipeline(&self) -> bool {
-    true
-  }
 
   fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
-    if !ctx.arch.has_tma() || !kernel.caps.has_any_tensor_core() || kernel.caps.has_tma {
+    if !ctx.arch.has_tma() || !kernel.caps.has_any_tensor_core() || kernel.caps.has_tma_gmem_to_smem {
       return Vec::new();
     }
     let loop_gmem: Vec<&Instruction<'_>> = kernel
