@@ -19,6 +19,7 @@ pub enum TokenKind<'a> {
   Pipe,
   Plus,
   Minus,
+  Star,
   Equals,
 }
 
@@ -178,6 +179,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
       b'|' => TokenKind::Pipe,
       b'+' => TokenKind::Plus,
       b'-' => TokenKind::Minus,
+      b'*' => TokenKind::Star,
       b'=' => TokenKind::Equals,
       other => {
         // Ignore stray preprocessor or unknown punctuation gracefully only if non-critical;

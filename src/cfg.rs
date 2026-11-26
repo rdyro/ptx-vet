@@ -3,6 +3,71 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::ir::{BasicBlock, Instruction, NaturalLoop};
 use crate::parser::BodyItem;
 
+/// Scope-aware register declaration table supporting exact names and parameterized `%r<N>` prefixes.
+#[derive(Debug, Default)]
+pub(crate) struct RegDeclMap<'a> {
+  exact: HashMap<(usize, &'a str), u32>,
+  param: HashMap<usize, Vec<(&'a str, u32)>>,
+}
+
+impl<'a> RegDeclMap<'a> {
+  pub(crate) fn insert_exact(&mut self, scope_id: usize, name: &'a str, slots: u32) {
+    self.exact.insert((scope_id, name), slots);
+  }
+
+  pub(crate) fn insert_param(&mut self, scope_id: usize, prefix: &'a str, slots: u32) {
+    self.param.entry(scope_id).or_default().push((prefix, slots));
+  }
+
+  /// Resolve `(decl_scope, slots)` for a register reference from `scope_id`, walking parent scopes.
+  pub(crate) fn resolve(
+    &self,
+    scope_parents: &[Option<usize>],
+    mut scope_id: usize,
+    name: &str,
+  ) -> Option<(usize, u32)> {
+    // Strip vector lane selector (e.g. `%vf0.x` -> `%vf0`) while leaving special regs untouched.
+    let base = match name.rsplit_once('.') {
+      Some((lhs, "x" | "y" | "z" | "w" | "r" | "g" | "b" | "a")) => lhs,
+      _ => name,
+    };
+    loop {
+      if let Some(&slots) = self.exact.get(&(scope_id, base)) {
+        return Some((scope_id, slots));
+      }
+      if let Some(entries) = self.param.get(&scope_id) {
+        let mut best: Option<(usize, u32)> = None;
+        for &(prefix, slots) in entries {
+          if let Some(rest) = base.strip_prefix(prefix) {
+            if !rest.is_empty()
+              && rest.bytes().all(|b| b.is_ascii_digit())
+              && best.is_none_or(|(best_len, _)| prefix.len() > best_len)
+            {
+              best = Some((prefix.len(), slots));
+            }
+          }
+        }
+        if let Some((_, slots)) = best {
+          return Some((scope_id, slots));
+        }
+      }
+      match scope_parents.get(scope_id).copied().flatten() {
+        Some(parent) => scope_id = parent,
+        None => return None,
+      }
+    }
+  }
+
+  pub(crate) fn is_declared(
+    &self,
+    scope_parents: &[Option<usize>],
+    scope_id: usize,
+    name: &str,
+  ) -> bool {
+    self.resolve(scope_parents, scope_id, name).is_some()
+  }
+}
+
 fn resolve_scoped<'a, T: Copy>(
   map: &HashMap<(usize, &'a str), T>,
   scope_parents: &[Option<usize>],
@@ -37,11 +102,12 @@ fn resolve_branch_list<'a, 'm>(
   }
 }
 
+#[allow(clippy::type_complexity)]
 pub(crate) fn build_cfg_and_loops<'a>(
   items: Vec<BodyItem<'a>>,
   scope_parents: &[Option<usize>],
   branch_targets: &HashMap<(usize, &'a str), Vec<&'a str>>,
-) -> (Vec<Instruction<'a>>, Vec<BasicBlock<'a>>, Vec<NaturalLoop>) {
+) -> (Vec<Instruction<'a>>, Vec<usize>, Vec<BasicBlock<'a>>, Vec<NaturalLoop>, Vec<usize>) {
   let mut instructions: Vec<Instruction<'a>> = Vec::new();
   let mut inst_scopes: Vec<usize> = Vec::new();
   let mut blocks: Vec<BasicBlock<'a>> = Vec::new();
@@ -99,7 +165,7 @@ pub(crate) fn build_cfg_and_loops<'a>(
   flush_block(&mut blocks, &mut label_to_block, &mut cur_label, &mut cur_start, instructions.len());
 
   if blocks.is_empty() {
-    return (instructions, blocks, Vec::new());
+    return (instructions, inst_scopes, blocks, Vec::new(), Vec::new());
   }
 
   let n = blocks.len();
@@ -152,7 +218,7 @@ pub(crate) fn build_cfg_and_loops<'a>(
     }
   }
 
-  let doms = compute_dominators(&blocks);
+  let (doms, rpo) = compute_dominators(&blocks);
   let loops = detect_natural_loops(&blocks, &instructions, &doms);
 
   for lp in &loops {
@@ -174,11 +240,11 @@ pub(crate) fn build_cfg_and_loops<'a>(
     })
     .collect();
 
-  (instructions, blocks, loops)
+  (instructions, inst_scopes, blocks, loops, rpo)
 }
 
 /// Iterative Cooper-Harvey-Kennedy dominator computation using an explicit DFS stack.
-fn compute_dominators(blocks: &[BasicBlock<'_>]) -> Vec<Option<usize>> {
+fn compute_dominators(blocks: &[BasicBlock<'_>]) -> (Vec<Option<usize>>, Vec<usize>) {
   let n = blocks.len();
   let mut visited = vec![false; n];
   let mut postorder = Vec::with_capacity(n);
@@ -241,7 +307,7 @@ fn compute_dominators(blocks: &[BasicBlock<'_>]) -> Vec<Option<usize>> {
       }
     }
   }
-  idom
+  (idom, rpo)
 }
 
 fn dominates(header: usize, mut node: usize, idom: &[Option<usize>]) -> bool {
@@ -306,70 +372,105 @@ fn detect_natural_loops(
     .collect()
 }
 
-fn is_special_or_pred_reg(r: &str) -> bool {
-  if !r.starts_with('%') {
+fn is_ptx_special_reg(r: &str) -> bool {
+  const SPECIAL_PREFIXES: &[&str] = &[
+    "%tid.",
+    "%ntid.",
+    "%ctaid.",
+    "%nctaid.",
+    "%clusterid.",
+    "%nclusterid.",
+    "%cluster_ctaid.",
+    "%cluster_nctaid.",
+    "%lanemask_",
+    "%envreg",
+    "%pm",
+    "%reserved_smem_offset_",
+  ];
+  if SPECIAL_PREFIXES.iter().any(|p| r.starts_with(p)) {
     return true;
-  }
-  if r.contains('.') {
-    return true; // %tid.x, %ctaid.x, %ntid.x, etc.
   }
   matches!(
     r,
-    "%laneid" | "%warpid" | "%nwarpid" | "%smid" | "%nsmid" | "%clock" | "%clock64" | "%globaltimer" | "%pm0"
+    "%laneid"
+      | "%warpid"
+      | "%nwarpid"
+      | "%smid"
+      | "%nsmid"
+      | "%gridid"
+      | "%clock"
+      | "%clock_hi"
+      | "%clock64"
+      | "%globaltimer"
+      | "%globaltimer_lo"
+      | "%globaltimer_hi"
+      | "%dynamic_smem_size"
+      | "%total_smem_size"
+      | "%aggr_smem_size"
+      | "%is_explicit_cluster"
+      | "%cluster_ctarank"
+      | "%cluster_nctarank"
+      | "%current_graph_exec"
   )
-}
-
-fn lookup_reg_slots(name: &str, reg_widths: &HashMap<&str, u32>) -> u32 {
-  if is_special_or_pred_reg(name) {
-    return 0;
-  }
-  if let Some(&w) = reg_widths.get(name) {
-    return w;
-  }
-  let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit());
-  if let Some(&w) = reg_widths.get(prefix) {
-    return w;
-  }
-  if prefix == "%p" || prefix == "%pred" {
-    0
-  } else if prefix == "%rd" || prefix == "%fd" || prefix == "%ud" || prefix == "%sd" {
-    2
-  } else {
-    1
-  }
 }
 
 /// Bitset-based backward CFG liveness analysis estimating peak simultaneous live 32-bit registers.
 pub(crate) fn compute_max_live_32bit_regs<'a>(
   instructions: &[Instruction<'a>],
+  inst_scopes: &[usize],
   blocks: &[BasicBlock<'a>],
-  reg_widths: &HashMap<&'a str, u32>,
+  rpo: &[usize],
+  scope_parents: &[Option<usize>],
+  reg_decls: &RegDeclMap<'a>,
 ) -> u32 {
   if blocks.is_empty() || instructions.is_empty() {
     return 0;
   }
 
-  let mut reg_to_id: HashMap<&'a str, usize> = HashMap::new();
+  let mut reg_to_id: HashMap<(usize, &'a str), usize> = HashMap::new();
   let mut id_slots: Vec<u32> = Vec::new();
-  let mut intern = |r: &'a str| -> Option<usize> {
-    let slots = lookup_reg_slots(r, reg_widths);
+  let mut intern = |r: &'a str, scope_id: usize| -> Option<usize> {
+    if is_ptx_special_reg(r) {
+      return None;
+    }
+    let (decl_scope, slots) = if let Some(found) = reg_decls.resolve(scope_parents, scope_id, r) {
+      found
+    } else if r.starts_with('%') {
+      let prefix = r.trim_end_matches(|c: char| c.is_ascii_digit());
+      let s = if prefix == "%p" || prefix == "%pred" {
+        0
+      } else if matches!(prefix, "%rd" | "%fd" | "%ud" | "%sd") {
+        2
+      } else {
+        1
+      };
+      (0, s)
+    } else {
+      return None;
+    };
     if slots == 0 {
       return None;
     }
-    if let Some(&id) = reg_to_id.get(r) {
+    // Strip vector component `.x`/`.y`/`.z`/`.w` so lanes map to the declared vector register.
+    let canonical = match r.rsplit_once('.') {
+      Some((lhs, "x" | "y" | "z" | "w" | "r" | "g" | "b" | "a")) => lhs,
+      _ => r,
+    };
+    if let Some(&id) = reg_to_id.get(&(decl_scope, canonical)) {
       return Some(id);
     }
     let id = id_slots.len();
-    reg_to_id.insert(r, id);
+    reg_to_id.insert((decl_scope, canonical), id);
     id_slots.push(slots);
     Some(id)
   };
 
   let mut inst_defs: Vec<Vec<usize>> = Vec::with_capacity(instructions.len());
   let mut inst_uses: Vec<Vec<usize>> = Vec::with_capacity(instructions.len());
-  for inst in instructions {
-    let defs: Vec<usize> = inst.dst_regs().into_iter().filter_map(&mut intern).collect();
-    let uses: Vec<usize> = inst.src_regs().into_iter().filter_map(&mut intern).collect();
+  for (idx, inst) in instructions.iter().enumerate() {
+    let sc = inst_scopes[idx];
+    let defs: Vec<usize> = inst.dst_regs().into_iter().filter_map(|r| intern(r, sc)).collect();
+    let uses: Vec<usize> = inst.src_regs().into_iter().filter_map(|r| intern(r, sc)).collect();
     inst_defs.push(defs);
     inst_uses.push(uses);
   }
@@ -391,20 +492,35 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
           blk_use[bid][w] |= bit;
         }
       }
-      for &d in &inst_defs[idx] {
-        blk_def[bid][d / 64] |= 1u64 << (d % 64);
+      // Only unpredicated writes unconditionally kill a prior register definition.
+      if instructions[idx].predicate.is_none() {
+        for &d in &inst_defs[idx] {
+          blk_def[bid][d / 64] |= 1u64 << (d % 64);
+        }
+      }
+    }
+  }
+
+  // Sweep backward dataflow in CFG postorder (reverse RPO) for fast convergence.
+  let mut postorder: Vec<usize> = rpo.iter().rev().copied().collect();
+  if postorder.len() < nb {
+    let in_rpo: BTreeSet<usize> = rpo.iter().copied().collect();
+    for bid in (0..nb).rev() {
+      if !in_rpo.contains(&bid) {
+        postorder.push(bid);
       }
     }
   }
 
   let mut live_in = vec![vec![0u64; words]; nb];
   let mut live_out = vec![vec![0u64; words]; nb];
+  let max_iters = nb.saturating_mul(2).max(256);
   let mut changed = true;
   let mut iters = 0usize;
-  while changed && iters < 64 {
+  while changed && iters < max_iters {
     changed = false;
     iters += 1;
-    for bid in (0..nb).rev() {
+    for &bid in &postorder {
       for w in 0..words {
         let mut out_w = 0u64;
         for &s in &blocks[bid].succs {
@@ -439,9 +555,15 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     cur.copy_from_slice(&live_out[bid]);
     peak = peak.max(count_slots(&cur));
     for idx in b.inst_range.clone().rev() {
-      // Peak occurs right after defs are live together with remaining live_out, or before defs kill.
+      // Include all written registers (even dead vector lanes) at the point of definition before killing.
       for &d in &inst_defs[idx] {
-        cur[d / 64] &= !(1u64 << (d % 64));
+        cur[d / 64] |= 1u64 << (d % 64);
+      }
+      peak = peak.max(count_slots(&cur));
+      if instructions[idx].predicate.is_none() {
+        for &d in &inst_defs[idx] {
+          cur[d / 64] &= !(1u64 << (d % 64));
+        }
       }
       for &u in &inst_uses[idx] {
         cur[u / 64] |= 1u64 << (u % 64);

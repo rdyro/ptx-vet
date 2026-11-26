@@ -46,8 +46,8 @@ pub struct Arch {
 
 impl Arch {
   pub fn parse(s: &str) -> Option<Self> {
-    let trimmed = s.trim();
-    match trimmed.to_ascii_lowercase().as_str() {
+    let lower = s.trim().to_ascii_lowercase();
+    match lower.as_str() {
       "a100" | "ampere" => return Some(Self { sm: 80, suffix: None }),
       "rtx30" | "3090" => return Some(Self { sm: 86, suffix: None }),
       "orin" => return Some(Self { sm: 87, suffix: None }),
@@ -64,10 +64,10 @@ impl Arch {
       _ => {}
     }
 
-    let rest = trimmed
+    let rest = lower
       .strip_prefix("sm_")
-      .or_else(|| trimmed.strip_prefix("compute_"))
-      .or_else(|| trimmed.strip_prefix("lto_"))?;
+      .or_else(|| lower.strip_prefix("compute_"))
+      .or_else(|| lower.strip_prefix("lto_"))?;
     let (digits, suffix) = if let Some(d) = rest.strip_suffix('a') {
       (d, Some('a'))
     } else if let Some(d) = rest.strip_suffix('f') {
@@ -112,15 +112,15 @@ impl Arch {
   }
 
   pub fn has_cluster(self) -> bool {
-    self.sm >= 90
+    self.sm >= 90 && self.gen() != GpuGen::BlackwellConsumer
   }
 
   pub fn has_setmaxnreg(self) -> bool {
-    self.sm >= 90
+    self.sm >= 90 && self.is_accelerated()
   }
 
   pub fn has_wgmma(self) -> bool {
-    self.gen() == GpuGen::Hopper && self.is_accelerated()
+    self.sm == 90 && self.suffix == Some('a')
   }
 
   pub fn has_tcgen05(self) -> bool {
@@ -128,7 +128,7 @@ impl Arch {
   }
 
   pub fn has_tmem(self) -> bool {
-    matches!(self.gen(), GpuGen::BlackwellDc | GpuGen::Rubin)
+    matches!(self.gen(), GpuGen::BlackwellDc | GpuGen::Rubin) && self.is_accelerated()
   }
 
   pub fn has_f32x2(self) -> bool {
@@ -138,7 +138,7 @@ impl Arch {
   pub fn max_smem_bytes(self) -> u64 {
     match self.gen() {
       GpuGen::Turing => 64 * 1024,
-      GpuGen::Ampere if self.sm == 80 => 164 * 1024,
+      GpuGen::Ampere if matches!(self.sm, 80 | 87) => 164 * 1024,
       GpuGen::Ampere | GpuGen::Ada | GpuGen::BlackwellConsumer => 100 * 1024,
       GpuGen::Hopper | GpuGen::BlackwellDc => 228 * 1024,
       GpuGen::Rubin => 256 * 1024,
@@ -213,13 +213,20 @@ pub enum DataType {
   E2m1x2,
   E2m1x4,
   E2m3,
+  E2m3x2,
+  E2m3x4,
   E3m2,
+  E3m2x2,
+  E3m2x4,
   E4m3,
   E4m3x2,
   E4m3x4,
   E5m2,
   E5m2x2,
   E5m2x4,
+  Ue8m0x2,
+  Ue4m3,
+  S2f6x2,
   Other,
 }
 
@@ -252,14 +259,21 @@ impl DataType {
       "e2m1" => Some(Self::E2m1),
       "e2m1x2" => Some(Self::E2m1x2),
       "e2m1x4" => Some(Self::E2m1x4),
-      "e2m3" | "e2m3x2" => Some(Self::E2m3),
-      "e3m2" | "e3m2x2" => Some(Self::E3m2),
+      "e2m3" => Some(Self::E2m3),
+      "e2m3x2" => Some(Self::E2m3x2),
+      "e2m3x4" => Some(Self::E2m3x4),
+      "e3m2" => Some(Self::E3m2),
+      "e3m2x2" => Some(Self::E3m2x2),
+      "e3m2x4" => Some(Self::E3m2x4),
       "e4m3" => Some(Self::E4m3),
       "e4m3x2" => Some(Self::E4m3x2),
       "e4m3x4" => Some(Self::E4m3x4),
       "e5m2" => Some(Self::E5m2),
       "e5m2x2" => Some(Self::E5m2x2),
       "e5m2x4" => Some(Self::E5m2x4),
+      "ue8m0x2" => Some(Self::Ue8m0x2),
+      "ue4m3" => Some(Self::Ue4m3),
+      "s2f6x2" => Some(Self::S2f6x2),
       _ => None,
     }
   }
@@ -268,8 +282,19 @@ impl DataType {
     match self {
       Self::Pred => 1,
       Self::E2m1 => 4,
-      Self::B8 | Self::U8 | Self::S8 | Self::E4m3 | Self::E5m2 | Self::E2m1x2 | Self::E2m3 | Self::E3m2 => 8,
-      Self::B16 | Self::U16 | Self::S16 | Self::F16 | Self::Bf16 | Self::E4m3x2 | Self::E5m2x2 | Self::E2m1x4 => 16,
+      Self::B8 | Self::U8 | Self::S8 | Self::E4m3 | Self::E5m2 | Self::E2m1x2 | Self::E2m3 | Self::E3m2 | Self::Ue4m3 => 8,
+      Self::B16
+      | Self::U16
+      | Self::S16
+      | Self::F16
+      | Self::Bf16
+      | Self::E4m3x2
+      | Self::E5m2x2
+      | Self::E2m1x4
+      | Self::E2m3x2
+      | Self::E3m2x2
+      | Self::Ue8m0x2
+      | Self::S2f6x2 => 16,
       Self::B32
       | Self::U32
       | Self::S32
@@ -278,7 +303,9 @@ impl DataType {
       | Self::F16x2
       | Self::Bf16x2
       | Self::E4m3x4
-      | Self::E5m2x4 => 32,
+      | Self::E5m2x4
+      | Self::E2m3x4
+      | Self::E3m2x4 => 32,
       Self::B64 | Self::U64 | Self::S64 | Self::F64 | Self::F32x2 => 64,
       Self::B128 => 128,
       Self::Other => 32,
@@ -311,10 +338,10 @@ impl RegSummary {
     }
   }
 
+  /// Total virtual 32-bit register slots (scalar 16-bit regs occupy 1 physical 32-bit slot in ptxas).
   pub fn virtual_32bit_slots(&self) -> u32 {
     self
       .b16
-      .div_ceil(2)
       .saturating_add(self.b32)
       .saturating_add(self.b64.saturating_mul(2))
       .saturating_add(self.b128.saturating_mul(4))
@@ -327,6 +354,10 @@ pub struct KernelDirectives {
   pub reqntid: Option<[u32; 3]>,
   pub maxntid: Option<[u32; 3]>,
   pub minnctapersm: Option<u32>,
+  pub reqnctapercluster: Option<[u32; 3]>,
+  pub maxclusterrank: Option<u32>,
+  pub explicitcluster: bool,
+  pub blocksareclusters: bool,
 }
 
 impl KernelDirectives {
@@ -354,10 +385,12 @@ pub enum Operand<'a> {
   Reg(&'a str),
   RegPair(&'a str, &'a str),
   Vec(Vec<&'a str>),
-  Mem { base: Option<&'a str>, offset: Option<i64>, raw: String },
+  ParamList(Vec<&'a str>),
+  Mem { base: Option<&'a str>, regs: Vec<&'a str>, offset: Option<i64>, raw: String },
   Imm(&'a str),
   NegImm(&'a str),
   Ident(&'a str),
+  SymExpr(String),
 }
 
 impl<'a> Operand<'a> {
@@ -365,8 +398,8 @@ impl<'a> Operand<'a> {
     match self {
       Operand::Reg(r) if *r != "_" => vec![*r],
       Operand::RegPair(a, b) => [*a, *b].into_iter().filter(|r| *r != "_").collect(),
-      Operand::Vec(v) => v.iter().copied().filter(|r| *r != "_").collect(),
-      Operand::Mem { base: Some(r), .. } if *r != "_" => vec![*r],
+      Operand::Vec(v) | Operand::ParamList(v) => v.iter().copied().filter(|r| *r != "_").collect(),
+      Operand::Mem { regs, .. } => regs.iter().copied().filter(|r| *r != "_").collect(),
       _ => Vec::new(),
     }
   }
@@ -378,6 +411,43 @@ impl<'a> Operand<'a> {
       _ => None,
     }
   }
+
+  pub fn format(&self, out: &mut String) {
+    match self {
+      Operand::Reg(r) | Operand::Imm(r) | Operand::Ident(r) => out.push_str(r),
+      Operand::SymExpr(s) => out.push_str(s),
+      Operand::NegImm(r) => {
+        out.push('-');
+        out.push_str(r);
+      }
+      Operand::RegPair(a, b) => {
+        out.push_str(a);
+        out.push('|');
+        out.push_str(b);
+      }
+      Operand::Vec(v) => {
+        out.push('{');
+        for (i, r) in v.iter().enumerate() {
+          if i > 0 {
+            out.push_str(", ");
+          }
+          out.push_str(r);
+        }
+        out.push('}');
+      }
+      Operand::ParamList(v) => {
+        out.push('(');
+        for (i, r) in v.iter().enumerate() {
+          if i > 0 {
+            out.push_str(", ");
+          }
+          out.push_str(r);
+        }
+        out.push(')');
+      }
+      Operand::Mem { raw, .. } => out.push_str(raw),
+    }
+  }
 }
 
 pub fn parse_ptx_int(s: &str) -> Option<i64> {
@@ -385,6 +455,9 @@ pub fn parse_ptx_int(s: &str) -> Option<i64> {
   if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
     let clean = hex.trim_end_matches(['U', 'u']);
     u64::from_str_radix(clean, 16).ok().map(|v| v as i64)
+  } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+    let clean = bin.trim_end_matches(['U', 'u']);
+    u64::from_str_radix(clean, 2).ok().map(|v| v as i64)
   } else {
     let clean = s.trim_end_matches(['U', 'u']);
     clean.parse::<i64>().ok().or_else(|| clean.parse::<u64>().ok().map(|v| v as i64))
@@ -401,7 +474,7 @@ pub struct Instruction<'a> {
   pub opcode: &'a str,
   pub modifiers: Vec<&'a str>,
   pub state_space: StateSpace,
-  pub vec_width: u8,
+  pub vec_width: u16,
   pub dtype: Option<DataType>,
   pub operands: Vec<Operand<'a>>,
 }
@@ -419,6 +492,10 @@ impl<'a> Instruction<'a> {
   }
 
   pub fn transfer_bits(&self) -> u32 {
+    if matches!(self.opcode, "ldmatrix" | "stmatrix") {
+      // Each matrix fragment occupies one 32-bit register per thread (.x1=32b, .x2=64b, .x4=128b).
+      return 32u32.saturating_mul(u32::from(self.vec_width.max(1)));
+    }
     let elem = self.dtype.map_or(32, DataType::bit_width);
     elem.saturating_mul(u32::from(self.vec_width.max(1)))
   }
@@ -462,8 +539,11 @@ impl<'a> Instruction<'a> {
       && self.has_mod("async")
       && self.has_mod("bulk")
       && !self.has_mod("prefetch")
+      && !self.has_mod("commit_group")
+      && !self.has_mod("wait_group")
   }
 
+  /// True for TMA global -> shared loads (destination `.shared*` appears before source `.global`).
   pub fn is_tma_gmem_to_smem(&self) -> bool {
     if !self.is_tma() {
       return false;
@@ -483,23 +563,50 @@ impl<'a> Instruction<'a> {
       && !self.has_mod("mbarrier")
   }
 
+  /// Extract the raw barrier operand string from TMA load or mbarrier instructions (if any).
+  pub fn barrier_operand_key(&self) -> Option<&str> {
+    if self.is_tma_gmem_to_smem() {
+      // `cp.async.bulk[.tensor]... [dst], [src], [mbar]` -> last Mem operand is the mbarrier.
+      return self.operands.iter().rev().find_map(|op| match op {
+        Operand::Mem { raw, .. } => Some(raw.as_str()),
+        _ => None,
+      });
+    }
+    if self.opcode == "mbarrier" {
+      // `mbarrier.try_wait.parity... p, [mbar], ...` -> first Mem operand is the mbarrier.
+      return self.operands.iter().find_map(|op| match op {
+        Operand::Mem { raw, .. } => Some(raw.as_str()),
+        _ => None,
+      });
+    }
+    None
+  }
+
   pub fn dst_regs(&self) -> Vec<&'a str> {
+    if self.opcode == "call" {
+      // `call (%r0, %r1), func, (%r2);` -> first operand is ParamList iff there are return values.
+      return match self.operands.first() {
+        Some(Operand::ParamList(_)) => self.operands[0].regs(),
+        _ => Vec::new(),
+      };
+    }
+    if self.opcode == "wgmma" {
+      return if self.has_mod("mma_async") {
+        self.operands.first().map_or_else(Vec::new, Operand::regs)
+      } else {
+        Vec::new()
+      };
+    }
+    if matches!(self.opcode, "tcgen05" | "tcgen06") {
+      return if self.has_mod("ld") {
+        self.operands.first().map_or_else(Vec::new, Operand::regs)
+      } else {
+        Vec::new()
+      };
+    }
     if matches!(
       self.opcode,
-      "st"
-        | "bra"
-        | "brx"
-        | "bar"
-        | "barrier"
-        | "fence"
-        | "ret"
-        | "exit"
-        | "cp"
-        | "wgmma"
-        | "tcgen05"
-        | "tcgen06"
-        | "mbarrier"
-        | "red"
+      "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "membar" | "ret" | "exit" | "trap" | "cp" | "red" | "nanosleep" | "setmaxnreg" | "prefetch" | "prefetchu"
     ) {
       return Vec::new();
     }
@@ -516,26 +623,49 @@ impl<'a> Instruction<'a> {
         out.push(p.reg);
       }
     }
-    let first_is_dst = !matches!(
-      self.opcode,
-      "st"
-        | "bra"
-        | "brx"
-        | "bar"
-        | "barrier"
-        | "fence"
-        | "ret"
-        | "exit"
-        | "cp"
-        | "wgmma"
-        | "tcgen05"
-        | "tcgen06"
-        | "mbarrier"
-        | "red"
-    ) && !matches!(self.operands.first(), Some(Operand::Mem { .. }));
+    if self.opcode == "call" {
+      let start = usize::from(matches!(self.operands.first(), Some(Operand::ParamList(_))));
+      for op in self.operands.iter().skip(start) {
+        out.extend(op.regs());
+      }
+      return out;
+    }
+    if self.opcode == "wgmma" && self.has_mod("mma_async") {
+      // Accumulator operand 0 is read-modify-write unless scale_d (operand 3) is literal 0.
+      if self.operands.get(3).and_then(Operand::as_i64) != Some(0) {
+        if let Some(op0) = self.operands.first() {
+          out.extend(op0.regs());
+        }
+      }
+      for op in self.operands.iter().skip(1) {
+        out.extend(op.regs());
+      }
+      return out;
+    }
+    let first_is_dst = if matches!(self.opcode, "tcgen05" | "tcgen06") {
+      self.has_mod("ld")
+    } else if self.opcode == "wgmma" {
+      false
+    } else {
+      !matches!(
+        self.opcode,
+        "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "membar" | "ret" | "exit" | "trap" | "cp" | "red" | "nanosleep" | "setmaxnreg" | "prefetch" | "prefetchu"
+      ) && !matches!(self.operands.first(), Some(Operand::Mem { .. }))
+    };
     let start = usize::from(first_is_dst);
     for op in self.operands.iter().skip(start) {
       out.extend(op.regs());
+    }
+    out
+  }
+
+  pub fn format_operands(&self) -> String {
+    let mut out = String::new();
+    for (idx, op) in self.operands.iter().enumerate() {
+      if idx > 0 {
+        out.push_str(", ");
+      }
+      op.format(&mut out);
     }
     out
   }
@@ -553,34 +683,7 @@ impl<'a> Instruction<'a> {
     out.push_str(self.raw_opcode);
     if !self.operands.is_empty() {
       out.push(' ');
-      for (idx, op) in self.operands.iter().enumerate() {
-        if idx > 0 {
-          out.push_str(", ");
-        }
-        match op {
-          Operand::Reg(r) | Operand::Imm(r) | Operand::Ident(r) => out.push_str(r),
-          Operand::NegImm(r) => {
-            out.push('-');
-            out.push_str(r);
-          }
-          Operand::RegPair(a, b) => {
-            out.push_str(a);
-            out.push('|');
-            out.push_str(b);
-          }
-          Operand::Vec(v) => {
-            out.push('{');
-            for (i, r) in v.iter().enumerate() {
-              if i > 0 {
-                out.push_str(", ");
-              }
-              out.push_str(r);
-            }
-            out.push('}');
-          }
-          Operand::Mem { raw, .. } => out.push_str(raw),
-        }
-      }
+      out.push_str(&self.format_operands());
     }
     out
   }
@@ -610,6 +713,7 @@ pub struct KernelCaps {
   pub has_wgmma: bool,
   pub has_tcgen05: bool,
   pub has_tma: bool,
+  pub has_tma_gmem_to_smem: bool,
   pub has_cp_async: bool,
   pub has_ldmatrix: bool,
   pub has_stmatrix: bool,

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::cfg::{build_cfg_and_loops, compute_max_live_32bit_regs};
+use crate::cfg::{build_cfg_and_loops, compute_max_live_32bit_regs, RegDeclMap};
 use crate::ir::{
   parse_ptx_int, Arch, DataType, Instruction, KernelCaps, KernelDirectives, KernelIr, LocalDecl,
   Operand, Predicate, PtxModule, RegSummary, StateSpace,
@@ -77,6 +77,29 @@ impl<'a, 't> Parser<'a, 't> {
     }
   }
 
+  fn skip_initializer(&mut self) {
+    let mut brace_depth = 0u32;
+    while let Some(t) = self.peek() {
+      match t.kind {
+        TokenKind::LBrace => {
+          brace_depth += 1;
+          self.bump();
+        }
+        TokenKind::RBrace => {
+          if brace_depth == 0 {
+            return;
+          }
+          brace_depth -= 1;
+          self.bump();
+        }
+        TokenKind::Comma | TokenKind::Semi if brace_depth == 0 => return,
+        _ => {
+          self.bump();
+        }
+      }
+    }
+  }
+
   fn skip_balanced_parens(&mut self) {
     if !matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
       return;
@@ -116,7 +139,7 @@ impl<'a, 't> Parser<'a, 't> {
   }
 
   fn skip_section(&mut self) {
-    self.bump(); // consume .section
+    self.bump();
     while let Some(t) = self.peek() {
       match t.kind {
         TokenKind::LBrace => {
@@ -134,7 +157,43 @@ impl<'a, 't> Parser<'a, 't> {
     }
   }
 
-  fn skip_directive_line(&mut self, dir_line: usize) {
+  fn skip_loc_directive(&mut self) {
+    self.bump(); // consume .loc
+    // Structured `.loc file line col [, function_name sym [+ off]] [, inlined_at f l c]`
+    for _ in 0..3 {
+      if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Number(_))) {
+        self.bump();
+      } else {
+        break;
+      }
+    }
+    while matches!(self.peek().map(|t| t.kind), Some(TokenKind::Comma)) {
+      self.bump();
+      match self.peek().map(|t| t.kind) {
+        Some(TokenKind::Ident("function_name")) => {
+          self.bump();
+          self.bump(); // symbol
+          if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus)) {
+            self.bump();
+            self.bump();
+          }
+        }
+        Some(TokenKind::Ident("inlined_at")) => {
+          self.bump();
+          for _ in 0..3 {
+            if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Number(_))) {
+              self.bump();
+            }
+          }
+        }
+        _ => {
+          self.bump();
+        }
+      }
+    }
+  }
+
+  fn skip_file_directive(&mut self, dir_line: usize) {
     self.bump();
     while let Some(t) = self.peek() {
       if t.line != dir_line {
@@ -150,7 +209,8 @@ impl<'a, 't> Parser<'a, 't> {
 
   fn parse_module(&mut self) -> Result<PtxModule<'a>, ParseError> {
     let mut version = None;
-    let mut target = None;
+    let mut target: Option<&'a str> = None;
+    let mut parsed_arch: Option<Arch> = None;
     let mut address_size = None;
     let mut global_shared_bytes = 0u64;
     let mut kernels = Vec::new();
@@ -169,18 +229,27 @@ impl<'a, 't> Parser<'a, 't> {
         }
         TokenKind::Ident(".target") => {
           self.bump();
-          if let Some(Token { kind: TokenKind::Ident(t), .. }) = self.bump() {
-            target = Some(t);
-          }
-          while matches!(self.peek().map(|t| t.kind), Some(TokenKind::Comma)) {
-            self.bump();
-            self.bump();
+          // Inspect all comma-separated `.target` tokens (e.g. `.target debug, sm_90a`).
+          loop {
+            if let Some(Token { kind: TokenKind::Ident(t), .. }) = self.bump() {
+              if let Some(arch) = Arch::parse(t) {
+                target = Some(t);
+                parsed_arch = Some(arch);
+              } else if target.is_none() {
+                target = Some(t);
+              }
+            }
+            if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Comma)) {
+              self.bump();
+            } else {
+              break;
+            }
           }
         }
         TokenKind::Ident(".address_size") => {
           self.bump();
           if let Some(Token { kind: TokenKind::Number(n), .. }) = self.bump() {
-            address_size = n.parse::<u32>().ok();
+            address_size = parse_ptx_int(n).and_then(|v| u32::try_from(v).ok());
           }
         }
         TokenKind::Ident(".visible")
@@ -210,8 +279,11 @@ impl<'a, 't> Parser<'a, 't> {
         TokenKind::Ident(".section") => {
           self.skip_section();
         }
-        TokenKind::Ident(".file") | TokenKind::Ident(".loc") => {
-          self.skip_directive_line(tok.line);
+        TokenKind::Ident(".loc") => {
+          self.skip_loc_directive();
+        }
+        TokenKind::Ident(".file") => {
+          self.skip_file_directive(tok.line);
         }
         _ => {
           self.bump();
@@ -219,7 +291,7 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
-    let arch = target.and_then(Arch::parse).unwrap_or_default();
+    let arch = parsed_arch.unwrap_or_default();
     Ok(PtxModule { version, target, arch, address_size, global_shared_bytes, kernels })
   }
 
@@ -265,6 +337,22 @@ impl<'a, 't> Parser<'a, 't> {
           self.bump();
           directives.maxntid = Some(self.parse_dim3());
         }
+        Some(Token { kind: TokenKind::Ident(".reqnctapercluster"), .. }) => {
+          self.bump();
+          directives.reqnctapercluster = Some(self.parse_dim3());
+        }
+        Some(Token { kind: TokenKind::Ident(".maxclusterrank"), .. }) => {
+          self.bump();
+          directives.maxclusterrank = self.parse_u32();
+        }
+        Some(Token { kind: TokenKind::Ident(".explicitcluster"), .. }) => {
+          self.bump();
+          directives.explicitcluster = true;
+        }
+        Some(Token { kind: TokenKind::Ident(".blocksareclusters"), .. }) => {
+          self.bump();
+          directives.blocksareclusters = true;
+        }
         _ => {
           self.bump();
         }
@@ -273,13 +361,12 @@ impl<'a, 't> Parser<'a, 't> {
 
     self.bump(); // consume '{'
     let mut regs = RegSummary::default();
-    let mut reg_widths: HashMap<&'a str, u32> = HashMap::new();
+    let mut reg_decls = RegDeclMap::default();
     let mut local_decls = Vec::new();
     let mut shared_bytes = 0u64;
     let mut items = Vec::new();
     let mut branch_targets: HashMap<(usize, &'a str), Vec<&'a str>> = HashMap::new();
 
-    // Lexical scope tree: scope 0 is the root kernel body.
     let mut scope_parents: Vec<Option<usize>> = vec![None];
     let mut scope_stack: Vec<usize> = vec![0];
 
@@ -306,7 +393,7 @@ impl<'a, 't> Parser<'a, 't> {
           self.bump();
         }
         TokenKind::Ident(".reg") => {
-          self.parse_reg_decl(&mut regs, &mut reg_widths);
+          self.parse_reg_decl(&mut regs, &mut reg_decls, cur_scope);
         }
         TokenKind::Ident(".local") => {
           let decl_line = tok.line;
@@ -317,8 +404,11 @@ impl<'a, 't> Parser<'a, 't> {
           let (_, bytes) = self.parse_mem_decl();
           shared_bytes = shared_bytes.saturating_add(bytes);
         }
-        TokenKind::Ident(".loc") | TokenKind::Ident(".file") => {
-          self.skip_directive_line(tok.line);
+        TokenKind::Ident(".loc") => {
+          self.skip_loc_directive();
+        }
+        TokenKind::Ident(".file") => {
+          self.skip_file_directive(tok.line);
         }
         TokenKind::Ident(".pragma")
         | TokenKind::Ident(".param")
@@ -335,7 +425,6 @@ impl<'a, 't> Parser<'a, 't> {
         {
           self.bump();
           self.bump();
-          // Handle `label: .branchtargets t1, t2, ...;` and `label: .callprototype ...;`
           if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Ident(".branchtargets"))) {
             self.bump();
             let targets = self.parse_ident_list_until_semi();
@@ -351,7 +440,7 @@ impl<'a, 't> Parser<'a, 't> {
           }
         }
         TokenKind::At | TokenKind::Ident(_) => {
-          if let Some(inst) = self.parse_instruction() {
+          if let Some(inst) = self.parse_instruction(&reg_decls, &scope_parents, cur_scope) {
             items.push(BodyItem::Inst { inst, scope_id: cur_scope });
           }
         }
@@ -361,8 +450,10 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
-    let (instructions, blocks, loops) = build_cfg_and_loops(items, &scope_parents, &branch_targets);
-    let max_live_32bit_regs = compute_max_live_32bit_regs(&instructions, &blocks, &reg_widths);
+    let (instructions, inst_scopes, blocks, loops, rpo) =
+      build_cfg_and_loops(items, &scope_parents, &branch_targets);
+    let max_live_32bit_regs =
+      compute_max_live_32bit_regs(&instructions, &inst_scopes, &blocks, &rpo, &scope_parents, &reg_decls);
     let mut caps = KernelCaps::default();
     for b in &blocks {
       caps.max_loop_depth = caps.max_loop_depth.max(b.loop_depth);
@@ -376,6 +467,9 @@ impl<'a, 't> Parser<'a, 't> {
         caps.has_tcgen05 = true;
       } else if inst.is_tma() {
         caps.has_tma = true;
+        if inst.is_tma_gmem_to_smem() {
+          caps.has_tma_gmem_to_smem = true;
+        }
       } else if inst.is_cp_async() {
         caps.has_cp_async = true;
       } else if inst.opcode == "ldmatrix" {
@@ -428,7 +522,7 @@ impl<'a, 't> Parser<'a, 't> {
     match self.peek()?.kind {
       TokenKind::Number(n) => {
         self.bump();
-        n.parse::<u32>().ok()
+        parse_ptx_int(n).and_then(|v| u32::try_from(v).ok())
       }
       _ => None,
     }
@@ -451,7 +545,7 @@ impl<'a, 't> Parser<'a, 't> {
     dims
   }
 
-  fn parse_reg_decl(&mut self, regs: &mut RegSummary, reg_widths: &mut HashMap<&'a str, u32>) {
+  fn parse_reg_decl(&mut self, regs: &mut RegSummary, reg_decls: &mut RegDeclMap<'a>, scope_id: usize) {
     self.bump(); // consume .reg
     let mut vec_width = 1u32;
     let mut dtype = DataType::B32;
@@ -474,7 +568,7 @@ impl<'a, 't> Parser<'a, 't> {
     }
     let slots_per_reg = match dtype.bit_width() {
       1 => 0,
-      8 | 16 | 32 => vec_width,
+      4 | 8 | 16 | 32 => vec_width,
       64 => vec_width.saturating_mul(2),
       128 => vec_width.saturating_mul(4),
       _ => vec_width,
@@ -490,17 +584,23 @@ impl<'a, 't> Parser<'a, 't> {
         Some(Token { kind: TokenKind::RBrace, .. }) => break,
         Some(Token { kind: TokenKind::Ident(reg_name), .. }) => {
           self.bump();
-          reg_widths.insert(reg_name, slots_per_reg);
           let mut count = 1u32;
+          let mut is_param = false;
           if matches!(self.peek().map(|t| t.kind), Some(TokenKind::LAngle)) {
+            is_param = true;
             self.bump();
             if let Some(Token { kind: TokenKind::Number(n), .. }) = self.peek() {
-              count = n.parse::<u32>().unwrap_or(1);
+              count = parse_ptx_int(n).and_then(|v| u32::try_from(v).ok()).unwrap_or(1);
               self.bump();
             }
             if matches!(self.peek().map(|t| t.kind), Some(TokenKind::RAngle)) {
               self.bump();
             }
+          }
+          if is_param {
+            reg_decls.insert_param(scope_id, reg_name, slots_per_reg);
+          } else {
+            reg_decls.insert_exact(scope_id, reg_name, slots_per_reg);
           }
           regs.add(dtype, count.saturating_mul(vec_width));
         }
@@ -567,27 +667,39 @@ impl<'a, 't> Parser<'a, 't> {
         TokenKind::LBracket => {
           self.bump();
           if matches!(self.peek().map(|t| t.kind), Some(TokenKind::RBracket)) {
-            // Unsized `.extern .shared .b8 buf[];` has 0 static bytes.
             cur_elems = 0;
             self.bump();
           } else {
-            if let Some(Token { kind: TokenKind::Number(n), .. }) = self.peek() {
-              if let Some(v) = parse_ptx_int(n) {
-                cur_elems = cur_elems.saturating_mul(v.max(0) as u64);
-              }
-              self.bump();
-            }
+            // Evaluate simple constant expressions inside `[128 * 64]` or `[64 + 64]`.
+            let mut dim_val: Option<u64> = None;
+            let mut op = TokenKind::Star;
             while let Some(t) = self.bump() {
-              if matches!(t.kind, TokenKind::RBracket) {
-                break;
+              match t.kind {
+                TokenKind::RBracket => break,
+                TokenKind::Number(n) => {
+                  if let Some(v) = parse_ptx_int(n).map(|x| x.max(0) as u64) {
+                    dim_val = Some(match dim_val {
+                      None => v,
+                      Some(acc) => match op {
+                        TokenKind::Plus => acc.saturating_add(v),
+                        TokenKind::Minus => acc.saturating_sub(v),
+                        _ => acc.saturating_mul(v),
+                      },
+                    });
+                  }
+                }
+                TokenKind::Plus | TokenKind::Minus | TokenKind::Star => op = t.kind,
+                _ => {}
               }
+            }
+            if let Some(d) = dim_val {
+              cur_elems = cur_elems.saturating_mul(d);
             }
           }
         }
         TokenKind::Equals => {
-          flush_var(&mut total_bytes, &mut have_var, &mut cur_elems, elem_bytes, vec_width);
-          self.skip_until_semi();
-          break;
+          self.bump();
+          self.skip_initializer();
         }
         _ => {
           self.bump();
@@ -598,7 +710,12 @@ impl<'a, 't> Parser<'a, 't> {
     (first_name.unwrap_or("<anon>"), total_bytes)
   }
 
-  fn parse_instruction(&mut self) -> Option<Instruction<'a>> {
+  fn parse_instruction(
+    &mut self,
+    reg_decls: &RegDeclMap<'a>,
+    scope_parents: &[Option<usize>],
+    cur_scope: usize,
+  ) -> Option<Instruction<'a>> {
     let start_line = self.peek()?.line;
     let mut predicate = None;
     if matches!(self.peek().map(|t| t.kind), Some(TokenKind::At)) {
@@ -640,7 +757,7 @@ impl<'a, 't> Parser<'a, 't> {
           self.bump();
         }
         _ => {
-          if let Some(op) = self.parse_operand() {
+          if let Some(op) = self.parse_operand(reg_decls, scope_parents, cur_scope) {
             operands.push(op);
           } else {
             self.bump();
@@ -664,7 +781,12 @@ impl<'a, 't> Parser<'a, 't> {
     })
   }
 
-  fn parse_operand(&mut self) -> Option<Operand<'a>> {
+  fn parse_operand(
+    &mut self,
+    reg_decls: &RegDeclMap<'a>,
+    scope_parents: &[Option<usize>],
+    cur_scope: usize,
+  ) -> Option<Operand<'a>> {
     let tok = self.peek()?;
     match tok.kind {
       TokenKind::LBrace => {
@@ -679,10 +801,34 @@ impl<'a, 't> Parser<'a, 't> {
         }
         Some(Operand::Vec(regs))
       }
+      TokenKind::LParen => {
+        self.bump();
+        let mut regs = Vec::new();
+        let mut depth = 1u32;
+        while let Some(t) = self.bump() {
+          match t.kind {
+            TokenKind::LParen => depth += 1,
+            TokenKind::RParen => {
+              depth -= 1;
+              if depth == 0 {
+                break;
+              }
+            }
+            TokenKind::Ident(r)
+              if r.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, r) =>
+            {
+              regs.push(r);
+            }
+            _ => {}
+          }
+        }
+        Some(Operand::ParamList(regs))
+      }
       TokenKind::LBracket => {
         self.bump();
         let mut base = None;
-        let mut offset = None;
+        let mut regs = Vec::new();
+        let mut offset: Option<i64> = None;
         let mut raw = String::from("[");
         let mut sign = 1i64;
         while let Some(t) = self.bump() {
@@ -692,8 +838,11 @@ impl<'a, 't> Parser<'a, 't> {
               break;
             }
             TokenKind::Ident(s) => {
-              if base.is_none() && s.starts_with('%') {
-                base = Some(s);
+              if s.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, s) {
+                if base.is_none() {
+                  base = Some(s);
+                }
+                regs.push(s);
               }
               raw.push_str(s);
             }
@@ -707,8 +856,10 @@ impl<'a, 't> Parser<'a, 't> {
             }
             TokenKind::Number(n) => {
               if let Some(v) = parse_ptx_int(n) {
-                offset = Some(v.saturating_mul(sign));
+                let delta = v.saturating_mul(sign);
+                offset = Some(offset.unwrap_or(0).saturating_add(delta));
               }
+              sign = 1;
               raw.push_str(n);
             }
             TokenKind::Comma => raw.push_str(", "),
@@ -717,7 +868,7 @@ impl<'a, 't> Parser<'a, 't> {
             _ => {}
           }
         }
-        Some(Operand::Mem { base, offset, raw })
+        Some(Operand::Mem { base, regs, offset, raw })
       }
       TokenKind::Minus => {
         self.bump();
@@ -741,28 +892,67 @@ impl<'a, 't> Parser<'a, 't> {
             return Some(Operand::RegPair(s, rhs));
           }
         }
-        if s.starts_with('%') {
+        // Handle symbol+offset (`smem_var+16`) or address-space wrapper (`generic(smem_var)`).
+        if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus))
+          && matches!(self.peek_n(1).map(|t| t.kind), Some(TokenKind::Number(_)))
+        {
+          let mut expr = String::from(s);
+          while matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus)) {
+            let op_ch = if matches!(self.bump().unwrap().kind, TokenKind::Plus) { '+' } else { '-' };
+            expr.push(op_ch);
+            if let Some(Token { kind: TokenKind::Number(n), .. }) = self.peek() {
+              expr.push_str(n);
+              self.bump();
+            }
+          }
+          return Some(Operand::SymExpr(expr));
+        }
+        if !s.starts_with('%') && matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
+          let mut expr = String::from(s);
+          expr.push('(');
+          self.bump();
+          let mut depth = 1u32;
+          while let Some(t) = self.bump() {
+            match t.kind {
+              TokenKind::LParen => {
+                depth += 1;
+                expr.push('(');
+              }
+              TokenKind::RParen => {
+                depth -= 1;
+                expr.push(')');
+                if depth == 0 {
+                  break;
+                }
+              }
+              TokenKind::Ident(x) | TokenKind::Number(x) => expr.push_str(x),
+              TokenKind::Plus => expr.push('+'),
+              TokenKind::Minus => expr.push('-'),
+              TokenKind::Comma => expr.push_str(", "),
+              _ => {}
+            }
+          }
+          return Some(Operand::SymExpr(expr));
+        }
+        if s.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, s) {
           Some(Operand::Reg(s))
         } else {
           Some(Operand::Ident(s))
         }
-      }
-      TokenKind::LParen => {
-        self.skip_balanced_parens();
-        Some(Operand::Ident("(...)"))
       }
       _ => None,
     }
   }
 }
 
-fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u8, Option<DataType>) {
+fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u16, Option<DataType>) {
   let mut parts = raw.split('.');
   let opcode = parts.next().unwrap_or(raw);
   let modifiers: Vec<&str> = parts.collect();
   let mut state_space = StateSpace::Generic;
-  let mut vec_width = 1u8;
+  let mut vec_width = 1u16;
   let mut dtype = None;
+  let prefer_first_dtype = matches!(opcode, "cvt" | "mma" | "wgmma" | "tcgen05" | "tcgen06");
 
   for &m in &modifiers {
     let base = m.split("::").next().unwrap_or(m);
@@ -779,10 +969,16 @@ fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u8, Option<DataType
       "tensor" => state_space = StateSpace::Tensor,
       "v2" | "x2" => vec_width = 2,
       "v4" | "x4" => vec_width = 4,
-      "v8" => vec_width = 8,
+      "v8" | "x8" => vec_width = 8,
+      "x16" => vec_width = 16,
+      "x32" => vec_width = 32,
+      "x64" => vec_width = 64,
+      "x128" => vec_width = 128,
       _ => {
         if let Some(dt) = DataType::parse(m) {
-          dtype = Some(dt);
+          if !prefer_first_dtype || dtype.is_none() {
+            dtype = Some(dt);
+          }
         }
       }
     }
