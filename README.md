@@ -1,8 +1,8 @@
 # ptx-vet
 
-Fast, zero-dependency, opinionated PTX performance verifier for Mosaic GPU (Pallas) kernels.
+Fast, zero-dependency, opinionated PTX performance verifier for Mosaic GPU (Pallas) kernels across NVIDIA Ampere (A100) through Rubin generations.
 
-`ptx-vet` parses PTX into a lightweight typed IR, builds basic blocks and dominators, detects natural back-edge loops (with exact nesting depth), and quickly rejects non-performant GPU kernels with microarchitecture explanations and actionable Mosaic GPU fixes.
+`ptx-vet` parses PTX into a lightweight typed IR, builds basic blocks, dominators, natural back-edge loops (with exact nesting depth), and CFG live-register pressure, then quickly rejects non-performant GPU kernels with microarchitecture explanations and actionable Mosaic GPU fixes.
 
 ## Build and Dropbox Hygiene
 
@@ -17,38 +17,63 @@ cargo clippy --all-targets -- -D warnings
 ## CLI Usage
 
 ```bash
-# Inspect a PTX file (exits 1 on rejection, 0 on pass)
+# Default ML/Mosaic GPU profile (core + ml rules; exits 1 on rejection, 0 on pass)
 /home/rdyro/.cache/cargo-target/ptx-vet/release/ptx-vet kernel.ptx
 
-# Read from stdin, override target arch, suppress specific rules
-cat kernel.ptx | ptx-vet --arch sm_90a --allow missing-launch-bounds -
+# Override target architecture (supports SM codes or aliases: a100, ada, h100, b200, b300, thor, rtx50, gb10, rubin)
+ptx-vet --arch b200 --profile strict kernel.ptx
 
-# Machine-readable JSON output
+# Scientific computing profile (allows intentional FP64, IEEE div/sqrt, and scalar FMA solvers)
+ptx-vet --profile scientific solver.ptx
+
+# Opt into individual strict rules or load zero-recompile declarative rules
+ptx-vet --enable legacy-mma-on-hopper-plus --rules rules/example.toml kernel.ptx
+
+# Machine-readable JSON output or full rule catalog
 ptx-vet --json kernel.ptx
-
-# List all 19 rules
 ptx-vet --list-rules
+```
+
+## Profiles and Rule Tiers
+
+- `default` (`core` + `ml`): Mosaic GPU / ML kernel default (rejects spills, scalar SMEM for MMA, manual staging, unpipelined async/TMA loops, int div/rem, FP64, exact IEEE div/sqrt, missed TC).
+- `scientific` (`core` only): keeps all memory, pipeline, spill, div/rem, barrier, atomic, and live-register checks while allowing intentional FP64, exact IEEE FP32 div/sqrt, and scalar FMA solvers.
+- `memory`: memory, pipeline, spill, and occupancy rules only (for bandwidth-bound elementwise/reduction kernels).
+- `strict` (`core` + `ml` + `strict`): adds opt-in architecture checks (`legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`).
+
+## Zero-Recompile Declarative Rules (`--rules <file.toml>`)
+
+Define custom IR-level rules or project-wide `[config]` overrides without recompiling Rust (see `rules/example.toml`):
+
+```toml
+[config]
+profile = "default"
+allow = ["missing-launch-bounds"]
+enable = ["legacy-mma-on-hopper-plus"]
+warn = ["accidental-fp64"]
+
+[[rule]]
+id = "no-f16-cvt-flood-in-loop"
+severity = "reject"
+mode = "forbid"            # forbid | require
+gen = ["hopper", "blackwell-dc", "rubin"]
+opcode = "cvt"
+mods_all = ["f32", "f16"]
+min_loop_depth = 1
+min_count = 8
+require_tensor_core = true
+why = "Frequent fp16->fp32 casts inside a Tensor Core loop stall ALU pipes."
+fix = "Feed fp16/bf16 directly into wgmma / tcgen05.mma."
 ```
 
 ## Python Mosaic GPU Integration
 
 ```python
-import jax, jax.numpy as jnp
-from jax.experimental.pallas import mosaic_gpu as plgpu
 from python.ptx_vet import vet_mgpu_kernel, vet_ptx, PtxPerfError
 
-def my_kernel(x_ref, o_ref):
-  o_ref[...] = x_ref[...] * 2.0
-
-x = jnp.ones((128, 128), jnp.float32)
-fn = plgpu.kernel(my_kernel, out_type=jax.ShapeDtypeStruct((128, 128), jnp.float32), grid=(1,), grid_names=("x",))
-reports = vet_mgpu_kernel(fn, x)  # raises PtxPerfError on rejection
+reports = vet_mgpu_kernel(
+  fn, x, y,
+  profile="strict",
+  rules_files=["rules/example.toml"],
+)
 ```
-
-## Architecture
-
-- `src/lexer.rs`: zero-copy PTX tokenizer with line tracking, comments, strings, numbers, and `::` scope modifiers (`ld.param::entry.b64`, `shared::cta`, `mbarrier::complete_tx::bytes`).
-- `src/parser.rs`: structured PTX parser handling `.version`, `.target`, `.address_size`, `.entry`/`.func`, launch-bound directives (`.maxnreg`, `.reqntid`, `.maxntid`, `.minnctapersm`), `.reg`/`.local`/`.shared` accounting, vector operands `{ %r0, %r1, %r2, %r3 }`, dual outputs `%r|%p`, predicates `@!%p`, and nested scopes.
-- `src/cfg.rs`: basic block builder, Cooper-Harvey-Kennedy iterative dominator analysis, natural loop detection with nesting depth, and bitset backward CFG liveness for peak live 32-bit register estimation.
-- `src/rules/`: 19 self-contained `Rule` implementations split cleanly across `memory.rs`, `tensor_core.rs`, `pipeline.rs`, `compute.rs`, and `occupancy.rs`.
-- `src/report.rs`: ANSI terminal diagnostics and deterministic JSON reporting.

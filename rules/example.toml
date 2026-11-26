@@ -1,0 +1,32 @@
+# Example zero-recompile declarative rule file for ptx-vet.
+# Usage: ptx-vet --rules rules/example.toml kernel.ptx
+
+[config]
+# Optional defaults for a project (CLI flags still take precedence):
+# profile = "default"
+# allow = ["missing-launch-bounds"]
+# enable = ["legacy-mma-on-hopper-plus"]
+# reject = ["narrow-gmem-in-loop"]
+
+[[rule]]
+id = "no-f16-cvt-flood-in-loop"
+severity = "reject"
+mode = "forbid"
+opcode = "cvt"
+mods_all = ["f32", "f16"]
+min_loop_depth = 1
+min_count = 8
+require_tensor_core = true
+why = "Frequent fp16->fp32 conversions inside a Tensor Core loop stall ALU pipes before MMA issue."
+fix = "Feed fp16/bf16 directly into wgmma / tcgen05.mma / mma.sync with an fp32 accumulator."
+
+[[rule]]
+id = "require-tmem-on-blackwell-dc-gemm"
+severity = "reject"
+mode = "require"
+gen = ["blackwell-dc", "rubin"]
+opcode = "tcgen05,tcgen06"
+mods_any = ["mma"]
+require_tensor_core = true
+why = "Datacenter Blackwell/Rubin Tensor Core kernels should use tcgen05/tcgen06 UMMA + TMEM rather than warp mma.sync."
+fix = "Lower contractions with plgpu.tcgen05_mma and TMEM accumulators."

@@ -21,13 +21,19 @@ pub struct KernelSummary {
 #[derive(Debug, Clone)]
 pub struct VetReport {
   pub target: String,
+  pub gpu_gen: String,
   pub ptx_version: Option<(u32, u32)>,
   pub kernels: Vec<KernelSummary>,
   pub findings: Vec<Finding>,
 }
 
 impl VetReport {
-  pub fn from_module(module: &PtxModule<'_>, target: String, findings: Vec<Finding>) -> Self {
+  pub fn from_module(
+    module: &PtxModule<'_>,
+    target: String,
+    gpu_gen: String,
+    findings: Vec<Finding>,
+  ) -> Self {
     let kernels = module
       .kernels
       .iter()
@@ -47,7 +53,7 @@ impl VetReport {
         has_cp_async: k.caps.has_cp_async,
       })
       .collect();
-    Self { target, ptx_version: module.version, kernels, findings }
+    Self { target, gpu_gen, ptx_version: module.version, kernels, findings }
   }
 
   pub fn reject_count(&self) -> usize {
@@ -74,8 +80,9 @@ impl VetReport {
       .ptx_version
       .map_or_else(|| "?".into(), |(a, b)| format!("{a}.{b}"));
     out.push_str(&format!(
-      "{bold}ptx-vet{reset} target={cyan}{}{reset} ptx={ver} kernels={}\n",
+      "{bold}ptx-vet{reset} target={cyan}{}{reset} ({}) ptx={ver} kernels={}\n",
       self.target,
+      self.gpu_gen,
       self.kernels.len()
     ));
 
@@ -136,6 +143,7 @@ impl VetReport {
     let mut s = String::from("{");
     s.push_str(&format!("\"rejected\":{},", self.is_rejected(deny_warnings)));
     s.push_str(&format!("\"target\":{},", json_str(&self.target)));
+    s.push_str(&format!("\"gpu_gen\":{},", json_str(&self.gpu_gen)));
     match self.ptx_version {
       Some((a, b)) => s.push_str(&format!("\"ptx_version\":\"{a}.{b}\",")),
       None => s.push_str("\"ptx_version\":null,"),
@@ -171,7 +179,7 @@ impl VetReport {
       }
       s.push_str(&format!(
         "{{\"rule_id\":{},\"severity\":{},\"kernel\":{},\"line\":{},\"loop_depth\":{},\"instruction\":{},\"count\":{},\"why_slow\":{},\"mgpu_fix\":{}}}",
-        json_str(f.rule_id),
+        json_str(&f.rule_id),
         json_str(f.severity.as_str()),
         json_str(&f.kernel),
         f.line,

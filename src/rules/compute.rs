@@ -1,17 +1,20 @@
 use crate::ir::{DataType, Instruction, KernelIr};
-use crate::rules::{ArchContext, Finding, Rule, Severity};
+use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct AccidentalFp64Rule;
 
 impl Rule for AccidentalFp64Rule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "accidental-fp64"
   }
-  fn summary(&self) -> &'static str {
-    "Rejects any .f64 arithmetic, comparison, or conversion instruction"
+  fn summary(&self) -> &str {
+    "Rejects any .f64 arithmetic, comparison, or conversion instruction (disabled under --profile scientific)"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn tier(&self) -> RuleTier {
+    RuleTier::Ml
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -26,7 +29,7 @@ impl Rule for AccidentalFp64Rule {
 
     if let Some(first) = fp64_ops.first() {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -34,7 +37,7 @@ impl Rule for AccidentalFp64Rule {
         instruction: first.format_short(),
         count: fp64_ops.len(),
         why_slow: "FP64 instructions run at 1/64th throughput on consumer GPUs (Ada/Blackwell GeForce) and cut datacenter throughput and register capacity by 2x-32x.".into(),
-        mgpu_fix: "Disable jax_enable_x64 or cast Python float literals and constants explicitly to jnp.float32 / jnp.bfloat16.".into(),
+        mgpu_fix: "Disable jax_enable_x64 or cast Python float literals and constants explicitly to jnp.float32 / jnp.bfloat16 (or pass --profile scientific if FP64 is intentional).".into(),
       }];
     }
     Vec::new()
@@ -44,10 +47,10 @@ impl Rule for AccidentalFp64Rule {
 pub struct IntDivRemInLoopRule;
 
 impl Rule for IntDivRemInLoopRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "int-divrem-in-loop"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects integer div/rem inside loops (~20-40 SASS instructions per op)"
   }
   fn default_severity(&self) -> Severity {
@@ -67,7 +70,7 @@ impl Rule for IntDivRemInLoopRule {
 
     if let Some(first) = bad.first() {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -85,14 +88,17 @@ impl Rule for IntDivRemInLoopRule {
 pub struct UnapproxFp32InLoopRule;
 
 impl Rule for UnapproxFp32InLoopRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "unapprox-fp32-in-loop"
   }
-  fn summary(&self) -> &'static str {
-    "Flags exact IEEE div.rn.f32 / sqrt.rn.f32 or non-.ftz transcendentals in hot loops"
+  fn summary(&self) -> &str {
+    "Flags exact IEEE div.rn.f32 / sqrt.rn.f32 or non-.ftz transcendentals in hot loops (disabled under --profile scientific)"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn tier(&self) -> RuleTier {
+    RuleTier::Ml
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -109,7 +115,7 @@ impl Rule for UnapproxFp32InLoopRule {
 
     if let Some(first) = exact.first() {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -117,7 +123,7 @@ impl Rule for UnapproxFp32InLoopRule {
         instruction: first.format_short(),
         count: exact.len(),
         why_slow: "Exact IEEE div/sqrt/rcp.f32 expands into slow multi-cycle Newton-Raphson sequences (~15-25 cycles) instead of single-issue SFU .approx.ftz instructions.".into(),
-        mgpu_fix: "Pass compiler_params=plgpu.CompilerParams(approx_math=True) or use fast reciprocal/rsqrt/exp2 formulations in softmax and normalization loops.".into(),
+        mgpu_fix: "Pass compiler_params=plgpu.CompilerParams(approx_math=True) or use fast reciprocal/rsqrt/exp2 formulations (or pass --profile scientific if IEEE-754 exact rounding is required).".into(),
       }];
     }
 
@@ -134,7 +140,7 @@ impl Rule for UnapproxFp32InLoopRule {
 
     if let Some(first) = no_ftz.first() {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Warn,
         kernel: kernel.name.to_string(),
         line: first.line,

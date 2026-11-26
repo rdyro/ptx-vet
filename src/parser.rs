@@ -372,7 +372,7 @@ impl<'a, 't> Parser<'a, 't> {
         caps.has_mma = true;
       } else if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
         caps.has_wgmma = true;
-      } else if inst.opcode == "tcgen05" && inst.has_mod("mma") {
+      } else if matches!(inst.opcode, "tcgen05" | "tcgen06") && inst.has_mod("mma") {
         caps.has_tcgen05 = true;
       } else if inst.is_tma() {
         caps.has_tma = true;

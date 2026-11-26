@@ -1,4 +1,5 @@
 pub mod compute;
+pub mod custom;
 pub mod memory;
 pub mod occupancy;
 pub mod pipeline;
@@ -19,6 +20,86 @@ impl Severity {
       Self::Reject => "reject",
     }
   }
+
+  pub fn parse(s: &str) -> Option<Self> {
+    match s.trim().to_ascii_lowercase().as_str() {
+      "warn" | "warning" => Some(Self::Warn),
+      "reject" | "error" | "deny" => Some(Self::Reject),
+      _ => None,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleTier {
+  /// Universal perf bugs (spills, div/rem in loops, unpipelined waits, manual staging, hazards).
+  Core,
+  /// ML/Mosaic GPU defaults that may not apply to exact-IEEE scientific workloads (fp64, approx math, missed TC).
+  Ml,
+  /// Opt-in opinionated rules (strict TMA requirement, legacy mma.sync on Hopper+/Blackwell-DC, warp spec).
+  Strict,
+}
+
+impl RuleTier {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Core => "core",
+      Self::Ml => "ml",
+      Self::Strict => "strict",
+    }
+  }
+
+  pub fn parse(s: &str) -> Option<Self> {
+    match s.trim().to_ascii_lowercase().as_str() {
+      "core" | "always" => Some(Self::Core),
+      "ml" | "default" => Some(Self::Ml),
+      "strict" | "opt-in" => Some(Self::Strict),
+      _ => None,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Profile {
+  /// Core + ML rules (default for Mosaic GPU / Pallas DL kernels).
+  #[default]
+  Default,
+  /// Core rules only (allows exact FP64, exact IEEE FP32 div/sqrt, and scalar FMA solvers).
+  Scientific,
+  /// Memory, pipeline, spill, and occupancy rules only (for pure bandwidth-bound kernels).
+  Memory,
+  /// All Core + ML + opt-in Strict rules.
+  Strict,
+}
+
+impl Profile {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s.trim().to_ascii_lowercase().as_str() {
+      "default" | "ml" => Some(Self::Default),
+      "scientific" | "sci" | "fp64" => Some(Self::Scientific),
+      "memory" | "memory-only" | "bw" => Some(Self::Memory),
+      "strict" | "all" => Some(Self::Strict),
+      _ => None,
+    }
+  }
+
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Default => "default",
+      Self::Scientific => "scientific",
+      Self::Memory => "memory",
+      Self::Strict => "strict",
+    }
+  }
+
+  pub fn includes(self, tier: RuleTier, is_memory_or_pipeline: bool) -> bool {
+    match self {
+      Self::Default => matches!(tier, RuleTier::Core | RuleTier::Ml),
+      Self::Scientific => tier == RuleTier::Core,
+      Self::Memory => tier == RuleTier::Core && is_memory_or_pipeline,
+      Self::Strict => true,
+    }
+  }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -28,7 +109,7 @@ pub struct ArchContext {
 
 #[derive(Debug, Clone)]
 pub struct Finding {
-  pub rule_id: &'static str,
+  pub rule_id: String,
   pub severity: Severity,
   pub kernel: String,
   pub line: usize,
@@ -40,9 +121,18 @@ pub struct Finding {
 }
 
 pub trait Rule: Send + Sync {
-  fn id(&self) -> &'static str;
-  fn summary(&self) -> &'static str;
+  fn id(&self) -> &str;
+  fn summary(&self) -> &str;
   fn default_severity(&self) -> Severity;
+  fn tier(&self) -> RuleTier {
+    RuleTier::Core
+  }
+  fn min_sm(&self) -> u32 {
+    0
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    false
+  }
   fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding>;
 }
 
@@ -64,8 +154,13 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
     Box::new(pipeline::ExcessiveBarSyncRule),
     Box::new(memory::SerializingAtomicsRule),
     Box::new(tensor_core::WgmmaSyncHazardRule),
+    Box::new(tensor_core::Tcgen05SyncHazardRule),
     Box::new(memory::GenericAddrSpaceRule),
     Box::new(occupancy::RegisterPressureCliffRule),
     Box::new(occupancy::MissingLaunchBoundsRule),
+    // Opt-in Strict rules (enabled via `--profile strict` or `--enable <id>`):
+    Box::new(tensor_core::LegacyMmaOnHopperPlusRule),
+    Box::new(memory::MissingTmaOnHopperPlusRule),
+    Box::new(occupancy::MissingWarpSpecializationRule),
   ]
 }

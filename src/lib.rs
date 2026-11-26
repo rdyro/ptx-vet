@@ -5,23 +5,43 @@ pub mod parser;
 pub mod report;
 pub mod rules;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::Arch;
 use crate::parser::{parse_ptx, ParseError};
 use crate::report::VetReport;
-use crate::rules::{default_rules, ArchContext, Finding, Rule, Severity};
+use crate::rules::custom::{CustomRuleSpec, LoadedRuleFile};
+use crate::rules::{default_rules, ArchContext, Finding, Profile, Rule, RuleTier, Severity};
 
 #[derive(Debug, Clone, Default)]
 pub struct VetOptions {
   pub arch_override: Option<Arch>,
+  pub profile: Profile,
   pub allow_rules: BTreeSet<String>,
+  pub enable_rules: BTreeSet<String>,
   pub only_rules: BTreeSet<String>,
+  pub severity_overrides: BTreeMap<String, Severity>,
+  pub custom_rules: Vec<CustomRuleSpec>,
   pub check_device_funcs: bool,
 }
 
+impl VetOptions {
+  pub fn apply_rule_file(&mut self, loaded: LoadedRuleFile) {
+    if let Some(p) = loaded.overrides.profile {
+      self.profile = p;
+    }
+    self.allow_rules.extend(loaded.overrides.allow);
+    self.enable_rules.extend(loaded.overrides.enable);
+    self.severity_overrides.extend(loaded.overrides.severity_overrides);
+    self.custom_rules.extend(loaded.rules);
+  }
+}
+
 pub fn vet_ptx(src: &str, opts: &VetOptions) -> Result<VetReport, ParseError> {
-  let rules = default_rules();
+  let mut rules = default_rules();
+  for custom in &opts.custom_rules {
+    rules.push(Box::new(custom.clone()));
+  }
   vet_ptx_with_rules(src, opts, &rules)
 }
 
@@ -40,13 +60,27 @@ pub fn vet_ptx_with_rules(
       continue;
     }
     for rule in rules {
-      if opts.allow_rules.contains(rule.id()) {
+      let id = rule.id();
+      if opts.allow_rules.contains(id) {
         continue;
       }
-      if !opts.only_rules.is_empty() && !opts.only_rules.contains(rule.id()) {
+      if !opts.only_rules.is_empty() {
+        if !opts.only_rules.contains(id) {
+          continue;
+        }
+      } else if !opts.enable_rules.contains(id)
+        && !opts.profile.includes(rule.tier(), rule.is_memory_or_pipeline())
+      {
         continue;
       }
-      findings.extend(rule.check(kernel, &ctx));
+
+      let mut rule_findings = rule.check(kernel, &ctx);
+      if let Some(&override_sev) = opts.severity_overrides.get(id) {
+        for f in &mut rule_findings {
+          f.severity = override_sev;
+        }
+      }
+      findings.extend(rule_findings);
     }
   }
 
@@ -55,7 +89,7 @@ pub fn vet_ptx_with_rules(
       .cmp(&a.severity)
       .then_with(|| a.kernel.cmp(&b.kernel))
       .then_with(|| a.line.cmp(&b.line))
-      .then_with(|| a.rule_id.cmp(b.rule_id))
+      .then_with(|| a.rule_id.cmp(&b.rule_id))
   });
 
   let target_label = opts
@@ -64,12 +98,36 @@ pub fn vet_ptx_with_rules(
     .or_else(|| module.target.map(ToString::to_string))
     .unwrap_or_else(|| arch.label());
 
-  Ok(VetReport::from_module(&module, target_label, findings))
+  Ok(VetReport::from_module(&module, target_label, arch.gen().as_str().to_string(), findings))
 }
 
-pub fn all_rule_metadata() -> Vec<(&'static str, Severity, &'static str)> {
-  default_rules()
+pub struct RuleMeta {
+  pub id: String,
+  pub severity: Severity,
+  pub tier: RuleTier,
+  pub min_sm: u32,
+  pub summary: String,
+}
+
+pub fn all_rule_metadata(extra: &[CustomRuleSpec]) -> Vec<RuleMeta> {
+  let mut out: Vec<RuleMeta> = default_rules()
     .into_iter()
-    .map(|r| (r.id(), r.default_severity(), r.summary()))
-    .collect()
+    .map(|r| RuleMeta {
+      id: r.id().to_string(),
+      severity: r.default_severity(),
+      tier: r.tier(),
+      min_sm: r.min_sm(),
+      summary: r.summary().to_string(),
+    })
+    .collect();
+  for r in extra {
+    out.push(RuleMeta {
+      id: r.id.clone(),
+      severity: r.severity,
+      tier: r.tier,
+      min_sm: r.min_sm.unwrap_or(0),
+      summary: r.summary.clone(),
+    });
+  }
+  out
 }

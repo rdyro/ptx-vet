@@ -1,13 +1,13 @@
-use crate::ir::{DataType, Instruction, KernelIr, StateSpace};
-use crate::rules::{ArchContext, Finding, Rule, Severity};
+use crate::ir::{DataType, GpuGen, Instruction, KernelIr, StateSpace};
+use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct ScalarSmemForMmaRule;
 
 impl Rule for ScalarSmemForMmaRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "scalar-smem-for-mma"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects scalar ld.shared in Tensor Core kernels instead of ldmatrix or WGMMA descriptors"
   }
   fn default_severity(&self) -> Severity {
@@ -34,7 +34,6 @@ impl Rule for ScalarSmemForMmaRule {
       Vec::new()
     };
 
-    // Allow 1-2 scalar control/TMEM-address SMEM loads inside loops when WGMMA/TCGEN05/ldmatrix is active.
     let uses_fast_feed = kernel.caps.has_ldmatrix || kernel.caps.has_wgmma || kernel.caps.has_tcgen05;
     let loop_threshold = if uses_fast_feed { 4 } else { 2 };
 
@@ -48,7 +47,7 @@ impl Rule for ScalarSmemForMmaRule {
 
     let first = hits[0];
     vec![Finding {
-      rule_id: self.id(),
+      rule_id: self.id().into(),
       severity: Severity::Reject,
       kernel: kernel.name.to_string(),
       line: first.line,
@@ -67,10 +66,10 @@ impl Rule for ScalarSmemForMmaRule {
 pub struct HotLoopLayoutRelayoutRule;
 
 impl Rule for HotLoopLayoutRelayoutRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "hot-loop-layout-relayout"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects non-butterfly shfl.sync.idx or dense prmt.b32 floods inside loops (silent layout relayout)"
   }
   fn default_severity(&self) -> Severity {
@@ -84,8 +83,6 @@ impl Rule for HotLoopLayoutRelayoutRule {
       .filter(|i| i.loop_depth >= 1 && i.opcode == "shfl" && i.has_exact_mod("idx"))
       .collect();
 
-    // Distinguish arbitrary/dynamic lane shuffles from simple constant-lane-0 scalar broadcasts
-    // (common after warp reductions in FlashAttention/softmax).
     let non_bcast_shfl: Vec<&Instruction<'_>> = shfl_idx
       .iter()
       .copied()
@@ -106,7 +103,7 @@ impl Rule for HotLoopLayoutRelayoutRule {
       let hits = if !non_bcast_shfl.is_empty() { &non_bcast_shfl } else { &shfl_idx };
       let first = hits[0];
       out.push(Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -119,7 +116,7 @@ impl Rule for HotLoopLayoutRelayoutRule {
     } else if prmts.len() >= 4 {
       let first = prmts[0];
       out.push(Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -140,14 +137,17 @@ impl Rule for HotLoopLayoutRelayoutRule {
 pub struct F32FmaLoopMissedTcRule;
 
 impl Rule for F32FmaLoopMissedTcRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "f32-fma-loop-missed-tc"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects dense inner-loop floating-point FMA accumulation that missed Tensor Cores"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn tier(&self) -> RuleTier {
+    RuleTier::Ml
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -178,7 +178,6 @@ impl Rule for F32FmaLoopMissedTcRule {
               )
             )
           {
-            // Skip Horner/polynomial approximation FMAs with immediate float constants (e.g. exp/log/tanh).
             let mul_a_is_reg = inst.operands.get(1).is_some_and(|o| !o.regs().is_empty());
             let mul_b_is_reg = inst.operands.get(2).is_some_and(|o| !o.regs().is_empty());
             if !(mul_a_is_reg && mul_b_is_reg) {
@@ -196,13 +195,12 @@ impl Rule for F32FmaLoopMissedTcRule {
         }
       }
 
-      // Trigger on matrix-like reg*reg accumulation density, avoiding false positives on AXPY/norm/exp polynomials.
       if (fmas.len() >= 16 && accum_fmas >= 2)
         || (fmas.len() >= 8 && (accum_fmas >= 4 || fmas.len() > load_elements * 2))
       {
         let first = fmas[0];
         return vec![Finding {
-          rule_id: self.id(),
+          rule_id: self.id().into(),
           severity: Severity::Reject,
           kernel: kernel.name.to_string(),
           line: first.line,
@@ -213,7 +211,7 @@ impl Rule for F32FmaLoopMissedTcRule {
             "Inner loop executes {} floating-point FMAs ({} self-accumulating) with zero Tensor Core instructions, forfeiting 8x-32x matrix throughput.",
             fmas.len(), accum_fmas
           ),
-          mgpu_fix: "Lower contractions via plgpu.wgmma (Hopper), plgpu.tcgen05_mma (Blackwell), or tiled jnp.dot on supported MMA shapes and dtypes.".into(),
+          mgpu_fix: "Lower contractions via plgpu.wgmma (Hopper), plgpu.tcgen05_mma (Blackwell DC), plgpu.mma (Ampere/Ada/RTX 50), or tiled jnp.dot.".into(),
         }];
       }
     }
@@ -224,14 +222,17 @@ impl Rule for F32FmaLoopMissedTcRule {
 pub struct WgmmaSyncHazardRule;
 
 impl Rule for WgmmaSyncHazardRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "wgmma-sync-hazard"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Detects missing wgmma fence/commit/wait or back-to-back over-fenced wgmma.fence per MMA"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn min_sm(&self) -> u32 {
+    90
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -252,7 +253,7 @@ impl Rule for WgmmaSyncHazardRule {
     let first_mma = mmas[0];
     if fences.is_empty() || commits.is_empty() || waits.is_empty() {
       out.push(Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first_mma.line,
@@ -268,8 +269,6 @@ impl Rule for WgmmaSyncHazardRule {
       return out;
     }
 
-    // Warn only on loops whose own blocks issue >= 3 wgmma.mma_async ops with 1:1 fencing
-    // (avoids false warnings on FlashAttention-3 Q@K^T -> softmax -> P@V with 2 RS-WGMMA fences).
     for lp in &kernel.loops {
       let mut lp_mmas = 0usize;
       let mut lp_fences = 0usize;
@@ -292,7 +291,7 @@ impl Rule for WgmmaSyncHazardRule {
       if lp_mmas >= 3 && lp_fences >= lp_mmas {
         if let Some(f) = first_fence {
           out.push(Finding {
-            rule_id: self.id(),
+            rule_id: self.id().into(),
             severity: Severity::Warn,
             kernel: kernel.name.to_string(),
             line: f.line,
@@ -310,5 +309,113 @@ impl Rule for WgmmaSyncHazardRule {
       }
     }
     out
+  }
+}
+
+pub struct Tcgen05SyncHazardRule;
+
+impl Rule for Tcgen05SyncHazardRule {
+  fn id(&self) -> &str {
+    "tcgen05-sync-hazard"
+  }
+  fn summary(&self) -> &str {
+    "Detects Blackwell/Rubin tcgen05/tcgen06 MMA kernels missing commit/mbarrier synchronization"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+  fn min_sm(&self) -> u32 {
+    100
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if !kernel.caps.has_tcgen05 {
+      return Vec::new();
+    }
+    let mmas: Vec<&Instruction<'_>> = kernel
+      .instructions
+      .iter()
+      .filter(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("mma"))
+      .collect();
+    let has_commit = kernel
+      .instructions
+      .iter()
+      .any(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("commit"));
+    let has_mbarrier_wait = kernel
+      .instructions
+      .iter()
+      .any(|i| i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait")));
+
+    if !has_commit || !has_mbarrier_wait {
+      let first = mmas[0];
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
+        count: mmas.len(),
+        why_slow: format!(
+          "Async tcgen05/tcgen06 MMA emitted without matching commit ({}) or mbarrier wait ({}); TMEM accumulator reads will race with in-flight UMMA execution.",
+          has_commit, has_mbarrier_wait
+        ),
+        mgpu_fix: "Call plgpu.tcgen05_commit_arrive(bar) after plgpu.tcgen05_mma and plgpu.barrier_wait(bar) before reading TMEM.".into(),
+      }];
+    }
+    Vec::new()
+  }
+}
+
+pub struct LegacyMmaOnHopperPlusRule;
+
+impl Rule for LegacyMmaOnHopperPlusRule {
+  fn id(&self) -> &str {
+    "legacy-mma-on-hopper-plus"
+  }
+  fn summary(&self) -> &str {
+    "Opt-in (strict): flags warp-level mma.sync on Hopper/Blackwell-DC/Rubin where wgmma/tcgen05 is faster"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Warn
+  }
+  fn tier(&self) -> RuleTier {
+    RuleTier::Strict
+  }
+  fn min_sm(&self) -> u32 {
+    90
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
+    // Consumer Blackwell (sm_120/sm_121) lacks wgmma and tcgen05, so mma.sync IS the native Tensor Core op there!
+    let expected = match ctx.arch.gen() {
+      GpuGen::Hopper if ctx.arch.has_wgmma() => "wgmma.mma_async (plgpu.wgmma)",
+      GpuGen::BlackwellDc | GpuGen::Rubin if ctx.arch.has_tcgen05() => "tcgen05.mma (plgpu.tcgen05_mma)",
+      _ => return Vec::new(),
+    };
+    if !kernel.caps.has_mma || kernel.caps.has_wgmma || kernel.caps.has_tcgen05 {
+      return Vec::new();
+    }
+    let mmas: Vec<&Instruction<'_>> =
+      kernel.instructions.iter().filter(|i| i.opcode == "mma").collect();
+    if let Some(first) = mmas.first() {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
+        count: mmas.len(),
+        why_slow: format!(
+          "Kernel targeting {} ({}) uses Ampere-era synchronous warp mma.sync instead of async {}, leaving significant Tensor Core throughput and register bandwidth on the table.",
+          ctx.arch.label(),
+          ctx.arch.gen().as_str(),
+          expected
+        ),
+        mgpu_fix: format!("Switch the contraction to {} with swizzled SMEM/TMEM operands.", expected),
+      }];
+    }
+    Vec::new()
   }
 }

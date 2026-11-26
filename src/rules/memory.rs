@@ -1,19 +1,22 @@
 use std::collections::HashMap;
 
 use crate::ir::{Instruction, KernelIr, StateSpace};
-use crate::rules::{ArchContext, Finding, Rule, Severity};
+use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct LocalMemSpillRule;
 
 impl Rule for LocalMemSpillRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "local-mem-spill"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects .local allocations and ld.local/st.local register spills"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -37,7 +40,7 @@ impl Rule for LocalMemSpillRule {
 
     let vregs = kernel.regs.virtual_32bit_slots();
     vec![Finding {
-      rule_id: self.id(),
+      rule_id: self.id().into(),
       severity: Severity::Reject,
       kernel: kernel.name.to_string(),
       line,
@@ -45,9 +48,9 @@ impl Rule for LocalMemSpillRule {
       instruction: snippet,
       count: local_ops.len().max(kernel.local_decls.len()),
       why_slow: format!(
-        "Local memory spill detected ({} bytes declared, {} ld/st.local ops, {} virtual 32-bit regs: {} b32, {} b64). \
+        "Local memory spill detected ({} bytes declared, {} ld/st.local ops, {} peak live / {} virtual 32-bit regs). \
          Local memory traffic goes through L1/L2/DRAM at hundreds of cycles latency and destroys register-bound throughput.",
-        local_bytes, local_ops.len(), vregs, kernel.regs.b32, kernel.regs.b64
+        local_bytes, local_ops.len(), kernel.max_live_32bit_regs, vregs
       ),
       mgpu_fix: "Shrink per-thread register tiles or accumulator shape, reduce max_concurrent_steps, or keep staged tensors in SMEM/TMEM instead of live register arrays.".into(),
     }]
@@ -57,14 +60,17 @@ impl Rule for LocalMemSpillRule {
 pub struct NarrowSmemStoreRule;
 
 impl Rule for NarrowSmemStoreRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "narrow-smem-store"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Flags narrow scalar st.shared stores in loops instead of stmatrix or vectorized stores"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
@@ -85,7 +91,7 @@ impl Rule for NarrowSmemStoreRule {
         "st.shared.v4.b32 / st.shared.v2.b32"
       };
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -105,7 +111,7 @@ impl Rule for NarrowSmemStoreRule {
       if unrolled.len() >= 8 {
         let first = unrolled[0];
         return vec![Finding {
-          rule_id: self.id(),
+          rule_id: self.id().into(),
           severity: Severity::Warn,
           kernel: kernel.name.to_string(),
           line: first.line,
@@ -127,14 +133,17 @@ impl Rule for NarrowSmemStoreRule {
 pub struct NarrowGmemInLoopRule;
 
 impl Rule for NarrowGmemInLoopRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "narrow-gmem-in-loop"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects unvectorized scalar ld.global/st.global inside loops"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -154,7 +163,7 @@ impl Rule for NarrowGmemInLoopRule {
     {
       let first = scalar_loop[0];
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -183,7 +192,7 @@ impl Rule for NarrowGmemInLoopRule {
       if b64_loop.len() >= 4 {
         let first = b64_loop[0];
         return vec![Finding {
-          rule_id: self.id(),
+          rule_id: self.id().into(),
           severity: Severity::Warn,
           kernel: kernel.name.to_string(),
           line: first.line,
@@ -203,14 +212,20 @@ impl Rule for NarrowGmemInLoopRule {
 pub struct ManualGmemToSmemRule;
 
 impl Rule for ManualGmemToSmemRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "manual-gmem-to-smem-staging"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects ld.global -> reg -> st.shared staging chains instead of cp.async or TMA"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn min_sm(&self) -> u32 {
+    80
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
@@ -218,7 +233,6 @@ impl Rule for ManualGmemToSmemRule {
       return Vec::new();
     }
 
-    // Forward dataflow across basic blocks (catches predicated OOB-guarded ld.global -> $L_store: st.shared).
     let mut out_states: Vec<HashMap<&str, usize>> = vec![HashMap::new(); kernel.blocks.len()];
     let mut hits: Vec<(usize, u32, String)> = Vec::new();
 
@@ -274,7 +288,7 @@ impl Rule for ManualGmemToSmemRule {
         "cp.async.cg.shared.global"
       };
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.0,
@@ -295,14 +309,20 @@ impl Rule for ManualGmemToSmemRule {
 pub struct CpAsyncL1PollutionRule;
 
 impl Rule for CpAsyncL1PollutionRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "cp-async-l1-pollution"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Flags cp.async.ca on 16-byte global-to-shared copies that should use .cg to bypass L1"
   }
   fn default_severity(&self) -> Severity {
     Severity::Warn
+  }
+  fn min_sm(&self) -> u32 {
+    80
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -326,7 +346,7 @@ impl Rule for CpAsyncL1PollutionRule {
       (Severity::Warn, bad[0], bad.len())
     };
     vec![Finding {
-      rule_id: self.id(),
+      rule_id: self.id().into(),
       severity: sev,
       kernel: kernel.name.to_string(),
       line: first.line,
@@ -342,14 +362,17 @@ impl Rule for CpAsyncL1PollutionRule {
 pub struct SerializingAtomicsRule;
 
 impl Rule for SerializingAtomicsRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "serializing-atomics-in-loop"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects global or shared atomics executed inside inner loops"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -366,7 +389,7 @@ impl Rule for SerializingAtomicsRule {
 
     if let Some(first) = bad.first() {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -384,14 +407,17 @@ impl Rule for SerializingAtomicsRule {
 pub struct GenericAddrSpaceRule;
 
 impl Rule for GenericAddrSpaceRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "generic-addr-space-in-loop"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Flags generic-address-space ld/st inside loops lacking explicit .global/.shared qualifier"
   }
   fn default_severity(&self) -> Severity {
     Severity::Warn
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -409,7 +435,7 @@ impl Rule for GenericAddrSpaceRule {
     if let Some(first) = bad.first() {
       let sev = if bad.len() >= 4 { Severity::Reject } else { Severity::Warn };
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: sev,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -418,6 +444,61 @@ impl Rule for GenericAddrSpaceRule {
         count: bad.len(),
         why_slow: "Generic-address-space ld/st requires dynamic aperture checks (global vs shared vs local) and blocks ptxas alias analysis and vectorization.".into(),
         mgpu_fix: "Preserve explicit plgpu.SMEM / plgpu.GMEM memory spaces on refs rather than erasing pointer address spaces across helper boundaries.".into(),
+      }];
+    }
+    Vec::new()
+  }
+}
+
+pub struct MissingTmaOnHopperPlusRule;
+
+impl Rule for MissingTmaOnHopperPlusRule {
+  fn id(&self) -> &str {
+    "missing-tma-on-hopper-plus"
+  }
+  fn summary(&self) -> &str {
+    "Opt-in (strict): flags Tensor Core kernels on sm_90+ streaming from GMEM without TMA"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Warn
+  }
+  fn tier(&self) -> RuleTier {
+    RuleTier::Strict
+  }
+  fn min_sm(&self) -> u32 {
+    90
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
+    if !ctx.arch.has_tma() || !kernel.caps.has_any_tensor_core() || kernel.caps.has_tma {
+      return Vec::new();
+    }
+    let loop_gmem: Vec<&Instruction<'_>> = kernel
+      .instructions
+      .iter()
+      .filter(|i| {
+        i.loop_depth >= 1
+          && (i.is_cp_async() || (i.opcode == "ld" && i.state_space == StateSpace::Global))
+      })
+      .collect();
+    if let Some(first) = loop_gmem.first() {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
+        count: loop_gmem.len(),
+        why_slow: format!(
+          "Tensor Core kernel targeting {} ({}) streams global tiles inside loops without TMA (cp.async.bulk.tensor), burning thread address-gen and issue slots.",
+          ctx.arch.label(),
+          ctx.arch.gen().as_str()
+        ),
+        mgpu_fix: "Stage matrix tiles via plgpu.copy_gmem_to_smem or plgpu.emit_pipeline to offload address generation, bounds checks, and swizzling to hardware TMA.".into(),
       }];
     }
     Vec::new()

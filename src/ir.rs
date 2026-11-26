@@ -1,15 +1,73 @@
 use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuGen {
+  Turing,            // sm_75
+  Ampere,            // sm_80 (A100), sm_86, sm_87 (Orin), sm_88
+  Ada,               // sm_89 (RTX 40xx / L4 / L40S)
+  Hopper,            // sm_90 / sm_90a (H100 / H200 / GH200)
+  BlackwellDc,       // sm_100 (B100/B200), sm_103 (B300), sm_110 (Thor)
+  BlackwellConsumer, // sm_120 (RTX 50xx / PRO 6000), sm_121 (GB10 Spark)
+  Rubin,             // sm_130+ (R100 / R200 / future)
+}
+
+impl GpuGen {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Turing => "turing",
+      Self::Ampere => "ampere",
+      Self::Ada => "ada",
+      Self::Hopper => "hopper",
+      Self::BlackwellDc => "blackwell-dc",
+      Self::BlackwellConsumer => "blackwell-consumer",
+      Self::Rubin => "rubin",
+    }
+  }
+
+  pub fn parse(s: &str) -> Option<Self> {
+    match s.trim().to_ascii_lowercase().as_str() {
+      "turing" => Some(Self::Turing),
+      "ampere" => Some(Self::Ampere),
+      "ada" | "ada-lovelace" => Some(Self::Ada),
+      "hopper" => Some(Self::Hopper),
+      "blackwell-dc" | "blackwell" => Some(Self::BlackwellDc),
+      "blackwell-consumer" | "blackwell-geforce" => Some(Self::BlackwellConsumer),
+      "rubin" => Some(Self::Rubin),
+      _ => None,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Arch {
   pub sm: u32,
-  pub suffix: Option<char>, // e.g. Some('a') for sm_90a/sm_100a/sm_120a, Some('f') for sm_100f
+  pub suffix: Option<char>, // Some('a') for arch-specific (sm_90a), Some('f') for family (sm_100f)
 }
 
 impl Arch {
   pub fn parse(s: &str) -> Option<Self> {
     let trimmed = s.trim();
-    let rest = trimmed.strip_prefix("sm_").or_else(|| trimmed.strip_prefix("compute_"))?;
+    match trimmed.to_ascii_lowercase().as_str() {
+      "a100" | "ampere" => return Some(Self { sm: 80, suffix: None }),
+      "rtx30" | "3090" => return Some(Self { sm: 86, suffix: None }),
+      "orin" => return Some(Self { sm: 87, suffix: None }),
+      "ada" | "l40" | "l40s" | "4090" | "rtx40" => return Some(Self { sm: 89, suffix: None }),
+      "hopper" | "h100" | "h200" | "gh200" => return Some(Self { sm: 90, suffix: Some('a') }),
+      "blackwell" | "b100" | "b200" | "gb200" => return Some(Self { sm: 100, suffix: Some('a') }),
+      "b300" | "gb300" | "blackwell-ultra" => return Some(Self { sm: 103, suffix: Some('a') }),
+      "thor" => return Some(Self { sm: 110, suffix: Some('a') }),
+      "rtx50" | "5090" | "5080" | "5070ti" | "blackwell-consumer" => {
+        return Some(Self { sm: 120, suffix: Some('a') });
+      }
+      "gb10" | "spark" => return Some(Self { sm: 121, suffix: Some('a') }),
+      "rubin" | "r100" | "r200" => return Some(Self { sm: 130, suffix: Some('a') }),
+      _ => {}
+    }
+
+    let rest = trimmed
+      .strip_prefix("sm_")
+      .or_else(|| trimmed.strip_prefix("compute_"))
+      .or_else(|| trimmed.strip_prefix("lto_"))?;
     let (digits, suffix) = if let Some(d) = rest.strip_suffix('a') {
       (d, Some('a'))
     } else if let Some(d) = rest.strip_suffix('f') {
@@ -21,12 +79,28 @@ impl Arch {
     Some(Self { sm, suffix })
   }
 
+  pub fn gen(self) -> GpuGen {
+    match self.sm {
+      0..=79 => GpuGen::Turing,
+      80..=88 => GpuGen::Ampere,
+      89 => GpuGen::Ada,
+      90..=99 => GpuGen::Hopper,
+      100..=119 => GpuGen::BlackwellDc,
+      120..=129 => GpuGen::BlackwellConsumer,
+      _ => GpuGen::Rubin,
+    }
+  }
+
   pub fn is_accelerated(self) -> bool {
     matches!(self.suffix, Some('a' | 'f'))
   }
 
   pub fn has_cp_async(self) -> bool {
     self.sm >= 80
+  }
+
+  pub fn has_ldmatrix(self) -> bool {
+    self.sm >= 75
   }
 
   pub fn has_stmatrix(self) -> bool {
@@ -37,12 +111,38 @@ impl Arch {
     self.sm >= 90
   }
 
+  pub fn has_cluster(self) -> bool {
+    self.sm >= 90
+  }
+
+  pub fn has_setmaxnreg(self) -> bool {
+    self.sm >= 90
+  }
+
   pub fn has_wgmma(self) -> bool {
-    self.sm == 90 && self.is_accelerated()
+    self.gen() == GpuGen::Hopper && self.is_accelerated()
   }
 
   pub fn has_tcgen05(self) -> bool {
-    self.sm >= 100 && self.sm < 120 && self.is_accelerated()
+    matches!(self.gen(), GpuGen::BlackwellDc | GpuGen::Rubin) && self.is_accelerated()
+  }
+
+  pub fn has_tmem(self) -> bool {
+    matches!(self.gen(), GpuGen::BlackwellDc | GpuGen::Rubin)
+  }
+
+  pub fn has_f32x2(self) -> bool {
+    self.sm >= 100
+  }
+
+  pub fn max_smem_bytes(self) -> u64 {
+    match self.gen() {
+      GpuGen::Turing => 64 * 1024,
+      GpuGen::Ampere if self.sm == 80 => 164 * 1024,
+      GpuGen::Ampere | GpuGen::Ada | GpuGen::BlackwellConsumer => 100 * 1024,
+      GpuGen::Hopper | GpuGen::BlackwellDc => 228 * 1024,
+      GpuGen::Rubin => 256 * 1024,
+    }
   }
 
   pub fn label(self) -> String {
@@ -70,6 +170,21 @@ pub enum StateSpace {
   Generic,
 }
 
+impl StateSpace {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s.trim().to_ascii_lowercase().as_str() {
+      "global" => Some(Self::Global),
+      "shared" => Some(Self::Shared),
+      "local" => Some(Self::Local),
+      "param" => Some(Self::Param),
+      "const" => Some(Self::Const),
+      "tensor" => Some(Self::Tensor),
+      "generic" => Some(Self::Generic),
+      _ => None,
+    }
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
   Pred,
@@ -94,6 +209,11 @@ pub enum DataType {
   F32x2,
   F64,
   Tf32,
+  E2m1,
+  E2m1x2,
+  E2m1x4,
+  E2m3,
+  E3m2,
   E4m3,
   E4m3x2,
   E4m3x4,
@@ -129,6 +249,11 @@ impl DataType {
       "f32x2" => Some(Self::F32x2),
       "f64" => Some(Self::F64),
       "tf32" => Some(Self::Tf32),
+      "e2m1" => Some(Self::E2m1),
+      "e2m1x2" => Some(Self::E2m1x2),
+      "e2m1x4" => Some(Self::E2m1x4),
+      "e2m3" | "e2m3x2" => Some(Self::E2m3),
+      "e3m2" | "e3m2x2" => Some(Self::E3m2),
       "e4m3" => Some(Self::E4m3),
       "e4m3x2" => Some(Self::E4m3x2),
       "e4m3x4" => Some(Self::E4m3x4),
@@ -142,8 +267,9 @@ impl DataType {
   pub fn bit_width(self) -> u32 {
     match self {
       Self::Pred => 1,
-      Self::B8 | Self::U8 | Self::S8 | Self::E4m3 | Self::E5m2 => 8,
-      Self::B16 | Self::U16 | Self::S16 | Self::F16 | Self::Bf16 | Self::E4m3x2 | Self::E5m2x2 => 16,
+      Self::E2m1 => 4,
+      Self::B8 | Self::U8 | Self::S8 | Self::E4m3 | Self::E5m2 | Self::E2m1x2 | Self::E2m3 | Self::E3m2 => 8,
+      Self::B16 | Self::U16 | Self::S16 | Self::F16 | Self::Bf16 | Self::E4m3x2 | Self::E5m2x2 | Self::E2m1x4 => 16,
       Self::B32
       | Self::U32
       | Self::S32
@@ -177,7 +303,7 @@ impl RegSummary {
   pub fn add(&mut self, dtype: DataType, count: u32) {
     match dtype.bit_width() {
       1 => self.pred = self.pred.saturating_add(count),
-      8 | 16 => self.b16 = self.b16.saturating_add(count),
+      4 | 8 | 16 => self.b16 = self.b16.saturating_add(count),
       32 => self.b32 = self.b32.saturating_add(count),
       64 => self.b64 = self.b64.saturating_add(count),
       128 => self.b128 = self.b128.saturating_add(count),
@@ -185,7 +311,6 @@ impl RegSummary {
     }
   }
 
-  /// Total virtual 32-bit register slots declared in PTX (64-bit counts as 2, 128-bit as 4).
   pub fn virtual_32bit_slots(&self) -> u32 {
     self
       .b16
@@ -329,7 +454,7 @@ impl<'a> Instruction<'a> {
   pub fn is_tensor_core(&self) -> bool {
     self.opcode == "mma"
       || (self.opcode == "wgmma" && self.has_mod("mma_async"))
-      || (self.opcode == "tcgen05" && self.has_mod("mma"))
+      || (matches!(self.opcode, "tcgen05" | "tcgen06") && self.has_mod("mma"))
   }
 
   pub fn is_tma(&self) -> bool {
@@ -339,7 +464,6 @@ impl<'a> Instruction<'a> {
       && !self.has_mod("prefetch")
   }
 
-  /// True for TMA global -> shared loads (destination `.shared*` appears before source `.global`).
   pub fn is_tma_gmem_to_smem(&self) -> bool {
     if !self.is_tma() {
       return false;
@@ -362,7 +486,20 @@ impl<'a> Instruction<'a> {
   pub fn dst_regs(&self) -> Vec<&'a str> {
     if matches!(
       self.opcode,
-      "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "ret" | "exit" | "cp" | "wgmma" | "tcgen05" | "mbarrier" | "red"
+      "st"
+        | "bra"
+        | "brx"
+        | "bar"
+        | "barrier"
+        | "fence"
+        | "ret"
+        | "exit"
+        | "cp"
+        | "wgmma"
+        | "tcgen05"
+        | "tcgen06"
+        | "mbarrier"
+        | "red"
     ) {
       return Vec::new();
     }
@@ -381,7 +518,20 @@ impl<'a> Instruction<'a> {
     }
     let first_is_dst = !matches!(
       self.opcode,
-      "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "ret" | "exit" | "cp" | "wgmma" | "tcgen05" | "mbarrier" | "red"
+      "st"
+        | "bra"
+        | "brx"
+        | "bar"
+        | "barrier"
+        | "fence"
+        | "ret"
+        | "exit"
+        | "cp"
+        | "wgmma"
+        | "tcgen05"
+        | "tcgen06"
+        | "mbarrier"
+        | "red"
     ) && !matches!(self.operands.first(), Some(Operand::Mem { .. }));
     let start = usize::from(first_is_dst);
     for op in self.operands.iter().skip(start) {

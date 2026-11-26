@@ -1,17 +1,20 @@
 use crate::ir::KernelIr;
-use crate::rules::{ArchContext, Finding, Rule, Severity};
+use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct RegisterPressureCliffRule;
 
 impl Rule for RegisterPressureCliffRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "register-pressure-cliff"
   }
-  fn summary(&self) -> &'static str {
-    "Flags extreme virtual register footprints or maxnreg settings that hit SM occupancy cliffs"
+  fn summary(&self) -> &str {
+    "Flags extreme peak live register pressure or maxnreg settings that hit SM occupancy cliffs"
   }
   fn default_severity(&self) -> Severity {
     Severity::Warn
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -21,7 +24,7 @@ impl Rule for RegisterPressureCliffRule {
     if let Some(maxnreg) = kernel.directives.maxnreg {
       if maxnreg > 255 {
         return vec![Finding {
-          rule_id: self.id(),
+          rule_id: self.id().into(),
           severity: Severity::Reject,
           kernel: kernel.name.to_string(),
           line: kernel.line,
@@ -37,12 +40,11 @@ impl Rule for RegisterPressureCliffRule {
       }
     }
 
-    // Hard check: CTA thread count * maxnreg vs 65,536 register file per SM (checked before Warn heuristics).
     if let (Some(threads), Some(maxnreg)) = (kernel.directives.threads_per_cta(), kernel.directives.maxnreg) {
       let cta_regs = u64::from(threads).saturating_mul(u64::from(maxnreg));
       if cta_regs > 65_536 && !kernel.caps.has_setmaxnreg {
         return vec![Finding {
-          rule_id: self.id(),
+          rule_id: self.id().into(),
           severity: Severity::Reject,
           kernel: kernel.name.to_string(),
           line: kernel.line,
@@ -58,11 +60,10 @@ impl Rule for RegisterPressureCliffRule {
       }
     }
 
-    // Check peak simultaneous live 32-bit registers from CFG backward liveness analysis.
     let live = kernel.max_live_32bit_regs;
     if live >= 256 && !kernel.caps.has_setmaxnreg {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: kernel.line,
@@ -82,7 +83,7 @@ impl Rule for RegisterPressureCliffRule {
     }
     if live >= 192 && !kernel.caps.has_setmaxnreg && !kernel.caps.has_any_tensor_core() {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Warn,
         kernel: kernel.name.to_string(),
         line: kernel.line,
@@ -108,14 +109,17 @@ impl Rule for RegisterPressureCliffRule {
 pub struct MissingLaunchBoundsRule;
 
 impl Rule for MissingLaunchBoundsRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "missing-launch-bounds"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Warns when an .entry kernel omits .reqntid/.maxntid launch bounds directives"
   }
   fn default_severity(&self) -> Severity {
     Severity::Warn
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -127,7 +131,7 @@ impl Rule for MissingLaunchBoundsRule {
       && kernel.directives.maxnreg.is_none()
     {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Warn,
         kernel: kernel.name.to_string(),
         line: kernel.line,
@@ -136,6 +140,59 @@ impl Rule for MissingLaunchBoundsRule {
         count: 1,
         why_slow: "Missing .reqntid/.maxntid and .maxnreg forces ptxas to assume worst-case CTA thread counts, often causing suboptimal register allocation or conservative spilling.".into(),
         mgpu_fix: "Ensure kernel launch configuration specifies fixed block/warpgroup dimensions (plgpu.kernel / __launch_bounds__) so NVPTX emits .maxntid / .reqntid.".into(),
+      }];
+    }
+    Vec::new()
+  }
+}
+
+pub struct MissingWarpSpecializationRule;
+
+impl Rule for MissingWarpSpecializationRule {
+  fn id(&self) -> &str {
+    "missing-warp-specialization"
+  }
+  fn summary(&self) -> &str {
+    "Opt-in (strict): flags >=256-thread TMA+Tensor Core kernels on sm_90+ lacking setmaxnreg redistribution"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Warn
+  }
+  fn tier(&self) -> RuleTier {
+    RuleTier::Strict
+  }
+  fn min_sm(&self) -> u32 {
+    90
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
+    if !ctx.arch.has_setmaxnreg()
+      || !kernel.is_entry
+      || !kernel.caps.has_tma
+      || !kernel.caps.has_any_tensor_core()
+      || kernel.caps.has_setmaxnreg
+    {
+      return Vec::new();
+    }
+    let threads = kernel.directives.threads_per_cta().unwrap_or(0);
+    if threads >= 256 {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: kernel.line,
+        loop_depth: 0,
+        instruction: format!(".entry {} ({} threads/CTA, no setmaxnreg)", kernel.name, threads),
+        count: 1,
+        why_slow: format!(
+          "Multi-warpgroup ({} threads) TMA + Tensor Core kernel on {} lacks setmaxnreg dynamic register reallocation, forcing producer warps to hold the same register quota as compute warpgroups.",
+          threads,
+          ctx.arch.label()
+        ),
+        mgpu_fix: "Use plgpu.emit_pipeline_warp_specialized / plgpu.set_max_registers to donate registers from TMA producer warps to compute warpgroups.".into(),
       }];
     }
     Vec::new()

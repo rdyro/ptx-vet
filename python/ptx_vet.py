@@ -25,7 +25,7 @@ def find_binary(build_if_missing: bool = False) -> pathlib.Path:
     if p.is_file():
       return p
   target_dirs = [
-    *( [pathlib.Path(d)] if (d := os.environ.get("CARGO_TARGET_DIR")) else [] ),
+    *([pathlib.Path(d)] if (d := os.environ.get("CARGO_TARGET_DIR")) else []),
     pathlib.Path.home() / ".cache" / "cargo-target" / "ptx-vet",
     _REPO_ROOT / "target",
   ]
@@ -45,7 +45,7 @@ def find_binary(build_if_missing: bool = False) -> pathlib.Path:
 
 def _format_error(report: dict[str, Any]) -> str:
   lines = [
-    f"ptx-vet rejected PTX (target={report['target']}, "
+    f"ptx-vet rejected PTX (target={report['target']}, gen={report.get('gpu_gen', '?')}, "
     f"rejects={report['reject_count']}, warns={report['warn_count']}):"
   ]
   for f in report.get("findings", []):
@@ -63,7 +63,10 @@ def vet_ptx(
   ptx: str,
   *,
   arch: str | None = None,
+  profile: str | None = None,
+  rules_files: Sequence[str | os.PathLike[str]] = (),
   allow: Sequence[str] = (),
+  enable: Sequence[str] = (),
   only: Sequence[str] = (),
   check_funcs: bool = False,
   deny_warnings: bool = False,
@@ -73,8 +76,14 @@ def vet_ptx(
   cmd = [str(find_binary(build_if_missing=build_if_missing)), "--json"]
   if arch:
     cmd += ["--arch", arch]
+  if profile:
+    cmd += ["--profile", profile]
+  for rf in rules_files:
+    cmd += ["--rules", str(rf)]
   if allow:
     cmd += ["--allow", ",".join(allow)]
+  if enable:
+    cmd += ["--enable", ",".join(enable)]
   if only:
     cmd += ["--only", ",".join(only)]
   if check_funcs:
@@ -108,7 +117,6 @@ def dump_mgpu_ptx(fn: Callable[..., Any], *example_args: Any, **example_kwargs: 
     os.environ["MOSAIC_GPU_DUMP_TO"] = tmpdir
     os.environ["MOSAIC_GPU_DUMP_PTX"] = "1"
     try:
-      # Wrap in a fresh lambda so JAX lowers/compiles cleanly even if `fn` was previously jitted.
       jax.jit(lambda *a, **kw: fn(*a, **kw)).lower(*example_args, **example_kwargs).compile()
     finally:
       if prev_to is None:
@@ -129,7 +137,10 @@ def vet_mgpu_kernel(
   fn: Callable[..., Any],
   *example_args: Any,
   arch: str | None = None,
+  profile: str | None = None,
+  rules_files: Sequence[str | os.PathLike[str]] = (),
   allow: Sequence[str] = (),
+  enable: Sequence[str] = (),
   only: Sequence[str] = (),
   check_funcs: bool = False,
   deny_warnings: bool = False,
@@ -145,7 +156,10 @@ def vet_mgpu_kernel(
     name: vet_ptx(
       src,
       arch=arch,
+      profile=profile,
+      rules_files=rules_files,
       allow=allow,
+      enable=enable,
       only=only,
       check_funcs=check_funcs,
       deny_warnings=deny_warnings,

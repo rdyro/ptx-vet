@@ -1,14 +1,16 @@
+use ptx_vet::ir::{Arch, GpuGen};
 use ptx_vet::parser::parse_ptx;
-use ptx_vet::rules::Severity;
+use ptx_vet::rules::custom::parse_rule_file;
+use ptx_vet::rules::{Profile, Severity};
 use ptx_vet::{vet_ptx, VetOptions};
 
-fn rule_ids(src: &str, opts: &VetOptions) -> Vec<(&'static str, Severity)> {
+fn rule_ids(src: &str, opts: &VetOptions) -> Vec<(String, Severity)> {
   let report = vet_ptx(src, opts).expect("PTX should parse cleanly");
   report.findings.into_iter().map(|f| (f.rule_id, f.severity)).collect()
 }
 
 fn has_rule(src: &str, id: &str) -> bool {
-  rule_ids(src, &VetOptions::default()).iter().any(|(r, _)| *r == id)
+  rule_ids(src, &VetOptions::default()).iter().any(|(r, _)| r == id)
 }
 
 #[test]
@@ -503,6 +505,10 @@ fn blackwell_tcgen05_and_vectorized_axpy_pass_cleanly() {
 $L__k:
   ld.shared.b32 %r2, [%r1];
   tcgen05.mma.cta_group::1.kind::f16 [%r2], %rd1, %rd2, %r3, %p1;
+  tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%r4];
+$L__w:
+  mbarrier.try_wait.parity.shared.b64 %p1, [%r4], %r5, %r6;
+  @!%p1 bra $L__w;
   add.s32 %r0, %r0, 1;
   setp.lt.s32 %p0, %r0, 16;
   @%p0 bra $L__k;
@@ -587,12 +593,12 @@ $L_case1:
 
   let findings = rule_ids(ptx, &VetOptions::default());
   assert!(
-    findings.contains(&("register-pressure-cliff", Severity::Reject)),
+    findings.iter().any(|(id, sev)| id == "register-pressure-cliff" && *sev == Severity::Reject),
     "cta_regs > 65536 must be Reject, got: {:?}",
     findings
   );
-  assert!(findings.contains(&("manual-gmem-to-smem-staging", Severity::Reject)));
-  assert!(findings.contains(&("unapprox-fp32-in-loop", Severity::Warn)));
+  assert!(findings.iter().any(|(id, sev)| id == "manual-gmem-to-smem-staging" && *sev == Severity::Reject));
+  assert!(findings.iter().any(|(id, sev)| id == "unapprox-fp32-in-loop" && *sev == Severity::Warn));
 }
 
 #[test]
@@ -654,4 +660,161 @@ $L__k:
   let rep = vet_ptx(horner_exp, &VetOptions::default()).unwrap();
   assert!(rep.findings.is_empty(), "Horner polynomial FMAs must not trigger missed-tc: {:?}", rep.findings);
   assert!(rep.kernels[0].max_live_32bit_regs <= 4, "sequential SSA live pressure should be tiny, got {}", rep.kernels[0].max_live_32bit_regs);
+}
+
+#[test]
+fn arch_matrix_covers_ampere_through_rubin_and_strict_profile() {
+  assert_eq!(Arch::parse("a100").unwrap().gen(), GpuGen::Ampere);
+  assert_eq!(Arch::parse("sm_89").unwrap().gen(), GpuGen::Ada);
+  assert_eq!(Arch::parse("h100").unwrap().gen(), GpuGen::Hopper);
+  assert_eq!(Arch::parse("b200").unwrap().gen(), GpuGen::BlackwellDc);
+  assert_eq!(Arch::parse("b300").unwrap().gen(), GpuGen::BlackwellDc);
+  assert_eq!(Arch::parse("thor").unwrap().gen(), GpuGen::BlackwellDc);
+  assert_eq!(Arch::parse("rtx50").unwrap().gen(), GpuGen::BlackwellConsumer);
+  assert_eq!(Arch::parse("gb10").unwrap().gen(), GpuGen::BlackwellConsumer);
+  assert_eq!(Arch::parse("rubin").unwrap().gen(), GpuGen::Rubin);
+  assert!(!Arch::parse("rtx50").unwrap().has_tcgen05());
+  assert!(Arch::parse("b200").unwrap().has_tcgen05());
+  assert!(Arch::parse("rubin").unwrap().has_tcgen05());
+
+  let mma_ptx = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry legacy_mma(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<20>;
+  .reg .b64 %rd<4>;
+  mov.u32 %r0, 0;
+$L__k:
+  cp.async.cg.shared.global [%r1], [%rd1], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 1;
+  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r2, %r3, %r4, %r5}, [%r6];
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r10, %r11, %r12, %r13}, {%r2, %r3, %r4, %r5}, {%r7, %r8}, {%r10, %r11, %r12, %r13};
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 16;
+  @%p0 bra $L__k;
+  ret;
+}
+"#;
+  // Default profile passes; strict profile flags legacy mma + missing TMA on H100/B200/Rubin,
+  // while RTX 50 (sm_120a) flags only missing TMA (mma.sync IS native on consumer Blackwell!).
+  assert!(vet_ptx(mma_ptx, &VetOptions::default()).unwrap().findings.is_empty());
+
+  let strict_h100 = VetOptions { profile: Profile::Strict, arch_override: Arch::parse("h100"), ..Default::default() };
+  let h100_ids = rule_ids(mma_ptx, &strict_h100);
+  assert!(h100_ids.iter().any(|(id, _)| id == "legacy-mma-on-hopper-plus"));
+  assert!(h100_ids.iter().any(|(id, _)| id == "missing-tma-on-hopper-plus"));
+
+  let strict_rtx50 = VetOptions { profile: Profile::Strict, arch_override: Arch::parse("rtx50"), ..Default::default() };
+  let rtx50_ids = rule_ids(mma_ptx, &strict_rtx50);
+  assert!(!rtx50_ids.iter().any(|(id, _)| id == "legacy-mma-on-hopper-plus"));
+  assert!(rtx50_ids.iter().any(|(id, _)| id == "missing-tma-on-hopper-plus"));
+
+  let strict_rubin = VetOptions { profile: Profile::Strict, arch_override: Arch::parse("rubin"), ..Default::default() };
+  let rubin_ids = rule_ids(mma_ptx, &strict_rubin);
+  assert!(rubin_ids.iter().any(|(id, _)| id == "legacy-mma-on-hopper-plus"));
+}
+
+#[test]
+fn scientific_profile_allows_fp64_and_exact_ieee_but_still_rejects_int_div() {
+  let sci_ptx = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ode_step(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .f32 %f<4>;
+  .reg .f64 %fd<4>;
+  mul.f64 %fd2, %fd0, %fd1;
+  mov.u32 %r0, 0;
+$L__k:
+  div.rn.f32 %f2, %f0, %f1;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 16;
+  @%p0 bra $L__k;
+  ret;
+}
+"#;
+  assert!(vet_ptx(sci_ptx, &VetOptions::default()).unwrap().is_rejected(false));
+  let sci_opts = VetOptions { profile: Profile::Scientific, ..Default::default() };
+  assert!(vet_ptx(sci_ptx, &sci_opts).unwrap().findings.is_empty());
+}
+
+#[test]
+fn declarative_custom_rules_support_forbid_require_and_overrides() {
+  let schema = r#"
+[config]
+warn = ["accidental-fp64"]
+
+[[rule]]
+id = "no-cvt-f16-in-loop"
+severity = "reject"
+opcode = "cvt"
+mods_all = ["f32", "f16"]
+min_loop_depth = 1
+min_count = 2
+why = "Too many fp16->fp32 casts in loop."
+fix = "Keep operands in fp16."
+
+[[rule]]
+id = "must-use-tcgen06-on-rubin"
+severity = "reject"
+mode = "require"
+gen = ["rubin"]
+opcode = "tcgen06"
+mods_any = ["mma"]
+why = "Rubin kernels must use tcgen06.mma."
+fix = "Emit tcgen06.mma."
+"#;
+  let loaded = parse_rule_file(schema).expect("schema should parse");
+  let mut opts = VetOptions { arch_override: Arch::parse("rubin"), ..Default::default() };
+  opts.apply_rule_file(loaded);
+
+  let ptx = r#"
+.version 9.3
+.target sm_130a
+.address_size 64
+.visible .entry rubin_test(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<8>;
+  .reg .f64 %fd<2>;
+  add.f64 %fd0, %fd1, %fd1;
+  mov.u32 %r0, 0;
+$L__k:
+  cvt.f32.f16 %r1, %r2;
+  cvt.f32.f16 %r3, %r4;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 16;
+  @%p0 bra $L__k;
+  ret;
+}
+"#;
+  let findings = rule_ids(ptx, &opts);
+  assert!(findings.iter().any(|(id, sev)| id == "accidental-fp64" && *sev == Severity::Warn));
+  assert!(findings.iter().any(|(id, sev)| id == "no-cvt-f16-in-loop" && *sev == Severity::Reject));
+  assert!(findings.iter().any(|(id, sev)| id == "must-use-tcgen06-on-rubin" && *sev == Severity::Reject));
+
+  // Verify unknown key in schema produces a clear line-numbered error.
+  let bad_schema = "[[rule]]\nid = \"x\"\ntypo_key = 1\nwhy = \"w\"\n";
+  assert!(parse_rule_file(bad_schema).is_err());
+}
+
+#[test]
+fn rejects_tcgen05_sync_hazard() {
+  let bad = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry bad_tcgen(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<4>;
+  tcgen05.mma.cta_group::1.kind::f16 [%r1], %rd1, %rd2, %r2, %p1;
+  ret;
+}
+"#;
+  assert!(has_rule(bad, "tcgen05-sync-hazard"));
 }

@@ -4,25 +4,30 @@ use crate::rules::{ArchContext, Finding, Rule, Severity};
 pub struct UnpipelinedAsyncWaitRule;
 
 impl Rule for UnpipelinedAsyncWaitRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "unpipelined-async-wait"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects wait_all or wait_group 0 inside innermost/producer loops (draining the async pipeline every iteration)"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn min_sm(&self) -> u32 {
+    80
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
     let mut hits: Vec<&Instruction<'_>> = Vec::new();
 
     for lp in &kernel.loops {
-      // Check if this loop contains any deeper nested loop (e.g. persistent-kernel outer tile loop).
       let has_nested_loop = lp.body.iter().any(|&bid| kernel.blocks[bid].loop_depth > lp.depth);
       let mut has_own_cp_async = false;
       let mut has_own_wgmma = false;
-      let mut lp_waits: Vec<(&Instruction<'_>, bool)> = Vec::new(); // (inst, is_wgmma)
+      let mut lp_waits: Vec<(&Instruction<'_>, bool)> = Vec::new();
 
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
@@ -62,7 +67,7 @@ impl Rule for UnpipelinedAsyncWaitRule {
 
     if let Some(first) = hits.first() {
       return vec![Finding {
-        rule_id: self.id(),
+        rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: first.line,
@@ -80,14 +85,20 @@ impl Rule for UnpipelinedAsyncWaitRule {
 pub struct UnpipelinedTmaLoopRule;
 
 impl Rule for UnpipelinedTmaLoopRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "unpipelined-tma-loop"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Rejects single-stage TMA global->shared load immediately followed by mbarrier.try_wait in the same loop with no prologue prefetch"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
+  }
+  fn min_sm(&self) -> u32 {
+    90
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
@@ -95,7 +106,6 @@ impl Rule for UnpipelinedTmaLoopRule {
       return Vec::new();
     }
 
-    // Check whether any TMA global->shared prefetch exists outside loops (prologue pipelining).
     let has_prologue_prefetch =
       kernel.instructions.iter().any(|i| i.loop_depth == 0 && i.is_tma_gmem_to_smem());
     if has_prologue_prefetch {
@@ -125,7 +135,7 @@ impl Rule for UnpipelinedTmaLoopRule {
 
       if let Some(wait_inst) = wait_after_tma {
         return vec![Finding {
-          rule_id: self.id(),
+          rule_id: self.id().into(),
           severity: Severity::Reject,
           kernel: kernel.name.to_string(),
           line: wait_inst.line,
@@ -144,18 +154,20 @@ impl Rule for UnpipelinedTmaLoopRule {
 pub struct ExcessiveBarSyncRule;
 
 impl Rule for ExcessiveBarSyncRule {
-  fn id(&self) -> &'static str {
+  fn id(&self) -> &str {
     "excessive-bar-sync"
   }
-  fn summary(&self) -> &'static str {
+  fn summary(&self) -> &str {
     "Flags back-to-back redundant bar.sync or excessive CTA barriers inside loops"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
   }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    // Full-CTA barrier only: excludes `bar.warp.sync` (__syncwarp) and partial named barriers `bar.sync id, cnt`.
     let is_cta_bar = |i: &Instruction<'_>| {
       matches!(i.opcode, "bar" | "barrier")
         && i.has_mod("sync")
@@ -163,14 +175,13 @@ impl Rule for ExcessiveBarSyncRule {
         && i.operands.len() <= 1
     };
 
-    // 1. Back-to-back redundant CTA barriers with no intervening side-effecting ops.
     for block in &kernel.blocks {
       let mut prev_bar: Option<&Instruction<'_>> = None;
       for inst in &kernel.instructions[block.inst_range.clone()] {
         if is_cta_bar(inst) {
           if prev_bar.is_some() {
             return vec![Finding {
-              rule_id: self.id(),
+              rule_id: self.id().into(),
               severity: Severity::Reject,
               kernel: kernel.name.to_string(),
               line: inst.line,
@@ -192,6 +203,7 @@ impl Rule for ExcessiveBarSyncRule {
             | "mma"
             | "wgmma"
             | "tcgen05"
+            | "tcgen06"
             | "ldmatrix"
             | "stmatrix"
             | "mbarrier"
@@ -206,7 +218,6 @@ impl Rule for ExcessiveBarSyncRule {
       }
     }
 
-    // 2. High-frequency CTA bar.sync directly inside a single loop level (not double-counting nested loops).
     for lp in &kernel.loops {
       let mut bars: Vec<&Instruction<'_>> = Vec::new();
       for &bid in &lp.body {
@@ -222,7 +233,7 @@ impl Rule for ExcessiveBarSyncRule {
       if bars.len() >= 3 {
         let first = bars[0];
         return vec![Finding {
-          rule_id: self.id(),
+          rule_id: self.id().into(),
           severity: Severity::Reject,
           kernel: kernel.name.to_string(),
           line: first.line,
@@ -238,7 +249,7 @@ impl Rule for ExcessiveBarSyncRule {
       } else if bars.len() == 2 && !kernel.caps.has_tma && !kernel.caps.has_wgmma {
         let first = bars[0];
         return vec![Finding {
-          rule_id: self.id(),
+          rule_id: self.id().into(),
           severity: Severity::Warn,
           kernel: kernel.name.to_string(),
           line: first.line,
