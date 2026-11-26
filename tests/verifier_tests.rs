@@ -817,4 +817,172 @@ fn rejects_tcgen05_sync_hazard() {
 }
 "#;
   assert!(has_rule(bad, "tcgen05-sync-hazard"));
+  // Rule::min_sm() must skip sm>=100 rules when --arch a100 is requested.
+  let a100_opts = VetOptions { arch_override: Arch::parse("a100"), ..Default::default() };
+  assert!(vet_ptx(bad, &a100_opts).unwrap().findings.is_empty());
+}
+
+#[test]
+fn liveness_handles_predicated_writes_tcgen05_ld_and_calls() {
+  let ptx = r#"
+.version 9.1
+.target debug, sm_100f
+.address_size 64
+.visible .entry liveness_edge(.param .u64 p)
+.maxntid 128, 1, 1
+.reqnctapercluster 2, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .b32 %r<16>;
+  .reg .b64 %rd<4>;
+  .shared .b8 buf[128 * 64];
+  mov.u32 %r0, 1;
+  mov.u32 %r1, 2;
+  @%p0 mov.u32 %r0, %r1;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r2];
+  call (%r8), helper_fn, (%r0, %r4);
+  st.global.b32 [%rd0], %r8;
+  ret;
+}
+"#;
+  let m = parse_ptx(ptx).unwrap();
+  assert_eq!(m.arch.sm, 100);
+  assert_eq!(m.arch.suffix, Some('f'));
+  let k = &m.kernels[0];
+  assert_eq!(k.shared_bytes, 8192);
+  assert_eq!(k.directives.reqnctapercluster, Some([2, 1, 1]));
+  // tcgen05.ld defs must not propagate live back to entry, and %r0 stays live across predicated mov.
+  assert!(k.max_live_32bit_regs <= 10, "unexpectedly high live regs: {}", k.max_live_32bit_regs);
+  assert!(k.max_live_32bit_regs >= 4, "tcgen05.ld dead lanes must still count at def: {}", k.max_live_32bit_regs);
+}
+
+#[test]
+fn persistent_tma_loop_and_unrolled_cp_async_pass_cleanly() {
+  // Persistent outer loop with depth-1 TMA prefetch + inner depth-2 pipelined K-loop + epilogue drain.
+  let persistent = r#"
+.version 9.3
+.target sm_120a
+.address_size 64
+.visible .entry persist_tma(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<4>;
+  .reg .b32 %r<16>;
+  .reg .b64 %rd<8>;
+  mov.u32 %r0, 0;
+$L__outer:
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+  mov.u32 %r1, 0;
+$L__inner:
+$L__wait:
+  mbarrier.try_wait.parity.shared.b64 %p1, [%r7], %r8, %r9;
+  @!%p1 bra $L__wait;
+  cp.async.bulk.wait_group.read 1;
+  cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd2, {%r5, %r6}], [%r4];
+  cp.async.bulk.commit_group;
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+  add.s32 %r1, %r1, 1;
+  setp.lt.s32 %p2, %r1, 8;
+  @%p2 bra $L__inner;
+  cp.async.bulk.wait_group 0;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p3, %r0, 4;
+  @%p3 bra $L__outer;
+  ret;
+}
+"#;
+  let rep = vet_ptx(persistent, &VetOptions::default()).unwrap();
+  assert!(rep.findings.is_empty(), "persistent TMA pipeline must pass cleanly: {:?}", rep.findings);
+
+  // 4x unrolled cp.async loop (1 bar.sync per wait_group 1 stage) must NOT trip excessive-bar-sync.
+  let unrolled = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry unrolled_cp(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<4>;
+  mov.u32 %r0, 0;
+$L__k:
+  cp.async.cg.shared.global [%r1], [%rd1], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 1;
+  bar.sync 0;
+  cp.async.cg.shared.global [%r1+16], [%rd1+16], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 1;
+  bar.sync 0;
+  cp.async.cg.shared.global [%r1+32], [%rd1+32], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 1;
+  bar.sync 0;
+  cp.async.cg.shared.global [%r1+48], [%rd1+48], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 1;
+  bar.sync 0;
+  add.s32 %r0, %r0, 4;
+  setp.lt.s32 %p0, %r0, 64;
+  @%p0 bra $L__k;
+  cp.async.wait_all;
+  ret;
+}
+"#;
+  let rep2 = vet_ptx(unrolled, &VetOptions::default()).unwrap();
+  assert!(rep2.findings.is_empty(), "4x unrolled 1-bar cp.async loop must pass: {:?}", rep2.findings);
+}
+
+#[test]
+fn catches_ssa_chained_fma_gemm_and_validates_schema_edge_cases() {
+  let ssa_gemm = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ssa_gemm(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .f32 %f<20>;
+  mov.u32 %r0, 0;
+$L__k:
+  fma.rn.f32 %f1, %f10, %f11, %f0;
+  fma.rn.f32 %f2, %f10, %f12, %f1;
+  fma.rn.f32 %f3, %f10, %f13, %f2;
+  fma.rn.f32 %f4, %f10, %f14, %f3;
+  fma.rn.f32 %f5, %f10, %f15, %f4;
+  fma.rn.f32 %f6, %f10, %f16, %f5;
+  fma.rn.f32 %f7, %f10, %f17, %f6;
+  fma.rn.f32 %f8, %f10, %f18, %f7;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 32;
+  @%p0 bra $L__k;
+  ret;
+}
+"#;
+  assert!(has_rule(ssa_gemm, "f32-fma-loop-missed-tc"));
+
+  // Schema edge cases: unclosed array, empty id, inverted bounds, duplicate key, filterless rule, built-in collision.
+  assert!(parse_rule_file("[[rule]]\nid = \"a\"\nopcode = [\"ld\", \"st\"\nwhy = \"w\"\n").is_err());
+  assert!(parse_rule_file("[[rule]]\nid = \"\"\nopcode = \"ld\"\nwhy = \"w\"\n").is_err());
+  assert!(parse_rule_file("[[rule]]\nid = \"a\"\nopcode = \"ld\"\nmin_sm = 100\nmax_sm = 80\nwhy = \"w\"\n").is_err());
+  assert!(parse_rule_file("[[rule]]\nid = \"a\"\nopcode = \"ld\"\nopcode = \"st\"\nwhy = \"w\"\n").is_err());
+  assert!(parse_rule_file("[[rule]]\nid = \"a\"\nwhy = \"w\"\n").is_err());
+
+  let collide = parse_rule_file("[[rule]]\nid = \"accidental-fp64\"\nopcode = \"add\"\nwhy = \"w\"\n").unwrap();
+  let mut opts = VetOptions::default();
+  opts.apply_rule_file(collide);
+  assert!(opts.validate_custom_rules().is_err());
+
+  // Custom rule with operand_contains must NOT match opcode text, and MUST run under Profile::Memory.
+  let loaded = parse_rule_file(
+    "[[rule]]\nid = \"no-zero-imm\"\nopcode = \"ld\"\noperand_contains = \"global\"\nwhy = \"w\"\n",
+  )
+  .unwrap();
+  let mut mem_opts = VetOptions { profile: Profile::Memory, ..Default::default() };
+  mem_opts.apply_rule_file(loaded);
+  let ptx = ".version 8.5\n.target sm_90a\n.address_size 64\n.visible .entry k(.param .u64 p) .maxntid 128,1,1 {\n.reg .b32 %r<4>;\n.reg .b64 %rd<2>;\nld.global.v4.b32 {%r0,%r1,%r2,%r3}, [%rd0];\nret;\n}\n";
+  assert!(vet_ptx(ptx, &mem_opts).unwrap().findings.is_empty());
+
+  // Case-insensitive Arch parsing + consumer Blackwell cluster capability check.
+  assert_eq!(Arch::parse("SM_100F"), Some(Arch { sm: 100, suffix: Some('f') }));
+  assert_eq!(Arch::parse("sm_87").unwrap().max_smem_bytes(), 164 * 1024);
+  assert!(!Arch::parse("sm_120a").unwrap().has_cluster());
+  assert!(Arch::parse("sm_100a").unwrap().has_cluster());
 }

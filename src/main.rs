@@ -23,11 +23,55 @@ fn print_usage() {
        --only <r1,r2,...>        Run only specified rule IDs (comma-separated, repeatable)\n  \
        --check-funcs             Also check non-.entry device .func bodies\n  \
        --deny-warnings           Exit non-zero on warnings as well as rejections\n  \
-       --json                    Emit machine-readable JSON report\n  \
+       --json                    Emit machine-readable JSON report (also works with --list-rules)\n  \
        --no-color                Disable ANSI colors\n  \
        --list-rules              Print all available rules (including loaded --rules) and exit\n  \
        -h, --help                Show this help"
   );
+}
+
+fn split_flag_value<'a>(args: &'a [String], i: &mut usize) -> Option<(&'a str, Option<&'a str>)> {
+  let arg = args.get(*i)?.as_str();
+  if arg.starts_with("--") {
+    if let Some((flag, val)) = arg.split_once('=') {
+      return Some((flag, Some(val)));
+    }
+  }
+  Some((arg, None))
+}
+
+fn take_value<'a>(
+  args: &'a [String],
+  i: &mut usize,
+  inline: Option<&'a str>,
+  flag: &str,
+) -> Result<&'a str, ExitCode> {
+  if let Some(v) = inline {
+    return Ok(v);
+  }
+  *i += 1;
+  args.get(*i).map(String::as_str).ok_or_else(|| {
+    eprintln!("error: {flag} requires a value");
+    ExitCode::from(2)
+  })
+}
+
+fn json_escape(v: &str) -> String {
+  let mut out = String::with_capacity(v.len() + 2);
+  out.push('"');
+  for ch in v.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+      c => out.push(c),
+    }
+  }
+  out.push('"');
+  out
 }
 
 fn main() -> ExitCode {
@@ -39,15 +83,14 @@ fn main() -> ExitCode {
   let mut list_rules = false;
   let mut no_color = !io::stdout().is_terminal();
 
-  // Track CLI profile/allow/enable separately so CLI flags always take precedence over --rules [config].
   let mut cli_profile: Option<Profile> = None;
   let mut cli_allow: Vec<String> = Vec::new();
   let mut cli_enable: Vec<String> = Vec::new();
   let mut cli_only: Vec<String> = Vec::new();
 
   let mut i = 0;
-  while i < args.len() {
-    match args[i].as_str() {
+  while let Some((flag, inline_val)) = split_flag_value(&args, &mut i) {
+    match flag {
       "-h" | "--help" => {
         print_usage();
         return ExitCode::SUCCESS;
@@ -58,10 +101,9 @@ fn main() -> ExitCode {
       "--no-color" => no_color = true,
       "--check-funcs" => opts.check_device_funcs = true,
       "--arch" => {
-        i += 1;
-        let Some(val) = args.get(i) else {
-          eprintln!("error: --arch requires a value (e.g. a100, h100, b200, rtx50, rubin, sm_90a)");
-          return ExitCode::from(2);
+        let val = match take_value(&args, &mut i, inline_val, "--arch") {
+          Ok(v) => v,
+          Err(code) => return code,
         };
         match Arch::parse(val) {
           Some(a) => opts.arch_override = Some(a),
@@ -72,10 +114,9 @@ fn main() -> ExitCode {
         }
       }
       "--profile" => {
-        i += 1;
-        let Some(val) = args.get(i) else {
-          eprintln!("error: --profile requires a value (default, scientific, memory, strict)");
-          return ExitCode::from(2);
+        let val = match take_value(&args, &mut i, inline_val, "--profile") {
+          Ok(v) => v,
+          Err(code) => return code,
         };
         match Profile::parse(val) {
           Some(p) => cli_profile = Some(p),
@@ -86,10 +127,9 @@ fn main() -> ExitCode {
         }
       }
       "--rules" => {
-        i += 1;
-        let Some(path) = args.get(i) else {
-          eprintln!("error: --rules requires a file path");
-          return ExitCode::from(2);
+        let path = match take_value(&args, &mut i, inline_val, "--rules") {
+          Ok(v) => v,
+          Err(code) => return code,
         };
         let text = match fs::read_to_string(path) {
           Ok(t) => t,
@@ -107,31 +147,28 @@ fn main() -> ExitCode {
         }
       }
       "--allow" => {
-        i += 1;
-        let Some(val) = args.get(i) else {
-          eprintln!("error: --allow requires a comma-separated list of rule IDs");
-          return ExitCode::from(2);
+        let val = match take_value(&args, &mut i, inline_val, "--allow") {
+          Ok(v) => v,
+          Err(code) => return code,
         };
         cli_allow.extend(val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
       }
       "--enable" => {
-        i += 1;
-        let Some(val) = args.get(i) else {
-          eprintln!("error: --enable requires a comma-separated list of rule IDs");
-          return ExitCode::from(2);
+        let val = match take_value(&args, &mut i, inline_val, "--enable") {
+          Ok(v) => v,
+          Err(code) => return code,
         };
         cli_enable.extend(val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
       }
       "--only" => {
-        i += 1;
-        let Some(val) = args.get(i) else {
-          eprintln!("error: --only requires a comma-separated list of rule IDs");
-          return ExitCode::from(2);
+        let val = match take_value(&args, &mut i, inline_val, "--only") {
+          Ok(v) => v,
+          Err(code) => return code,
         };
         cli_only.extend(val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
       }
-      flag if flag.starts_with('-') && flag != "-" => {
-        eprintln!("error: unknown option '{flag}'");
+      other if other.starts_with('-') && other != "-" => {
+        eprintln!("error: unknown option '{other}'");
         print_usage();
         return ExitCode::from(2);
       }
@@ -146,26 +183,29 @@ fn main() -> ExitCode {
     i += 1;
   }
 
+  // CLI flags always take precedence over [config] from --rules files.
   if let Some(p) = cli_profile {
     opts.profile = p;
   }
-  opts.allow_rules.extend(cli_allow);
-  opts.enable_rules.extend(cli_enable);
-  opts.only_rules.extend(cli_only);
-
-  let metas = all_rule_metadata(&opts.custom_rules);
-  if list_rules {
-    for m in &metas {
-      let sev = match m.severity {
-        Severity::Reject => "reject",
-        Severity::Warn => "warn  ",
-      };
-      let sm = if m.min_sm > 0 { format!("sm>={:<3}", m.min_sm) } else { "any-sm ".into() };
-      println!("{:<28} [{sev}] [{:<6}] [{sm}]  {}", m.id, m.tier.as_str(), m.summary);
-    }
-    return ExitCode::SUCCESS;
+  for id in cli_enable {
+    opts.allow_rules.remove(&id);
+    opts.enable_rules.insert(id);
+  }
+  for id in cli_only {
+    opts.allow_rules.remove(&id);
+    opts.only_rules.insert(id);
+  }
+  for id in cli_allow {
+    opts.enable_rules.remove(&id);
+    opts.allow_rules.insert(id);
   }
 
+  if let Err(msg) = opts.validate_custom_rules() {
+    eprintln!("error: {msg}");
+    return ExitCode::from(2);
+  }
+
+  let metas = all_rule_metadata(&opts.custom_rules);
   let valid_rules: BTreeSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
   if let Some(unknown) = opts
     .allow_rules
@@ -176,6 +216,42 @@ fn main() -> ExitCode {
     .find(|id| !valid_rules.contains(id.as_str()))
   {
     eprintln!("error: unknown rule ID '{unknown}' (run --list-rules to see valid rule IDs)");
+    return ExitCode::from(2);
+  }
+
+  if list_rules {
+    if json_out {
+      let mut s = String::from("[");
+      for (idx, m) in metas.iter().enumerate() {
+        if idx > 0 {
+          s.push(',');
+        }
+        s.push_str(&format!(
+          "{{\"id\":{},\"severity\":{},\"tier\":{},\"min_sm\":{},\"summary\":{}}}",
+          json_escape(&m.id),
+          json_escape(m.severity.as_str()),
+          json_escape(m.tier.as_str()),
+          m.min_sm,
+          json_escape(&m.summary)
+        ));
+      }
+      s.push(']');
+      println!("{s}");
+    } else {
+      for m in &metas {
+        let sev = match m.severity {
+          Severity::Reject => "reject",
+          Severity::Warn => "warn  ",
+        };
+        let sm = if m.min_sm > 0 { format!("sm>={:<3}", m.min_sm) } else { "any-sm ".into() };
+        println!("{:<28} [{sev}] [{:<6}] [{sm}]  {}", m.id, m.tier.as_str(), m.summary);
+      }
+    }
+    return ExitCode::SUCCESS;
+  }
+
+  if input_path.is_none() && io::stdin().is_terminal() {
+    print_usage();
     return ExitCode::from(2);
   }
 
@@ -204,6 +280,11 @@ fn main() -> ExitCode {
       return ExitCode::from(2);
     }
   };
+
+  if report.kernels.is_empty() && report.ptx_version.is_none() {
+    eprintln!("error: input contains no PTX directives or kernels");
+    return ExitCode::from(2);
+  }
 
   if json_out {
     println!("{}", report.to_json(deny_warnings));

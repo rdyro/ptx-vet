@@ -22,8 +22,9 @@ class PtxPerfError(RuntimeError):
 def find_binary(build_if_missing: bool = False) -> pathlib.Path:
   if env_bin := os.environ.get("PTX_VET_BIN"):
     p = pathlib.Path(env_bin)
-    if p.is_file():
-      return p
+    if not p.is_file():
+      raise FileNotFoundError(f"PTX_VET_BIN points to missing file: {env_bin}")
+    return p
   target_dirs = [
     *([pathlib.Path(d)] if (d := os.environ.get("CARGO_TARGET_DIR")) else []),
     pathlib.Path.home() / ".cache" / "cargo-target" / "ptx-vet",
@@ -43,9 +44,10 @@ def find_binary(build_if_missing: bool = False) -> pathlib.Path:
   raise FileNotFoundError("ptx-vet binary not found; build with `cargo build --release` or set PTX_VET_BIN")
 
 
-def _format_error(report: dict[str, Any]) -> str:
+def _format_error(report: dict[str, Any], module_name: str | None = None) -> str:
+  prefix = f"[{module_name}] " if module_name else ""
   lines = [
-    f"ptx-vet rejected PTX (target={report['target']}, gen={report.get('gpu_gen', '?')}, "
+    f"{prefix}ptx-vet rejected PTX (target={report['target']}, gen={report.get('gpu_gen', '?')}, "
     f"rejects={report['reject_count']}, warns={report['warn_count']}):"
   ]
   for f in report.get("findings", []):
@@ -92,7 +94,7 @@ def vet_ptx(
     cmd.append("--deny-warnings")
   cmd.append("-")
 
-  proc = subprocess.run(cmd, input=ptx, text=True, capture_output=True)
+  proc = subprocess.run(cmd, input=ptx, text=True, encoding="utf-8", capture_output=True)
   if proc.returncode not in (0, 1):
     raise RuntimeError(f"ptx-vet failed (exit {proc.returncode}): {proc.stderr.strip()}")
   try:
@@ -127,9 +129,10 @@ def dump_mgpu_ptx(fn: Callable[..., Any], *example_args: Any, **example_kwargs: 
         os.environ.pop("MOSAIC_GPU_DUMP_PTX", None)
       else:
         os.environ["MOSAIC_GPU_DUMP_PTX"] = prev_ptx
+    root = pathlib.Path(tmpdir)
     return {
-      p.name: p.read_text(encoding="utf-8", errors="replace")
-      for p in sorted(pathlib.Path(tmpdir).rglob("*.ptx"))
+      str(p.relative_to(root)): p.read_text(encoding="utf-8", errors="replace")
+      for p in sorted(root.rglob("*.ptx"))
     }
 
 
@@ -152,7 +155,7 @@ def vet_mgpu_kernel(
   dumped = dump_mgpu_ptx(fn, *example_args, **(example_kwargs or {}))
   if not dumped:
     raise RuntimeError("No .ptx files were emitted by Mosaic GPU compilation")
-  return {
+  reports = {
     name: vet_ptx(
       src,
       arch=arch,
@@ -163,8 +166,13 @@ def vet_mgpu_kernel(
       only=only,
       check_funcs=check_funcs,
       deny_warnings=deny_warnings,
-      raise_on_reject=raise_on_reject,
+      raise_on_reject=False,
       build_if_missing=build_if_missing,
     )
     for name, src in dumped.items()
   }
+  rejected = [(name, rep) for name, rep in reports.items() if rep["rejected"]]
+  if raise_on_reject and rejected:
+    msg = "\n".join(_format_error(rep, module_name=name) for name, rep in rejected)
+    raise PtxPerfError(rejected[0][1], msg)
+  return reports

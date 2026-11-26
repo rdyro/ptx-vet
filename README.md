@@ -20,16 +20,16 @@ cargo clippy --all-targets -- -D warnings
 # Default ML/Mosaic GPU profile (core + ml rules; exits 1 on rejection, 0 on pass)
 /home/rdyro/.cache/cargo-target/ptx-vet/release/ptx-vet kernel.ptx
 
-# Override target architecture (supports SM codes or aliases: a100, ada, h100, b200, b300, thor, rtx50, gb10, rubin)
-ptx-vet --arch b200 --profile strict kernel.ptx
+# Override target architecture (aliases like h100/b200/rubin imply the 'a' suffix; raw sm_90/sm_100 disable arch-specific wgmma/tcgen05 checks)
+ptx-vet --arch=b200 --profile=strict kernel.ptx
 
 # Scientific computing profile (allows intentional FP64, IEEE div/sqrt, and scalar FMA solvers)
 ptx-vet --profile scientific solver.ptx
 
-# Opt into individual strict rules or load zero-recompile declarative rules
+# Opt into individual strict rules or load zero-recompile declarative rules (CLI flags override [config])
 ptx-vet --enable legacy-mma-on-hopper-plus --rules rules/example.toml kernel.ptx
 
-# Machine-readable JSON output or full rule catalog
+# Machine-readable JSON output or full rule catalog (supports --list-rules --json)
 ptx-vet --json kernel.ptx
 ptx-vet --list-rules
 ```
