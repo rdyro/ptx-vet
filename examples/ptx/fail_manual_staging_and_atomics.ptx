@@ -1,0 +1,25 @@
+// Intentionally bad kernel: manual gmem->smem staging + narrow gmem + in-loop atomic + exact IEEE div.rn.f32
+.version 8.5
+.target sm_90a
+.address_size 64
+
+.visible .entry bad_manual_staging(.param .u64 p)
+.maxntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .b32 %r<16>;
+  .reg .f32 %f<8>;
+  .reg .b64 %rd<8>;
+  mov.u32 %r0, 0;
+$L__k:
+  ld.global.f32 %f1, [%rd1];
+  ld.global.f32 %f2, [%rd1+4];
+  st.shared.f32 [%r2], %f1;
+  st.shared.f32 [%r2+4], %f2;
+  div.rn.f32 %f3, %f1, %f2;
+  atom.global.add.f32 %f4, [%rd2], %f3;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 32;
+  @%p0 bra $L__k;
+  ret;
+}

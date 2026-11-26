@@ -1,0 +1,31 @@
+// Clean forward-looking Rubin (sm_130a) pipelined TMA + tcgen06.mma (expected: PASS)
+.version 9.3
+.target sm_130a
+.address_size 64
+
+.visible .entry rubin_tcgen06_gemm(
+  .param .u64 a_tmap,
+  .param .u64 b_tmap,
+  .param .u64 c_ptr
+)
+.maxntid 128, 1, 1
+{
+  .reg .pred %p<4>;
+  .reg .b32 %r<32>;
+  .reg .b64 %rd<16>;
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+  mov.u32 %r0, 0;
+$L__k:
+$L__w:
+  mbarrier.try_wait.parity.shared.b64 %p1, [%r7], %r8, %r9;
+  @!%p1 bra $L__w;
+  tcgen06.mma.cta_group::1.kind::f16 [%r2], %rd2, %rd3, %r3, %p2;
+  tcgen06.commit.cta_group::1.mbarrier::arrive::one.b64 [%r10];
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p3, %r0, 32;
+  @%p3 bra $L__k;
+  tcgen06.ld.sync.aligned.32x32b.x4.b32 {%r16, %r17, %r18, %r19}, [%r2];
+  st.global.v4.b32 [%rd6], {%r16, %r17, %r18, %r19};
+  ret;
+}

@@ -1,0 +1,26 @@
+// Intentionally bad kernel: local spill + scalar SMEM in MMA + narrow SMEM stores + int div/rem in loop
+.version 8.5
+.target sm_90a
+.address_size 64
+
+.visible .entry bad_mma_spill(.param .u64 p)
+.maxntid 128, 1, 1
+{
+  .local .align 16 .b8 __local_depot0[128];
+  .reg .pred %p<2>;
+  .reg .b32 %r<24>;
+  .reg .b64 %rd<4>;
+  st.local.u32 [%rd1], %r1;
+  mov.u32 %r0, 0;
+$L__k:
+  rem.s32 %r15, %r0, %r14;
+  ld.shared.b16 %r2, [%r1];
+  ld.shared.b16 %r3, [%r1+2];
+  st.shared.b16 [%r9], %r2;
+  st.shared.b16 [%r9+2], %r3;
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r10, %r11, %r12, %r13}, {%r2, %r3, %r4, %r5}, {%r6, %r7}, {%r10, %r11, %r12, %r13};
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 32;
+  @%p0 bra $L__k;
+  ret;
+}

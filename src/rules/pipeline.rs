@@ -1,7 +1,33 @@
 use std::collections::{BTreeSet, VecDeque};
 
-use crate::ir::{Instruction, KernelIr};
+use crate::ir::{Instruction, KernelIr, NaturalLoop};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
+
+/// True for PTX inline-asm spin-wait loops (`LAB: mbarrier.try_wait...; @!P bra LAB;`),
+/// which act as a single blocking wait rather than a real nested compute/pipeline loop.
+fn is_mbarrier_spin_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
+  let mut has_mbarrier_wait = false;
+  let mut inst_count = 0usize;
+  for &bid in &lp.body {
+    for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+      inst_count += 1;
+      if inst.opcode == "mbarrier" && (inst.has_mod("try_wait") || inst.has_mod("test_wait")) {
+        has_mbarrier_wait = true;
+      } else if !matches!(inst.opcode, "bra" | "setp" | "selp" | "mov" | "nanosleep") {
+        return false;
+      }
+    }
+  }
+  has_mbarrier_wait && inst_count <= 6
+}
+
+fn has_nested_compute_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
+  kernel.loops.iter().any(|other| {
+    other.header != lp.header
+      && lp.body.contains(&other.header)
+      && !is_mbarrier_spin_loop(kernel, other)
+  })
+}
 
 pub struct UnpipelinedAsyncWaitRule;
 
@@ -26,7 +52,7 @@ impl Rule for UnpipelinedAsyncWaitRule {
     let mut hits: Vec<&Instruction<'_>> = Vec::new();
 
     for lp in &kernel.loops {
-      let has_nested_loop = lp.body.iter().any(|&bid| kernel.blocks[bid].loop_depth > lp.depth);
+      let has_nested_loop = has_nested_compute_loop(kernel, lp);
       let mut has_own_cp_async = false;
       let mut has_own_tma_store = false;
       let mut has_own_wgmma = false;
@@ -270,8 +296,14 @@ impl Rule for ExcessiveBarSyncRule {
       }
       match i.operands.len() {
         0 | 1 => true,
-        _ => match (i.operands.get(1).and_then(|o| o.as_i64()), cta_threads) {
-          (Some(cnt), Some(cta)) => cnt == cta,
+        // 2-operand `bar.sync 0, 128` with constant barrier ID 0 and CTA thread count is a full-CTA sync;
+        // dynamic register ID `bar.sync %r_wg, 128` is Mosaic GPU's named warpgroup barrier.
+        _ => match (
+          i.operands.first().and_then(|o| o.as_i64()),
+          i.operands.get(1).and_then(|o| o.as_i64()),
+          cta_threads,
+        ) {
+          (Some(0), Some(cnt), Some(cta)) => cnt == cta,
           _ => false,
         },
       }
@@ -326,10 +358,9 @@ impl Rule for ExcessiveBarSyncRule {
     }
 
     for lp in &kernel.loops {
-      // Only enforce per-iteration barrier budgets on innermost loops; outer persistent tile loops
+      // Only enforce per-iteration barrier budgets on innermost compute loops; outer persistent tile loops
       // legitimately bracket inner pipelines with prologue prefetch and epilogue drain barriers.
-      let has_nested_loop = lp.body.iter().any(|&bid| kernel.blocks[bid].loop_depth > lp.depth);
-      if has_nested_loop {
+      if has_nested_compute_loop(kernel, lp) {
         continue;
       }
       let mut bars: Vec<&Instruction<'_>> = Vec::new();
