@@ -594,3 +594,64 @@ $L_case1:
   assert!(findings.contains(&("manual-gmem-to-smem-staging", Severity::Reject)));
   assert!(findings.contains(&("unapprox-fp32-in-loop", Severity::Warn)));
 }
+
+#[test]
+fn rejects_unpipelined_tma_loop_and_ignores_horner_polynomial_fmas() {
+  let bad_tma = r#"
+.version 8.5
+.target sm_120a
+.address_size 64
+.visible .entry unpiped_tma(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<16>;
+  .reg .b64 %rd<8>;
+  mov.u32 %r0, 0;
+$L__k:
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+$L__wait:
+  mbarrier.try_wait.parity.shared.b64 %p1, [%r7], %r8, %r9;
+  @!%p1 bra $L__wait;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p2, %r0, 16;
+  @%p2 bra $L__k;
+  ret;
+}
+"#;
+  assert!(has_rule(bad_tma, "unpipelined-tma-loop"));
+
+  let horner_exp = r#"
+.version 8.5
+.target sm_120a
+.address_size 64
+.visible .entry horner_loop(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .f32 %f<20>;
+  mov.u32 %r0, 0;
+$L__k:
+  fma.rn.f32 %f1, %f0, 0f3BBB989D, 0f3F000000;
+  fma.rn.f32 %f2, %f1, 0f3C888889, 0f3E2AAAAB;
+  fma.rn.f32 %f3, %f2, 0f3D2AAAAB, 0f3F000000;
+  fma.rn.f32 %f4, %f3, 0f3E2AAAAB, 0f3F800000;
+  fma.rn.f32 %f5, %f4, 0f3F000000, 0f3F800000;
+  fma.rn.f32 %f6, %f5, 0f3BBB989D, 0f3F000000;
+  fma.rn.f32 %f7, %f6, 0f3C888889, 0f3E2AAAAB;
+  fma.rn.f32 %f8, %f7, 0f3D2AAAAB, 0f3F000000;
+  fma.rn.f32 %f9, %f8, 0f3E2AAAAB, 0f3F800000;
+  fma.rn.f32 %f10, %f9, 0f3F000000, 0f3F800000;
+  fma.rn.f32 %f11, %f10, 0f3BBB989D, 0f3F000000;
+  fma.rn.f32 %f12, %f11, 0f3C888889, 0f3E2AAAAB;
+  fma.rn.f32 %f13, %f12, 0f3D2AAAAB, 0f3F000000;
+  fma.rn.f32 %f14, %f13, 0f3E2AAAAB, 0f3F800000;
+  fma.rn.f32 %f15, %f14, 0f3F000000, 0f3F800000;
+  fma.rn.f32 %f16, %f15, 0f3BBB989D, 0f3F000000;
+  add.s32 %r0, %r0, 1;
+  setp.lt.s32 %p0, %r0, 16;
+  @%p0 bra $L__k;
+  ret;
+}
+"#;
+  let rep = vet_ptx(horner_exp, &VetOptions::default()).unwrap();
+  assert!(rep.findings.is_empty(), "Horner polynomial FMAs must not trigger missed-tc: {:?}", rep.findings);
+  assert!(rep.kernels[0].max_live_32bit_regs <= 4, "sequential SSA live pressure should be tiny, got {}", rep.kernels[0].max_live_32bit_regs);
+}

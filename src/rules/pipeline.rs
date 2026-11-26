@@ -77,6 +77,70 @@ impl Rule for UnpipelinedAsyncWaitRule {
   }
 }
 
+pub struct UnpipelinedTmaLoopRule;
+
+impl Rule for UnpipelinedTmaLoopRule {
+  fn id(&self) -> &'static str {
+    "unpipelined-tma-loop"
+  }
+  fn summary(&self) -> &'static str {
+    "Rejects single-stage TMA global->shared load immediately followed by mbarrier.try_wait in the same loop with no prologue prefetch"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if !kernel.caps.has_tma {
+      return Vec::new();
+    }
+
+    // Check whether any TMA global->shared prefetch exists outside loops (prologue pipelining).
+    let has_prologue_prefetch =
+      kernel.instructions.iter().any(|i| i.loop_depth == 0 && i.is_tma_gmem_to_smem());
+    if has_prologue_prefetch {
+      return Vec::new();
+    }
+
+    for lp in &kernel.loops {
+      let mut first_tma_line: Option<usize> = None;
+      let mut wait_after_tma: Option<&Instruction<'_>> = None;
+
+      for &bid in &lp.body {
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if inst.is_tma_gmem_to_smem() && first_tma_line.is_none() {
+            first_tma_line = Some(inst.line);
+          } else if inst.opcode == "mbarrier"
+            && (inst.has_mod("try_wait") || inst.has_mod("test_wait"))
+            && first_tma_line.is_some_and(|tma_line| inst.line > tma_line)
+          {
+            wait_after_tma = Some(inst);
+            break;
+          }
+        }
+        if wait_after_tma.is_some() {
+          break;
+        }
+      }
+
+      if let Some(wait_inst) = wait_after_tma {
+        return vec![Finding {
+          rule_id: self.id(),
+          severity: Severity::Reject,
+          kernel: kernel.name.to_string(),
+          line: wait_inst.line,
+          loop_depth: lp.depth,
+          instruction: wait_inst.format_short(),
+          count: 1,
+          why_slow: "Loop issues TMA global->shared load and immediately waits on mbarrier in the same iteration with zero prologue prefetch, exposing full HBM/L2 latency every step.".into(),
+          mgpu_fix: "Prefetch >= 1 tile before the loop or use plgpu.emit_pipeline(..., max_concurrent_steps=2) with multi-buffered SMEM slots and barriers.".into(),
+        }];
+      }
+    }
+    Vec::new()
+  }
+}
+
 pub struct ExcessiveBarSyncRule;
 
 impl Rule for ExcessiveBarSyncRule {

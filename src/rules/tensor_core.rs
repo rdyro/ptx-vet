@@ -178,6 +178,12 @@ impl Rule for F32FmaLoopMissedTcRule {
               )
             )
           {
+            // Skip Horner/polynomial approximation FMAs with immediate float constants (e.g. exp/log/tanh).
+            let mul_a_is_reg = inst.operands.get(1).is_some_and(|o| !o.regs().is_empty());
+            let mul_b_is_reg = inst.operands.get(2).is_some_and(|o| !o.regs().is_empty());
+            if !(mul_a_is_reg && mul_b_is_reg) {
+              continue;
+            }
             let dst = inst.operands.first().map(|o| o.regs()).unwrap_or_default();
             let addend = inst.operands.get(3).map(|o| o.regs()).unwrap_or_default();
             if !dst.is_empty() && dst.iter().any(|d| addend.contains(d)) {
@@ -190,8 +196,10 @@ impl Rule for F32FmaLoopMissedTcRule {
         }
       }
 
-      // Trigger on matrix-like accumulation density, avoiding false positives on vectorized AXPY/norm/GELU loops.
-      if fmas.len() >= 16 || (fmas.len() >= 8 && (accum_fmas >= 4 || fmas.len() > load_elements * 2)) {
+      // Trigger on matrix-like reg*reg accumulation density, avoiding false positives on AXPY/norm/exp polynomials.
+      if (fmas.len() >= 16 && accum_fmas >= 2)
+        || (fmas.len() >= 8 && (accum_fmas >= 4 || fmas.len() > load_elements * 2))
+      {
         let first = fmas[0];
         return vec![Finding {
           rule_id: self.id(),

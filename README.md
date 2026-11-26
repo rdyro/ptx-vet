@@ -26,7 +26,7 @@ cat kernel.ptx | ptx-vet --arch sm_90a --allow missing-launch-bounds -
 # Machine-readable JSON output
 ptx-vet --json kernel.ptx
 
-# List all 18 rules
+# List all 19 rules
 ptx-vet --list-rules
 ```
 
@@ -49,6 +49,6 @@ reports = vet_mgpu_kernel(fn, x)  # raises PtxPerfError on rejection
 
 - `src/lexer.rs`: zero-copy PTX tokenizer with line tracking, comments, strings, numbers, and `::` scope modifiers (`ld.param::entry.b64`, `shared::cta`, `mbarrier::complete_tx::bytes`).
 - `src/parser.rs`: structured PTX parser handling `.version`, `.target`, `.address_size`, `.entry`/`.func`, launch-bound directives (`.maxnreg`, `.reqntid`, `.maxntid`, `.minnctapersm`), `.reg`/`.local`/`.shared` accounting, vector operands `{ %r0, %r1, %r2, %r3 }`, dual outputs `%r|%p`, predicates `@!%p`, and nested scopes.
-- `src/cfg.rs`: basic block builder, Cooper-Harvey-Kennedy iterative dominator analysis, and natural loop detection with nesting depth.
-- `src/rules/`: 18 self-contained `Rule` implementations split cleanly across `memory.rs`, `tensor_core.rs`, `pipeline.rs`, `compute.rs`, and `occupancy.rs`.
+- `src/cfg.rs`: basic block builder, Cooper-Harvey-Kennedy iterative dominator analysis, natural loop detection with nesting depth, and bitset backward CFG liveness for peak live 32-bit register estimation.
+- `src/rules/`: 19 self-contained `Rule` implementations split cleanly across `memory.rs`, `tensor_core.rs`, `pipeline.rs`, `compute.rs`, and `occupancy.rs`.
 - `src/report.rs`: ANSI terminal diagnostics and deterministic JSON reporting.

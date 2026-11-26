@@ -55,6 +55,7 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
     Box::new(memory::ManualGmemToSmemRule),
     Box::new(memory::CpAsyncL1PollutionRule),
     Box::new(pipeline::UnpipelinedAsyncWaitRule),
+    Box::new(pipeline::UnpipelinedTmaLoopRule),
     Box::new(tensor_core::HotLoopLayoutRelayoutRule),
     Box::new(compute::AccidentalFp64Rule),
     Box::new(compute::IntDivRemInLoopRule),

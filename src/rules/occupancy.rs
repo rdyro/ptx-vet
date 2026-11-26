@@ -58,9 +58,29 @@ impl Rule for RegisterPressureCliffRule {
       }
     }
 
-    // Warn on large virtual register declarations in non-TC kernels without dynamic setmaxnreg.
-    let vslots = kernel.regs.virtual_32bit_slots();
-    if vslots >= 384 && !kernel.caps.has_setmaxnreg && !kernel.caps.has_any_tensor_core() {
+    // Check peak simultaneous live 32-bit registers from CFG backward liveness analysis.
+    let live = kernel.max_live_32bit_regs;
+    if live >= 256 && !kernel.caps.has_setmaxnreg {
+      return vec![Finding {
+        rule_id: self.id(),
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line: kernel.line,
+        loop_depth: 0,
+        instruction: format!(
+          "peak_live_regs={} (virtual_32bit_regs={})",
+          live,
+          kernel.regs.virtual_32bit_slots()
+        ),
+        count: 1,
+        why_slow: format!(
+          "Peak simultaneous live register pressure ({} 32-bit regs) exceeds the 255 physical registers/thread SM ceiling, virtually guaranteeing local-memory spills in ptxas.",
+          live
+        ),
+        mgpu_fix: "Shrink per-thread register tile or accumulator shape, stage operands through SMEM/TMEM, or verify spill count with MOSAIC_GPU_DUMP_PTXAS=1.".into(),
+      }];
+    }
+    if live >= 192 && !kernel.caps.has_setmaxnreg && !kernel.caps.has_any_tensor_core() {
       return vec![Finding {
         rule_id: self.id(),
         severity: Severity::Warn,
@@ -68,15 +88,16 @@ impl Rule for RegisterPressureCliffRule {
         line: kernel.line,
         loop_depth: 0,
         instruction: format!(
-          ".reg total={} virtual 32-bit slots (b32={}, b64={}, b128={})",
-          vslots, kernel.regs.b32, kernel.regs.b64, kernel.regs.b128
+          "peak_live_regs={} (virtual_32bit_regs={})",
+          live,
+          kernel.regs.virtual_32bit_slots()
         ),
         count: 1,
         why_slow: format!(
-          "High virtual register declaration ({} 32-bit slots) risks crossing the 128/255 physical register occupancy cliffs or triggering ptxas spills.",
-          vslots
+          "High simultaneous live register pressure ({} 32-bit regs) limits occupancy to 1 warpgroup/SM and leaves little headroom before ptxas spills at 255.",
+          live
         ),
-        mgpu_fix: "Check MOSAIC_GPU_DUMP_PTXAS=1 for physical register usage and spills; shrink per-thread register tile size or stage through SMEM.".into(),
+        mgpu_fix: "Reduce live register tile size or split fused elementwise/staging stages to keep peak live registers <= 128.".into(),
       }];
     }
 

@@ -305,3 +305,149 @@ fn detect_natural_loops(
     .map(|(header, (body, back_edge_line))| NaturalLoop { header, body, depth: 1, back_edge_line })
     .collect()
 }
+
+fn is_special_or_pred_reg(r: &str) -> bool {
+  if !r.starts_with('%') {
+    return true;
+  }
+  if r.contains('.') {
+    return true; // %tid.x, %ctaid.x, %ntid.x, etc.
+  }
+  matches!(
+    r,
+    "%laneid" | "%warpid" | "%nwarpid" | "%smid" | "%nsmid" | "%clock" | "%clock64" | "%globaltimer" | "%pm0"
+  )
+}
+
+fn lookup_reg_slots(name: &str, reg_widths: &HashMap<&str, u32>) -> u32 {
+  if is_special_or_pred_reg(name) {
+    return 0;
+  }
+  if let Some(&w) = reg_widths.get(name) {
+    return w;
+  }
+  let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit());
+  if let Some(&w) = reg_widths.get(prefix) {
+    return w;
+  }
+  if prefix == "%p" || prefix == "%pred" {
+    0
+  } else if prefix == "%rd" || prefix == "%fd" || prefix == "%ud" || prefix == "%sd" {
+    2
+  } else {
+    1
+  }
+}
+
+/// Bitset-based backward CFG liveness analysis estimating peak simultaneous live 32-bit registers.
+pub(crate) fn compute_max_live_32bit_regs<'a>(
+  instructions: &[Instruction<'a>],
+  blocks: &[BasicBlock<'a>],
+  reg_widths: &HashMap<&'a str, u32>,
+) -> u32 {
+  if blocks.is_empty() || instructions.is_empty() {
+    return 0;
+  }
+
+  let mut reg_to_id: HashMap<&'a str, usize> = HashMap::new();
+  let mut id_slots: Vec<u32> = Vec::new();
+  let mut intern = |r: &'a str| -> Option<usize> {
+    let slots = lookup_reg_slots(r, reg_widths);
+    if slots == 0 {
+      return None;
+    }
+    if let Some(&id) = reg_to_id.get(r) {
+      return Some(id);
+    }
+    let id = id_slots.len();
+    reg_to_id.insert(r, id);
+    id_slots.push(slots);
+    Some(id)
+  };
+
+  let mut inst_defs: Vec<Vec<usize>> = Vec::with_capacity(instructions.len());
+  let mut inst_uses: Vec<Vec<usize>> = Vec::with_capacity(instructions.len());
+  for inst in instructions {
+    let defs: Vec<usize> = inst.dst_regs().into_iter().filter_map(&mut intern).collect();
+    let uses: Vec<usize> = inst.src_regs().into_iter().filter_map(&mut intern).collect();
+    inst_defs.push(defs);
+    inst_uses.push(uses);
+  }
+
+  let num_regs = id_slots.len();
+  if num_regs == 0 {
+    return 0;
+  }
+  let words = num_regs.div_ceil(64);
+  let nb = blocks.len();
+
+  let mut blk_use = vec![vec![0u64; words]; nb];
+  let mut blk_def = vec![vec![0u64; words]; nb];
+  for (bid, b) in blocks.iter().enumerate() {
+    for idx in b.inst_range.clone() {
+      for &u in &inst_uses[idx] {
+        let (w, bit) = (u / 64, 1u64 << (u % 64));
+        if (blk_def[bid][w] & bit) == 0 {
+          blk_use[bid][w] |= bit;
+        }
+      }
+      for &d in &inst_defs[idx] {
+        blk_def[bid][d / 64] |= 1u64 << (d % 64);
+      }
+    }
+  }
+
+  let mut live_in = vec![vec![0u64; words]; nb];
+  let mut live_out = vec![vec![0u64; words]; nb];
+  let mut changed = true;
+  let mut iters = 0usize;
+  while changed && iters < 64 {
+    changed = false;
+    iters += 1;
+    for bid in (0..nb).rev() {
+      for w in 0..words {
+        let mut out_w = 0u64;
+        for &s in &blocks[bid].succs {
+          out_w |= live_in[s][w];
+        }
+        let in_w = blk_use[bid][w] | (out_w & !blk_def[bid][w]);
+        if out_w != live_out[bid][w] || in_w != live_in[bid][w] {
+          live_out[bid][w] = out_w;
+          live_in[bid][w] = in_w;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  let count_slots = |bits: &[u64]| -> u32 {
+    let mut total = 0u32;
+    for (w, &word) in bits.iter().enumerate() {
+      let mut x = word;
+      while x != 0 {
+        let tz = x.trailing_zeros() as usize;
+        total = total.saturating_add(id_slots[w * 64 + tz]);
+        x &= x - 1;
+      }
+    }
+    total
+  };
+
+  let mut peak = 0u32;
+  let mut cur = vec![0u64; words];
+  for (bid, b) in blocks.iter().enumerate() {
+    cur.copy_from_slice(&live_out[bid]);
+    peak = peak.max(count_slots(&cur));
+    for idx in b.inst_range.clone().rev() {
+      // Peak occurs right after defs are live together with remaining live_out, or before defs kill.
+      for &d in &inst_defs[idx] {
+        cur[d / 64] &= !(1u64 << (d % 64));
+      }
+      for &u in &inst_uses[idx] {
+        cur[u / 64] |= 1u64 << (u % 64);
+      }
+      peak = peak.max(count_slots(&cur));
+    }
+  }
+  peak
+}

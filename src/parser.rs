@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::cfg::build_cfg_and_loops;
+use crate::cfg::{build_cfg_and_loops, compute_max_live_32bit_regs};
 use crate::ir::{
   parse_ptx_int, Arch, DataType, Instruction, KernelCaps, KernelDirectives, KernelIr, LocalDecl,
   Operand, Predicate, PtxModule, RegSummary, StateSpace,
@@ -273,6 +273,7 @@ impl<'a, 't> Parser<'a, 't> {
 
     self.bump(); // consume '{'
     let mut regs = RegSummary::default();
+    let mut reg_widths: HashMap<&'a str, u32> = HashMap::new();
     let mut local_decls = Vec::new();
     let mut shared_bytes = 0u64;
     let mut items = Vec::new();
@@ -305,7 +306,7 @@ impl<'a, 't> Parser<'a, 't> {
           self.bump();
         }
         TokenKind::Ident(".reg") => {
-          self.parse_reg_decl(&mut regs);
+          self.parse_reg_decl(&mut regs, &mut reg_widths);
         }
         TokenKind::Ident(".local") => {
           let decl_line = tok.line;
@@ -361,6 +362,7 @@ impl<'a, 't> Parser<'a, 't> {
     }
 
     let (instructions, blocks, loops) = build_cfg_and_loops(items, &scope_parents, &branch_targets);
+    let max_live_32bit_regs = compute_max_live_32bit_regs(&instructions, &blocks, &reg_widths);
     let mut caps = KernelCaps::default();
     for b in &blocks {
       caps.max_loop_depth = caps.max_loop_depth.max(b.loop_depth);
@@ -391,6 +393,7 @@ impl<'a, 't> Parser<'a, 't> {
       line: start_line,
       directives,
       regs,
+      max_live_32bit_regs,
       local_decls,
       shared_bytes,
       instructions,
@@ -448,7 +451,7 @@ impl<'a, 't> Parser<'a, 't> {
     dims
   }
 
-  fn parse_reg_decl(&mut self, regs: &mut RegSummary) {
+  fn parse_reg_decl(&mut self, regs: &mut RegSummary, reg_widths: &mut HashMap<&'a str, u32>) {
     self.bump(); // consume .reg
     let mut vec_width = 1u32;
     let mut dtype = DataType::B32;
@@ -469,6 +472,13 @@ impl<'a, 't> Parser<'a, 't> {
         break;
       }
     }
+    let slots_per_reg = match dtype.bit_width() {
+      1 => 0,
+      8 | 16 | 32 => vec_width,
+      64 => vec_width.saturating_mul(2),
+      128 => vec_width.saturating_mul(4),
+      _ => vec_width,
+    };
     loop {
       match self.peek() {
         None | Some(Token { kind: TokenKind::Semi, .. }) => {
@@ -478,8 +488,9 @@ impl<'a, 't> Parser<'a, 't> {
           break;
         }
         Some(Token { kind: TokenKind::RBrace, .. }) => break,
-        Some(Token { kind: TokenKind::Ident(_), .. }) => {
+        Some(Token { kind: TokenKind::Ident(reg_name), .. }) => {
           self.bump();
+          reg_widths.insert(reg_name, slots_per_reg);
           let mut count = 1u32;
           if matches!(self.peek().map(|t| t.kind), Some(TokenKind::LAngle)) {
             self.bump();

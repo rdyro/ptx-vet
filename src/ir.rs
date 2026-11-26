@@ -339,6 +339,16 @@ impl<'a> Instruction<'a> {
       && !self.has_mod("prefetch")
   }
 
+  /// True for TMA global -> shared loads (destination `.shared*` appears before source `.global`).
+  pub fn is_tma_gmem_to_smem(&self) -> bool {
+    if !self.is_tma() {
+      return false;
+    }
+    let shared_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("shared"));
+    let global_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("global"));
+    matches!((shared_pos, global_pos), (Some(s), Some(g)) if s < g)
+  }
+
   pub fn is_cp_async(&self) -> bool {
     self.opcode == "cp"
       && self.has_mod("async")
@@ -356,7 +366,28 @@ impl<'a> Instruction<'a> {
     ) {
       return Vec::new();
     }
-    self.operands.first().map_or_else(Vec::new, Operand::regs)
+    match self.operands.first() {
+      Some(Operand::Mem { .. }) | None => Vec::new(),
+      Some(op) => op.regs(),
+    }
+  }
+
+  pub fn src_regs(&self) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    if let Some(p) = &self.predicate {
+      if p.reg != "_" {
+        out.push(p.reg);
+      }
+    }
+    let first_is_dst = !matches!(
+      self.opcode,
+      "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "ret" | "exit" | "cp" | "wgmma" | "tcgen05" | "mbarrier" | "red"
+    ) && !matches!(self.operands.first(), Some(Operand::Mem { .. }));
+    let start = usize::from(first_is_dst);
+    for op in self.operands.iter().skip(start) {
+      out.extend(op.regs());
+    }
+    out
   }
 
   pub fn format_short(&self) -> String {
@@ -449,6 +480,7 @@ pub struct KernelIr<'a> {
   pub line: usize,
   pub directives: KernelDirectives,
   pub regs: RegSummary,
+  pub max_live_32bit_regs: u32,
   pub local_decls: Vec<LocalDecl<'a>>,
   pub shared_bytes: u64,
   pub instructions: Vec<Instruction<'a>>,

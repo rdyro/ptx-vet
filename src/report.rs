@@ -10,6 +10,7 @@ pub struct KernelSummary {
   pub loops: usize,
   pub max_loop_depth: u32,
   pub virtual_32bit_regs: u32,
+  pub max_live_32bit_regs: u32,
   pub shared_bytes: u64,
   pub local_bytes: u64,
   pub has_tensor_core: bool,
@@ -38,6 +39,7 @@ impl VetReport {
         loops: k.loops.len(),
         max_loop_depth: k.caps.max_loop_depth,
         virtual_32bit_regs: k.regs.virtual_32bit_slots(),
+        max_live_32bit_regs: k.max_live_32bit_regs,
         shared_bytes: k.shared_bytes.saturating_add(module.global_shared_bytes),
         local_bytes: k.local_decls.iter().fold(0u64, |acc, d| acc.saturating_add(d.bytes)),
         has_tensor_core: k.caps.has_any_tensor_core(),
@@ -80,12 +82,13 @@ impl VetReport {
     for k in &self.kernels {
       let tag = if k.is_entry { "entry" } else { "func" };
       out.push_str(&format!(
-        "  {dim}[{tag}] {} | {} insts, {} BBs, {} loop(s) (max depth {}), {} vregs, {}B smem, {}B local | tc={} tma={} cp_async={}{reset}\n",
+        "  {dim}[{tag}] {} | {} insts, {} BBs, {} loop(s) (max depth {}), {} live/{} vregs, {}B smem, {}B local | tc={} tma={} cp_async={}{reset}\n",
         k.name,
         k.instructions,
         k.basic_blocks,
         k.loops,
         k.max_loop_depth,
+        k.max_live_32bit_regs,
         k.virtual_32bit_regs,
         k.shared_bytes,
         k.local_bytes,
@@ -145,7 +148,7 @@ impl VetReport {
         s.push(',');
       }
       s.push_str(&format!(
-        "{{\"name\":{},\"is_entry\":{},\"instructions\":{},\"basic_blocks\":{},\"loops\":{},\"max_loop_depth\":{},\"virtual_32bit_regs\":{},\"shared_bytes\":{},\"local_bytes\":{},\"has_tensor_core\":{},\"has_tma\":{},\"has_cp_async\":{}}}",
+        "{{\"name\":{},\"is_entry\":{},\"instructions\":{},\"basic_blocks\":{},\"loops\":{},\"max_loop_depth\":{},\"virtual_32bit_regs\":{},\"max_live_32bit_regs\":{},\"shared_bytes\":{},\"local_bytes\":{},\"has_tensor_core\":{},\"has_tma\":{},\"has_cp_async\":{}}}",
         json_str(&k.name),
         k.is_entry,
         k.instructions,
@@ -153,6 +156,7 @@ impl VetReport {
         k.loops,
         k.max_loop_depth,
         k.virtual_32bit_regs,
+        k.max_live_32bit_regs,
         k.shared_bytes,
         k.local_bytes,
         k.has_tensor_core,
