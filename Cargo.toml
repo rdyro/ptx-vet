@@ -1,0 +1,18 @@
+[package]
+name = "ptx-vet"
+version = "0.1.0"
+edition = "2021"
+description = "Fast, opinionated PTX performance verifier for Mosaic GPU (Pallas) kernels"
+
+[lib]
+name = "ptx_vet"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ptx-vet"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
