@@ -25,6 +25,7 @@ id = "require-tmem-on-blackwell-dc-gemm"
 severity = "reject"
 mode = "require"
 gen = ["blackwell-dc", "rubin"]
+require_accelerated = true
 opcode = "tcgen05,tcgen06"
 mods_any = ["mma"]
 require_tensor_core = true

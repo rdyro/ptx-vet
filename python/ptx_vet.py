@@ -5,18 +5,41 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import Any, Callable, Sequence
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+_DUMP_LOCK = threading.Lock()
 
 
 class PtxPerfError(RuntimeError):
-  def __init__(self, report: dict[str, Any], message: str):
+  def __init__(
+    self,
+    report: dict[str, Any],
+    message: str,
+    reports: dict[str, dict[str, Any]] | None = None,
+  ):
     super().__init__(message)
     self.report = report
+    self.reports = reports or {}
+
+
+def _as_str_tuple(val: str | os.PathLike[str] | Sequence[str | os.PathLike[str]]) -> tuple[str, ...]:
+  if isinstance(val, (str, os.PathLike)):
+    return (str(val),)
+  return tuple(str(x) for x in val)
+
+
+def _cargo_config_target_dir() -> pathlib.Path | None:
+  cfg = _REPO_ROOT / ".cargo" / "config.toml"
+  if not cfg.is_file():
+    return None
+  m = re.search(r'^\s*target-dir\s*=\s*"([^"]+)"', cfg.read_text(encoding="utf-8"), re.MULTILINE)
+  return pathlib.Path(m.group(1)) if m else None
 
 
 def find_binary(build_if_missing: bool = False) -> pathlib.Path:
@@ -25,8 +48,10 @@ def find_binary(build_if_missing: bool = False) -> pathlib.Path:
     if not p.is_file():
       raise FileNotFoundError(f"PTX_VET_BIN points to missing file: {env_bin}")
     return p
+  cfg_dir = _cargo_config_target_dir()
   target_dirs = [
     *([pathlib.Path(d)] if (d := os.environ.get("CARGO_TARGET_DIR")) else []),
+    *([cfg_dir] if cfg_dir is not None else []),
     pathlib.Path.home() / ".cache" / "cargo-target" / "ptx-vet",
     _REPO_ROOT / "target",
   ]
@@ -66,10 +91,10 @@ def vet_ptx(
   *,
   arch: str | None = None,
   profile: str | None = None,
-  rules_files: Sequence[str | os.PathLike[str]] = (),
-  allow: Sequence[str] = (),
-  enable: Sequence[str] = (),
-  only: Sequence[str] = (),
+  rules_files: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] = (),
+  allow: str | Sequence[str] = (),
+  enable: str | Sequence[str] = (),
+  only: str | Sequence[str] = (),
   check_funcs: bool = False,
   deny_warnings: bool = False,
   raise_on_reject: bool = True,
@@ -80,14 +105,14 @@ def vet_ptx(
     cmd += ["--arch", arch]
   if profile:
     cmd += ["--profile", profile]
-  for rf in rules_files:
-    cmd += ["--rules", str(rf)]
-  if allow:
-    cmd += ["--allow", ",".join(allow)]
-  if enable:
-    cmd += ["--enable", ",".join(enable)]
-  if only:
-    cmd += ["--only", ",".join(only)]
+  for rf in _as_str_tuple(rules_files):
+    cmd += ["--rules", rf]
+  if allow_t := _as_str_tuple(allow):
+    cmd += ["--allow", ",".join(allow_t)]
+  if enable_t := _as_str_tuple(enable):
+    cmd += ["--enable", ",".join(enable_t)]
+  if only_t := _as_str_tuple(only):
+    cmd += ["--only", ",".join(only_t)]
   if check_funcs:
     cmd.append("--check-funcs")
   if deny_warnings:
@@ -114,7 +139,7 @@ def dump_mgpu_ptx(fn: Callable[..., Any], *example_args: Any, **example_kwargs: 
   """Compile a JAX Mosaic GPU Pallas callable and capture all emitted .ptx files."""
   import jax
 
-  with tempfile.TemporaryDirectory(prefix="ptx_vet_mgpu_") as tmpdir:
+  with _DUMP_LOCK, tempfile.TemporaryDirectory(prefix="ptx_vet_mgpu_") as tmpdir:
     prev_to, prev_ptx = os.environ.get("MOSAIC_GPU_DUMP_TO"), os.environ.get("MOSAIC_GPU_DUMP_PTX")
     os.environ["MOSAIC_GPU_DUMP_TO"] = tmpdir
     os.environ["MOSAIC_GPU_DUMP_PTX"] = "1"
@@ -141,10 +166,10 @@ def vet_mgpu_kernel(
   *example_args: Any,
   arch: str | None = None,
   profile: str | None = None,
-  rules_files: Sequence[str | os.PathLike[str]] = (),
-  allow: Sequence[str] = (),
-  enable: Sequence[str] = (),
-  only: Sequence[str] = (),
+  rules_files: str | os.PathLike[str] | Sequence[str | os.PathLike[str]] = (),
+  allow: str | Sequence[str] = (),
+  enable: str | Sequence[str] = (),
+  only: str | Sequence[str] = (),
   check_funcs: bool = False,
   deny_warnings: bool = False,
   raise_on_reject: bool = True,
@@ -174,5 +199,5 @@ def vet_mgpu_kernel(
   rejected = [(name, rep) for name, rep in reports.items() if rep["rejected"]]
   if raise_on_reject and rejected:
     msg = "\n".join(_format_error(rep, module_name=name) for name, rep in rejected)
-    raise PtxPerfError(rejected[0][1], msg)
+    raise PtxPerfError(rejected[0][1], msg, reports=reports)
   return reports

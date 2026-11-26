@@ -90,16 +90,60 @@ fn main() -> ExitCode {
 
   let mut i = 0;
   while let Some((flag, inline_val)) = split_flag_value(&args, &mut i) {
+    let reject_val = |flag: &str, v: Option<&str>| -> Result<(), ExitCode> {
+      if let Some(val) = v {
+        eprintln!("error: flag '{flag}' does not take a value (got '={val}')");
+        return Err(ExitCode::from(2));
+      }
+      Ok(())
+    };
+    let parse_id_list = |flag: &str, val: &str| -> Result<Vec<String>, ExitCode> {
+      let ids: Vec<String> =
+        val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string).collect();
+      if ids.is_empty() {
+        eprintln!("error: {flag} requires at least one non-empty rule ID");
+        return Err(ExitCode::from(2));
+      }
+      Ok(ids)
+    };
     match flag {
       "-h" | "--help" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
         print_usage();
         return ExitCode::SUCCESS;
       }
-      "--list-rules" => list_rules = true,
-      "--json" => json_out = true,
-      "--deny-warnings" => deny_warnings = true,
-      "--no-color" => no_color = true,
-      "--check-funcs" => opts.check_device_funcs = true,
+      "--list-rules" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
+        list_rules = true;
+      }
+      "--json" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
+        json_out = true;
+      }
+      "--deny-warnings" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
+        deny_warnings = true;
+      }
+      "--no-color" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
+        no_color = true;
+      }
+      "--check-funcs" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
+        opts.check_device_funcs = true;
+      }
       "--arch" => {
         let val = match take_value(&args, &mut i, inline_val, "--arch") {
           Ok(v) => v,
@@ -151,21 +195,30 @@ fn main() -> ExitCode {
           Ok(v) => v,
           Err(code) => return code,
         };
-        cli_allow.extend(val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
+        match parse_id_list("--allow", val) {
+          Ok(ids) => cli_allow.extend(ids),
+          Err(code) => return code,
+        }
       }
       "--enable" => {
         let val = match take_value(&args, &mut i, inline_val, "--enable") {
           Ok(v) => v,
           Err(code) => return code,
         };
-        cli_enable.extend(val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
+        match parse_id_list("--enable", val) {
+          Ok(ids) => cli_enable.extend(ids),
+          Err(code) => return code,
+        }
       }
       "--only" => {
         let val = match take_value(&args, &mut i, inline_val, "--only") {
           Ok(v) => v,
           Err(code) => return code,
         };
-        cli_only.extend(val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string));
+        match parse_id_list("--only", val) {
+          Ok(ids) => cli_only.extend(ids),
+          Err(code) => return code,
+        }
       }
       other if other.starts_with('-') && other != "-" => {
         eprintln!("error: unknown option '{other}'");

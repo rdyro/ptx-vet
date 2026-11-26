@@ -972,17 +972,88 @@ $L__k:
 
   // Custom rule with operand_contains must NOT match opcode text, and MUST run under Profile::Memory.
   let loaded = parse_rule_file(
-    "[[rule]]\nid = \"no-zero-imm\"\nopcode = \"ld\"\noperand_contains = \"global\"\nwhy = \"w\"\n",
+    "[[rule]]\nid = \"no-zero-imm\"\nopcode = \"ld\"\noperand_contains = \"global\"\nwhy = \"w\"\n\n\
+     [[rule]]\nid = \"hit-rd0\"\nopcode = [\n  \"ld\",\n]\noperand_contains = \"%rd0\"\nwhy = \"w\"\n",
   )
   .unwrap();
   let mut mem_opts = VetOptions { profile: Profile::Memory, ..Default::default() };
   mem_opts.apply_rule_file(loaded);
   let ptx = ".version 8.5\n.target sm_90a\n.address_size 64\n.visible .entry k(.param .u64 p) .maxntid 128,1,1 {\n.reg .b32 %r<4>;\n.reg .b64 %rd<2>;\nld.global.v4.b32 {%r0,%r1,%r2,%r3}, [%rd0];\nret;\n}\n";
-  assert!(vet_ptx(ptx, &mem_opts).unwrap().findings.is_empty());
+  let mem_ids = rule_ids(ptx, &mem_opts);
+  assert!(!mem_ids.iter().any(|(id, _)| id == "no-zero-imm"));
+  assert!(mem_ids.iter().any(|(id, _)| id == "hit-rd0"));
+
+  // Reject empty array elements, min_count without instruction filters, and verify require_accelerated.
+  assert!(parse_rule_file("[[rule]]\nid = \"a\"\nopcode = [\"ld\", , \"st\"]\nwhy = \"w\"\n").is_err());
+  assert!(parse_rule_file("[[rule]]\nid = \"a\"\nmin_live_regs = 10\nmin_count = 2\nwhy = \"w\"\n").is_err());
+
+  let acc_rule = parse_rule_file(
+    "[[rule]]\nid = \"acc-only\"\ngen = [\"blackwell-dc\"]\nrequire_accelerated = true\nopcode = \"mma\"\nwhy = \"w\"\n",
+  )
+  .unwrap();
+  let mma_only = ".version 9.1\n.target sm_100\n.address_size 64\n.visible .entry k(.param .u64 p) .maxntid 128,1,1 {\n.reg .b32 %r<16>;\nmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r0,%r1,%r2,%r3}, {%r4,%r5,%r6,%r7}, {%r8,%r9}, {%r0,%r1,%r2,%r3};\nret;\n}\n";
+  let mut sm100_opts = VetOptions::default();
+  sm100_opts.apply_rule_file(acc_rule.clone());
+  assert!(!rule_ids(mma_only, &sm100_opts).iter().any(|(id, _)| id == "acc-only"));
+  let mut sm100a_opts = VetOptions { arch_override: Arch::parse("sm_100a"), ..Default::default() };
+  sm100a_opts.apply_rule_file(acc_rule);
+  assert!(rule_ids(mma_only, &sm100a_opts).iter().any(|(id, _)| id == "acc-only"));
 
   // Case-insensitive Arch parsing + consumer Blackwell cluster capability check.
   assert_eq!(Arch::parse("SM_100F"), Some(Arch { sm: 100, suffix: Some('f') }));
   assert_eq!(Arch::parse("sm_87").unwrap().max_smem_bytes(), 164 * 1024);
   assert!(!Arch::parse("sm_120a").unwrap().has_cluster());
   assert!(Arch::parse("sm_100a").unwrap().has_cluster());
+}
+
+#[test]
+fn reaching_defs_liveness_dim_exprs_div_full_ftz_and_tcgen05_bar_match() {
+  // Single-def predicated SSA loads must not leak live to entry; [1024 / 4] and [1 << 10] fold cleanly.
+  let ptx = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry pred_ssa(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<12>;
+  .reg .f32 %f<4>;
+  .reg .b64 %rd<4>;
+  .shared .b8 a[1024 / 4], b[1 << 10];
+  mov.u64 %rd1, generic(a)+16;
+  @%p0 ld.global.v4.b32 {%r0, %r1, %r2, %r3}, [%rd1];
+  st.global.v4.b32 [%rd2], {%r0, %r1, %r2, %r3};
+  mov.u32 %r8, 0;
+$L__k:
+  div.full.ftz.f32 %f1, %f2, %f3;
+  add.s32 %r8, %r8, 1;
+  setp.lt.s32 %p1, %r8, 16;
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  let m = parse_ptx(ptx).unwrap();
+  let k = &m.kernels[0];
+  assert_eq!(k.shared_bytes, 256 + 1024);
+  assert!(k.max_live_32bit_regs <= 10, "predicated single-def SSA leaked: {}", k.max_live_32bit_regs);
+  let rep = vet_ptx(ptx, &VetOptions::default()).unwrap();
+  assert!(rep.findings.is_empty(), "div.full.ftz.f32 should pass cleanly: {:?}", rep.findings);
+
+  // tcgen05.commit on [%r10] with mbarrier.try_wait ONLY on [%r7] must trigger tcgen05-sync-hazard!
+  let mismatch = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry bad_bar(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<16>;
+  .reg .b64 %rd<4>;
+  tcgen05.mma.cta_group::1.kind::f16 [%r2], %rd1, %rd2, %r3, %p1;
+  tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];
+$L__w:
+  mbarrier.try_wait.parity.shared.b64 %p1, [%r7], %r8, %r9;
+  @!%p1 bra $L__w;
+  ret;
+}
+"#;
+  assert!(has_rule(mismatch, "tcgen05-sync-hazard"));
 }
