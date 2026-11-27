@@ -63,8 +63,9 @@ def find_binary(build_if_missing: bool = False) -> pathlib.Path:
       raise FileNotFoundError(f"PTX_VET_BIN points to missing file: {env_bin}")
     return p
   cfg_dir = _cargo_config_target_dir()
+  env_td = [pathlib.Path(d).expanduser(), _resolve_repo_path(d)] if (d := os.environ.get("CARGO_TARGET_DIR")) else []
   target_dirs = [
-    *([pathlib.Path(d).expanduser()] if (d := os.environ.get("CARGO_TARGET_DIR")) else []),
+    *env_td,
     *([cfg_dir] if cfg_dir is not None else []),
     pathlib.Path.home() / ".cache" / "cargo-target" / "ptx-vet",
     _REPO_ROOT / "target",

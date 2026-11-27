@@ -552,6 +552,11 @@ impl Rule for SerializingAtomicsRule {
       } else {
         Severity::Reject
       };
+      let first = if sev == Severity::Reject {
+        bad.iter().copied().find(|i| !is_outer_scheduler(i)).unwrap_or(first)
+      } else {
+        first
+      };
       return vec![Finding {
         rule_id: self.id().into(),
         severity: sev,

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
-use crate::ir::{DataType, GpuGen, Instruction, KernelIr, StateSpace};
+use crate::ir::{BasicBlock, DataType, GpuGen, Instruction, KernelIr, StateSpace};
 use crate::rules::pipeline::{has_nested_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop};
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
@@ -239,10 +239,11 @@ impl Rule for F32FmaLoopMissedTcRule {
       if is_mbarrier_spin_loop(kernel, lp) {
         continue;
       }
-      // Pass 1: collect all FMA destinations and propagate across `mov` aliases (handles rotated blocks and phi-movs).
+      // Pass 1: collect all FMA destinations and propagate across `mov` aliases (handles rotated blocks and phi-movs),
+      // and detect narrow FP16/BF16/FP8 unpack converts so packed 128-bit loads count actual unpacked element lanes.
       let mut fma_defs: HashSet<&str> = HashSet::new();
       let mut loop_insts: Vec<&Instruction<'_>> = Vec::new();
-      let mut any_packed_16 = false;
+      let mut min_elem_bits = 32u32;
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
@@ -250,9 +251,24 @@ impl Rule for F32FmaLoopMissedTcRule {
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           loop_insts.push(inst);
           if let Some((_, packed16)) = is_reg_reg_fp_fma(inst) {
-            any_packed_16 |= packed16;
+            if packed16 {
+              min_elem_bits = min_elem_bits.min(16);
+            }
             for d in inst.dst_regs() {
               fma_defs.insert(d);
+            }
+          } else if inst.opcode == "cvt" {
+            if inst.modifiers.iter().any(|m| {
+              let l = m.to_ascii_lowercase();
+              l.starts_with("e4m3") || l.starts_with("e5m2")
+            }) {
+              min_elem_bits = min_elem_bits.min(8);
+            } else if inst.has_exact_mod("bf16")
+              || inst.has_exact_mod("f16")
+              || inst.has_exact_mod("bf16x2")
+              || inst.has_exact_mod("f16x2")
+            {
+              min_elem_bits = min_elem_bits.min(16);
             }
           }
         }
@@ -290,7 +306,7 @@ impl Rule for F32FmaLoopMissedTcRule {
             accum_fmas += weight;
           }
         } else if inst.opcode == "ld" && matches!(inst.state_space, StateSpace::Global | StateSpace::Shared) {
-          let elem_bits = if any_packed_16 { 16u32 } else { 32u32 };
+          let elem_bits = inst.dtype.map_or(min_elem_bits, |d| d.bit_width().clamp(8, min_elem_bits));
           load_lanes += inst.transfer_bits().div_ceil(elem_bits) as usize;
         } else if inst.is_tma_gmem_to_smem() || inst.is_cp_async() {
           has_async_load = true;
@@ -407,11 +423,9 @@ impl Rule for WgmmaSyncHazardRule {
     }
 
     // CFG forward dataflow check 2: track whether an uncommitted MMA or an in-flight committed group
-    // can reach a kernel exit (`ret`/`exit` or no successors) without `commit_group` + `wait_group 0`.
+    // can reach a kernel exit (`ret`/`exit` or no successors, excluding `trap`) without `commit_group` + `wait_group 0`.
     let nb = kernel.blocks.len();
-    let mut uncommitted_in = vec![false; nb];
     let mut uncommitted_out = vec![false; nb];
-    let mut inflight_in = vec![false; nb];
     let mut inflight_out = vec![false; nb];
     let mut changed = true;
     let mut iters = 0usize;
@@ -437,29 +451,17 @@ impl Rule for WgmmaSyncHazardRule {
             inf = false;
           }
         }
-        if unc != uncommitted_out[b.id]
-          || inf != inflight_out[b.id]
-          || uncommitted_in[b.id] != b.preds.iter().any(|&p| uncommitted_out[p])
-          || inflight_in[b.id] != b.preds.iter().any(|&p| inflight_out[p])
-        {
-          uncommitted_in[b.id] = b.preds.iter().any(|&p| uncommitted_out[p]);
-          inflight_in[b.id] = b.preds.iter().any(|&p| inflight_out[p]);
+        if unc != uncommitted_out[b.id] || inf != inflight_out[b.id] {
           uncommitted_out[b.id] = unc;
           inflight_out[b.id] = inf;
           changed = true;
         }
       }
     }
-    let undrained_exit = kernel.blocks.iter().any(|b| {
-      let is_exit = b.succs.is_empty()
-        || b
-          .inst_range
-          .end
-          .checked_sub(1)
-          .filter(|&i| i >= b.inst_range.start)
-          .is_some_and(|i| matches!(kernel.instructions[i].opcode, "ret" | "exit"));
-      is_exit && (uncommitted_out[b.id] || inflight_out[b.id])
-    });
+    let undrained_exit = kernel
+      .blocks
+      .iter()
+      .any(|b| is_exit_block(kernel, b) && (uncommitted_out[b.id] || inflight_out[b.id]));
 
     if unfenced_mma.is_some() || undrained_exit {
       let offender = unfenced_mma.unwrap_or(first_mma);
@@ -640,16 +642,7 @@ impl Rule for Tcgen05SyncHazardRule {
         .instructions
         .iter()
         .any(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_exact_mod("wait::ld"));
-      let ld_missing_wait = !has_wait_ld
-        || reaches_inst_without(
-          kernel,
-          |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("ld"),
-          |i| {
-            matches!(i.opcode, "tcgen05" | "tcgen06")
-              && (i.has_exact_mod("wait::ld") || i.has_exact_mod("wait::st"))
-          },
-          |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_exact_mod("fence::before_thread_sync"),
-        );
+      let ld_missing_wait = !has_wait_ld || tmem_ld_reaches_release_unwaited(kernel);
       if ld_missing_wait {
         return vec![Finding {
           rule_id: self.id().into(),
@@ -742,9 +735,80 @@ where
   true
 }
 
-/// Forward CFG may-dataflow: returns `pending_out[bid]` = whether a `gen_fn` instruction can reach
-/// the end of block `bid` without passing through `kill_fn`.
-fn forward_pending_out<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: &G, kill_fn: &K) -> Vec<bool>
+/// True if `b` is a normal kernel exit (ends in `ret`/`exit`, or has no successors and is not a `trap`).
+fn is_exit_block(kernel: &KernelIr<'_>, b: &BasicBlock<'_>) -> bool {
+  let last_op = b
+    .inst_range
+    .end
+    .checked_sub(1)
+    .filter(|&i| i >= b.inst_range.start)
+    .map(|i| kernel.instructions[i].opcode);
+  match last_op {
+    Some("ret" | "exit") => true,
+    Some("trap") => false,
+    _ => b.succs.is_empty(),
+  }
+}
+
+/// Forward may-dataflow for `tcgen05.ld` -> `tcgen05.fence::before_thread_sync`:
+/// `wait::ld` always satisfies pending loads; `wait::st` only satisfies an in-place read-modify-write
+/// sequence (`ld -> st -> wait::st`) and never satisfies a bare `ld -> wait::st` with no intervening store.
+fn tmem_ld_reaches_release_unwaited(kernel: &KernelIr<'_>) -> bool {
+  let nb = kernel.blocks.len();
+  // Two-bit may-state per block exit: bit 0 = unwaited ld (no st yet), bit 1 = unwaited ld followed by st.
+  let mut state_out = vec![0u8; nb];
+  let step = |mut s: u8, inst: &Instruction<'_>| -> u8 {
+    if !matches!(inst.opcode, "tcgen05" | "tcgen06") {
+      return s;
+    }
+    if inst.has_mod("ld") {
+      s |= 1;
+    } else if inst.has_mod("st") {
+      if s & 1 != 0 {
+        s = (s & !1) | 2;
+      }
+    } else if inst.has_exact_mod("wait::ld") {
+      s = 0;
+    } else if inst.has_exact_mod("wait::st") {
+      s &= !2;
+    }
+    s
+  };
+  let mut changed = true;
+  let mut iters = 0usize;
+  let max_iters = nb.saturating_mul(4).max(32);
+  while changed && iters < max_iters {
+    changed = false;
+    iters += 1;
+    for b in &kernel.blocks {
+      let mut s = b.preds.iter().fold(0u8, |acc, &p| acc | state_out[p]);
+      for inst in &kernel.instructions[b.inst_range.clone()] {
+        s = step(s, inst);
+      }
+      if s != state_out[b.id] {
+        state_out[b.id] = s;
+        changed = true;
+      }
+    }
+  }
+  for b in &kernel.blocks {
+    let mut s = b.preds.iter().fold(0u8, |acc, &p| acc | state_out[p]);
+    for inst in &kernel.instructions[b.inst_range.clone()] {
+      if s != 0
+        && matches!(inst.opcode, "tcgen05" | "tcgen06")
+        && inst.has_exact_mod("fence::before_thread_sync")
+      {
+        return true;
+      }
+      s = step(s, inst);
+    }
+  }
+  false
+}
+
+/// Forward CFG reachability: true if some `gen_fn` instruction can reach a normal kernel exit block
+/// without passing through a `kill_fn` instruction along that path.
+fn reaches_exit_without<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K) -> bool
 where
   G: Fn(&Instruction<'a>) -> bool,
   K: Fn(&Instruction<'a>) -> bool,
@@ -772,51 +836,7 @@ where
       }
     }
   }
-  pending_out
-}
-
-/// True if some `gen_fn` instruction can reach a `sink_fn` instruction without passing through `kill_fn`.
-fn reaches_inst_without<'a, G, K, S>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K, sink_fn: S) -> bool
-where
-  G: Fn(&Instruction<'a>) -> bool,
-  K: Fn(&Instruction<'a>) -> bool,
-  S: Fn(&Instruction<'a>) -> bool,
-{
-  let pending_out = forward_pending_out(kernel, &gen_fn, &kill_fn);
-  for b in &kernel.blocks {
-    let mut pend = b.preds.iter().any(|&p| pending_out[p]);
-    for inst in &kernel.instructions[b.inst_range.clone()] {
-      if pend && sink_fn(inst) {
-        return true;
-      }
-      if gen_fn(inst) {
-        pend = true;
-      } else if kill_fn(inst) {
-        pend = false;
-      }
-    }
-  }
-  false
-}
-
-/// Forward CFG reachability: true if some `gen_fn` instruction can reach a kernel exit block
-/// without passing through a `kill_fn` instruction along that path.
-fn reaches_exit_without<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K) -> bool
-where
-  G: Fn(&Instruction<'a>) -> bool,
-  K: Fn(&Instruction<'a>) -> bool,
-{
-  let pending_out = forward_pending_out(kernel, &gen_fn, &kill_fn);
-  kernel.blocks.iter().any(|b| {
-    let is_exit = b.succs.is_empty()
-      || b
-        .inst_range
-        .end
-        .checked_sub(1)
-        .filter(|&i| i >= b.inst_range.start)
-        .is_some_and(|i| matches!(kernel.instructions[i].opcode, "ret" | "exit"));
-    is_exit && pending_out[b.id]
-  })
+  kernel.blocks.iter().any(|b| is_exit_block(kernel, b) && pending_out[b.id])
 }
 
 pub struct LegacyMmaOnHopperPlusRule;

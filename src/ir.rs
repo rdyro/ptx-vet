@@ -99,10 +99,6 @@ impl Arch {
     self.sm >= 80
   }
 
-  pub fn has_ldmatrix(self) -> bool {
-    self.sm >= 75
-  }
-
   pub fn has_stmatrix(self) -> bool {
     self.sm >= 90
   }
@@ -125,14 +121,6 @@ impl Arch {
 
   pub fn has_tcgen05(self) -> bool {
     matches!(self.gen(), GpuGen::BlackwellDc | GpuGen::Rubin) && self.is_accelerated()
-  }
-
-  pub fn has_tmem(self) -> bool {
-    matches!(self.gen(), GpuGen::BlackwellDc | GpuGen::Rubin) && self.is_accelerated()
-  }
-
-  pub fn has_f32x2(self) -> bool {
-    self.sm >= 100
   }
 
   pub fn max_smem_bytes(self) -> u64 {

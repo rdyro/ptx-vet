@@ -81,9 +81,9 @@ impl Rule for RegisterPressureCliffRule {
       }
     }
 
-    // Validate `setmaxnreg.inc` immediate limits (PTX ISA requires a multiple of 8 in 24..=256).
+    // Validate `setmaxnreg.inc` / `setmaxnreg.dec` immediate limits (PTX ISA: multiple of 8 in 24..=256).
     for inst in &kernel.instructions {
-      if inst.opcode == "setmaxnreg" && inst.has_mod("inc") {
+      if inst.opcode == "setmaxnreg" && (inst.has_mod("inc") || inst.has_mod("dec")) {
         if let Some(n) = inst.operands.first().and_then(|o| o.as_i64()) {
           if !(24..=256).contains(&n) || n % 8 != 0 {
             return vec![Finding {
@@ -95,7 +95,7 @@ impl Rule for RegisterPressureCliffRule {
               instruction: inst.format_short(),
               count: 1,
               why_slow: format!(
-                "setmaxnreg.inc {} violates PTX hardware bounds (must be a multiple of 8 in 24..=256).",
+                "setmaxnreg {} violates PTX hardware bounds (must be a multiple of 8 in 24..=256).",
                 n
               ),
               mgpu_fix: "Pass a valid multiple-of-8 register budget in 24..=256 to plgpu.set_max_registers.".into(),

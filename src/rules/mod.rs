@@ -83,15 +83,6 @@ impl Profile {
     }
   }
 
-  pub fn as_str(self) -> &'static str {
-    match self {
-      Self::Default => "default",
-      Self::Scientific => "scientific",
-      Self::Memory => "memory",
-      Self::Strict => "strict",
-    }
-  }
-
   pub fn includes(self, tier: RuleTier, is_memory_or_pipeline: bool) -> bool {
     match self {
       Self::Default => matches!(tier, RuleTier::Core | RuleTier::Ml),

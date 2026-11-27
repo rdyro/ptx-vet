@@ -159,7 +159,7 @@ impl Rule for CustomRuleSpec {
   }
 
   fn min_sm(&self) -> u32 {
-    self.min_sm.unwrap_or(0)
+    self.effective_min_sm()
   }
 
   fn is_memory_or_pipeline(&self) -> bool {

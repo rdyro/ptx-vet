@@ -28,8 +28,13 @@ impl Rule for AccidentalFp64Rule {
       })
       .collect();
 
-    if let Some(first) = fp64_ops.first() {
+    if let Some(&fallback) = fp64_ops.first() {
       let only_prologue_cvt = fp64_ops.iter().all(|i| i.opcode == "cvt" && i.loop_depth == 0);
+      let first = if only_prologue_cvt {
+        fallback
+      } else {
+        fp64_ops.iter().copied().find(|i| !(i.opcode == "cvt" && i.loop_depth == 0)).unwrap_or(fallback)
+      };
       return vec![Finding {
         rule_id: self.id().into(),
         severity: if only_prologue_cvt { Severity::Warn } else { Severity::Reject },
@@ -70,8 +75,13 @@ impl Rule for IntDivRemInLoopRule {
       })
       .collect();
 
-    if let Some(first) = bad.first() {
+    if let Some(&fallback) = bad.first() {
       let all_outer = bad.iter().all(|i| is_in_outer_loop_only(kernel, i));
+      let first = if all_outer {
+        fallback
+      } else {
+        bad.iter().copied().find(|i| !is_in_outer_loop_only(kernel, i)).unwrap_or(fallback)
+      };
       return vec![Finding {
         rule_id: self.id().into(),
         severity: if all_outer { Severity::Warn } else { Severity::Reject },
@@ -117,8 +127,13 @@ impl Rule for UnapproxFp32InLoopRule {
       })
       .collect();
 
-    if let Some(first) = exact.first() {
+    if let Some(&fallback) = exact.first() {
       let all_outer = exact.iter().all(|i| is_in_outer_loop_only(kernel, i));
+      let first = if all_outer {
+        fallback
+      } else {
+        exact.iter().copied().find(|i| !is_in_outer_loop_only(kernel, i)).unwrap_or(fallback)
+      };
       return vec![Finding {
         rule_id: self.id().into(),
         severity: if all_outer { Severity::Warn } else { Severity::Reject },

@@ -1469,3 +1469,171 @@ $L__w:
 "#;
   assert!(has_rule(bad_release_ld, "tcgen05-sync-hazard"));
 }
+
+#[test]
+fn code_rigor_r1_regressions_tcgen05_wait_st_rmsnorm_bf16_spin_tma_setmaxnreg_dec_and_trap() {
+  // 1. Bare tcgen05.ld -> tcgen05.wait::st (no tcgen05.st) -> fence::before_thread_sync must still reject,
+  //    whereas read-modify-write tcgen05.ld -> tcgen05.st -> tcgen05.wait::st -> fence::before_thread_sync passes.
+  let bare_wait_st = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry bare_ld_wait_st(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .b32 %r<12>;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r2];
+  tcgen05.wait::ld.sync.aligned;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r8, %r9, %r10, %r11}, [%r2];
+  tcgen05.wait::st.sync.aligned;
+  tcgen05.fence::before_thread_sync;
+  ret;
+}
+"#;
+  assert!(has_rule(bare_wait_st, "tcgen05-sync-hazard"));
+
+  let rmw_tmem = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry rmw_tmem_ok(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .b32 %r<12>;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r2];
+  tcgen05.wait::ld.sync.aligned;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r8, %r9, %r10, %r11}, [%r2];
+  tcgen05.st.sync.aligned.32x32b.x4.b32 [%r2], {%r8, %r9, %r10, %r11};
+  tcgen05.wait::st.sync.aligned;
+  tcgen05.fence::before_thread_sync;
+  ret;
+}
+"#;
+  assert!(vet_ptx(rmw_tmem, &VetOptions::default()).unwrap().findings.is_empty());
+
+  // 2. 1D BF16 RMSNorm (ld.global.v4.b32 -> cvt.f32.bf16 -> 8x fma.rn.f32 = 1 FMA/elem) must pass cleanly.
+  let bf16_rmsnorm = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry rmsnorm_bf16(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b16 %rs<10>;
+  .reg .b32 %r<8>;
+  .reg .f32 %f<12>;
+  .reg .b64 %rd<4>;
+$L__loop:
+  ld.global.v4.b32 {%r1, %r2, %r3, %r4}, [%rd1];
+  cvt.f32.bf16 %f1, %rs1;
+  cvt.f32.bf16 %f2, %rs2;
+  fma.rn.f32 %f0, %f1, %f1, %f0;
+  fma.rn.f32 %f0, %f2, %f2, %f0;
+  fma.rn.f32 %f0, %f3, %f3, %f0;
+  fma.rn.f32 %f0, %f4, %f4, %f0;
+  fma.rn.f32 %f0, %f5, %f5, %f0;
+  fma.rn.f32 %f0, %f6, %f6, %f0;
+  fma.rn.f32 %f0, %f7, %f7, %f0;
+  fma.rn.f32 %f0, %f8, %f8, %f0;
+  @%p1 bra $L__loop;
+  ret;
+}
+"#;
+  assert!(
+    vet_ptx(bf16_rmsnorm, &VetOptions::default()).unwrap().findings.is_empty(),
+    "1D BF16 RMSNorm should not trigger f32-fma-loop-missed-tc"
+  );
+
+  // 3. Unpipelined TMA barrier redef and mov-alias work across the `$L__wait:` spin-loop block boundary.
+  let tma_redef_spin = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry tma_redef(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<10>;
+  .reg .b64 %rd<4>;
+$L__k:
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r1], [%rd1, {%r2, %r3}], [%r7];
+  add.u32 %r7, %r7, 8;
+$L__wait:
+  mbarrier.try_wait.parity.shared.b64 %p0, [%r7], %r8, %r9;
+  @!%p0 bra $L__wait;
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(!has_rule(tma_redef_spin, "unpipelined-tma-loop"));
+
+  let tma_mov_spin = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry tma_mov(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<11>;
+  .reg .b64 %rd<4>;
+$L__k:
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r1], [%rd1, {%r2, %r3}], [%r7];
+  mov.u32 %r10, %r7;
+$L__wait:
+  mbarrier.try_wait.parity.shared.b64 %p0, [%r10], %r8, %r9;
+  @!%p0 bra $L__wait;
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(has_rule(tma_mov_spin, "unpipelined-tma-loop"));
+
+  // 4. Invalid setmaxnreg.dec (16 < 24) is rejected.
+  let bad_dec = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry bad_setreg_dec(.param .u64 p) .reqntid 256, 1, 1 {
+  setmaxnreg.dec.sync.aligned.u32 16;
+  ret;
+}
+"#;
+  assert!(has_rule(bad_dec, "register-pressure-cliff"));
+
+  // 5. Escalating rules report the Reject-causing instruction line, not an earlier Warn-only prologue/outer op.
+  let fp64_mixed = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry fp64_line(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .f32 %f<4>;
+  .reg .f64 %fd<4>;
+  cvt.f64.f32 %fd0, %f0;
+$L__lp:
+  mul.f64 %fd1, %fd0, %fd0;
+  @%p1 bra $L__lp;
+  ret;
+}
+"#;
+  let rep_fp64 = vet_ptx(fp64_mixed, &VetOptions::default()).unwrap();
+  assert_eq!(rep_fp64.findings.len(), 1);
+  assert_eq!(rep_fp64.findings[0].severity, Severity::Reject);
+  assert!(rep_fp64.findings[0].instruction.starts_with("mul.f64"));
+
+  // 6. Assertion `trap` branch inside a WGMMA kernel does not cause false undrained-exit wgmma-sync-hazard.
+  let wgmma_trap = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry wgmma_with_trap(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .f32 %f<4>;
+  .reg .b64 %rd<4>;
+  wgmma.fence.sync.aligned;
+  wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 {%f0, %f1}, %rd0, %rd1, 1, 1, 1, 0, 0;
+  @%p2 bra $L__trap;
+  wgmma.commit_group.sync.aligned;
+  wgmma.wait_group.sync.aligned 0;
+  ret;
+$L__trap:
+  trap;
+}
+"#;
+  assert!(
+    vet_ptx(wgmma_trap, &VetOptions::default()).unwrap().findings.is_empty(),
+    "assertion trap branch must not trigger wgmma-sync-hazard"
+  );
+}

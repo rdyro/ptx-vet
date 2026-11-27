@@ -123,7 +123,7 @@ impl Rule for UnpipelinedAsyncWaitRule {
             has_own_tma_store = true;
           } else if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
             has_own_wgmma = true;
-          } else if matches!(inst.opcode, "ex2" | "rcp" | "shfl") {
+          } else if inst.opcode == "ex2" {
             has_softmax_ops = true;
           }
 
@@ -179,12 +179,13 @@ impl Rule for UnpipelinedAsyncWaitRule {
       }
     }
 
-    if let Some(&(first, _)) = hits.first() {
+    if !hits.is_empty() {
       let sev = if hits.iter().any(|&(_, s)| s == Severity::Reject) {
         Severity::Reject
       } else {
         Severity::Warn
       };
+      let first = hits.iter().find(|&&(_, s)| s == sev).map_or(hits[0].0, |&(i, _)| i);
       return vec![Finding {
         rule_id: self.id().into(),
         severity: sev,
@@ -286,18 +287,23 @@ impl Rule for UnpipelinedTmaLoopRule {
             continue;
           }
           // If the same barrier register is explicitly overwritten with a different value between
-          // TMA and try_wait in the same block, it refers to a different pipeline slot.
-          if w.block_id == tma.block_id && !tma_bar_regs.is_empty() {
-            let redefined = (tma_idx + 1..w_idx).any(|k| {
-              let mid = &kernel.instructions[k];
-              mid.opcode != "mov" && mid.dst_regs().iter().any(|d| tma_bar_regs.contains(d))
-            });
-            if redefined {
-              continue;
+          // TMA and try_wait (same block or directly into a `$L__wait:` spin-wait block), it refers
+          // to a different pipeline slot.
+          if !tma_bar_regs.is_empty() {
+            if let Some(ranges) = intervening_inst_ranges(kernel, tma_idx, w_idx) {
+              let redefined = ranges.iter().any(|r| {
+                r.clone().any(|k| {
+                  let mid = &kernel.instructions[k];
+                  mid.opcode != "mov" && mid.dst_regs().iter().any(|d| tma_bar_regs.contains(d))
+                })
+              });
+              if redefined {
+                continue;
+              }
             }
           }
           let bar_matches = match (tma_bar.as_deref(), w.barrier_operand_key().as_deref()) {
-            (Some(a), Some(b)) => a == b || same_block_mov_alias(kernel, tma_idx, w_idx, a, b),
+            (Some(a), Some(b)) => a == b || intervening_mov_alias(kernel, tma_idx, w_idx, a, b),
             _ => true,
           };
           if bar_matches {
@@ -331,17 +337,16 @@ fn has_unawaited_prologue_tma(kernel: &KernelIr<'_>, pre_blocks: &BTreeSet<usize
         continue;
       }
       let tma_bar = inst.barrier_operand_key();
-      // Check later instructions in the same block.
-      let awaited_same = (idx + 1..range.end).any(|k| {
-        let w = &kernel.instructions[k];
+      let is_matching_wait = |w: &Instruction<'_>| {
         w.opcode == "mbarrier"
           && (w.has_mod("try_wait") || w.has_mod("test_wait"))
           && match (tma_bar.as_deref(), w.barrier_operand_key().as_deref()) {
             (Some(a), Some(b)) => a == b,
             _ => false,
           }
-      });
-      if awaited_same {
+      };
+      // Check later instructions in the same block.
+      if (idx + 1..range.end).any(|k| is_matching_wait(&kernel.instructions[k])) {
         continue;
       }
       // Check blocks reachable from `bid` within `pre_blocks`.
@@ -354,19 +359,8 @@ fn has_unawaited_prologue_tma(kernel: &KernelIr<'_>, pre_blocks: &BTreeSet<usize
       }
       let mut awaited_later = false;
       while let Some(u) = queue.pop_front() {
-        for w in &kernel.instructions[kernel.blocks[u].inst_range.clone()] {
-          if w.opcode == "mbarrier"
-            && (w.has_mod("try_wait") || w.has_mod("test_wait"))
-            && match (tma_bar.as_deref(), w.barrier_operand_key().as_deref()) {
-              (Some(a), Some(b)) => a == b,
-              _ => false,
-            }
-          {
-            awaited_later = true;
-            break;
-          }
-        }
-        if awaited_later {
+        if kernel.instructions[kernel.blocks[u].inst_range.clone()].iter().any(&is_matching_wait) {
+          awaited_later = true;
           break;
         }
         for &s in &kernel.blocks[u].succs {
@@ -383,11 +377,29 @@ fn has_unawaited_prologue_tma(kernel: &KernelIr<'_>, pre_blocks: &BTreeSet<usize
   false
 }
 
-/// True if `b` is `[%dst]` where a `mov %dst, %src` between `tma_idx` and `w_idx` copies from `a`'s `[%src]`.
-fn same_block_mov_alias(kernel: &KernelIr<'_>, tma_idx: usize, w_idx: usize, a: &str, b: &str) -> bool {
-  if kernel.instructions[tma_idx].block_id != kernel.instructions[w_idx].block_id {
-    return false;
+/// Instruction index ranges strictly between `tma_idx` and `w_idx` when they share a block
+/// or when `w`'s block (e.g. a `$L__wait:` spin-wait label) is entered directly from `tma`'s block.
+fn intervening_inst_ranges(
+  kernel: &KernelIr<'_>,
+  tma_idx: usize,
+  w_idx: usize,
+) -> Option<[std::ops::Range<usize>; 2]> {
+  let tb = kernel.instructions[tma_idx].block_id;
+  let wb = kernel.instructions[w_idx].block_id;
+  if tb == wb && w_idx > tma_idx {
+    Some([tma_idx + 1..w_idx, 0..0])
+  } else if kernel.blocks[tb].succs.contains(&wb) {
+    Some([tma_idx + 1..kernel.blocks[tb].inst_range.end, kernel.blocks[wb].inst_range.start..w_idx])
+  } else {
+    None
   }
+}
+
+/// True if `b` is `[%dst]` where `mov %dst, %src` between `tma_idx` and `w_idx` copies from `a`'s `[%src]`.
+fn intervening_mov_alias(kernel: &KernelIr<'_>, tma_idx: usize, w_idx: usize, a: &str, b: &str) -> bool {
+  let Some(ranges) = intervening_inst_ranges(kernel, tma_idx, w_idx) else {
+    return false;
+  };
   let Some(a_reg) = a.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
     return false;
   };
@@ -396,12 +408,14 @@ fn same_block_mov_alias(kernel: &KernelIr<'_>, tma_idx: usize, w_idx: usize, a: 
   };
   let mut aliases: BTreeSet<&str> = BTreeSet::new();
   aliases.insert(a_reg);
-  for k in tma_idx + 1..w_idx {
-    let inst = &kernel.instructions[k];
-    if inst.opcode == "mov" {
-      if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-        if src.regs().iter().any(|r| aliases.contains(r)) {
-          aliases.extend(dst.regs());
+  for range in ranges {
+    for k in range {
+      let inst = &kernel.instructions[k];
+      if inst.opcode == "mov" {
+        if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
+          if src.regs().iter().any(|r| aliases.contains(r)) {
+            aliases.extend(dst.regs());
+          }
         }
       }
     }

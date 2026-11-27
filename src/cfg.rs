@@ -65,32 +65,15 @@ impl<'a> RegDeclMap<'a> {
   }
 }
 
-fn resolve_scoped<'a, T: Copy>(
-  map: &HashMap<(usize, &'a str), T>,
+fn resolve_scoped<'a, 'm, T>(
+  map: &'m HashMap<(usize, &'a str), T>,
   scope_parents: &[Option<usize>],
   mut scope_id: usize,
   name: &'a str,
-) -> Option<T> {
+) -> Option<&'m T> {
   loop {
-    if let Some(&val) = map.get(&(scope_id, name)) {
+    if let Some(val) = map.get(&(scope_id, name)) {
       return Some(val);
-    }
-    match scope_parents.get(scope_id).copied().flatten() {
-      Some(parent) => scope_id = parent,
-      None => return None,
-    }
-  }
-}
-
-fn resolve_branch_list<'a, 'm>(
-  map: &'m HashMap<(usize, &'a str), Vec<&'a str>>,
-  scope_parents: &[Option<usize>],
-  mut scope_id: usize,
-  name: &'a str,
-) -> Option<&'m [&'a str]> {
-  loop {
-    if let Some(vals) = map.get(&(scope_id, name)) {
-      return Some(vals.as_slice());
     }
     match scope_parents.get(scope_id).copied().flatten() {
       Some(parent) => scope_id = parent,
@@ -178,13 +161,13 @@ pub(crate) fn build_cfg_and_loops<'a>(
         let inst = &instructions[li];
         let scope_id = inst_scopes[li];
         if let Some(target_lbl) = inst.branch_target() {
-          if let Some(target_id) = resolve_scoped(&label_to_block, scope_parents, scope_id, target_lbl) {
+          if let Some(&target_id) = resolve_scoped(&label_to_block, scope_parents, scope_id, target_lbl) {
             succs.push(target_id);
           }
         } else if let Some(list_lbl) = inst.brx_target_list() {
-          if let Some(targets) = resolve_branch_list(branch_targets, scope_parents, scope_id, list_lbl) {
+          if let Some(targets) = resolve_scoped(branch_targets, scope_parents, scope_id, list_lbl) {
             for &t in targets {
-              if let Some(target_id) = resolve_scoped(&label_to_block, scope_parents, scope_id, t) {
+              if let Some(&target_id) = resolve_scoped(&label_to_block, scope_parents, scope_id, t) {
                 if !succs.contains(&target_id) {
                   succs.push(target_id);
                 }

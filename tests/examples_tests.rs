@@ -59,9 +59,18 @@ fn failing_ptx_examples_reject_with_expected_rules() {
   for (file, expected) in cases {
     let report = vet_ptx(&example_ptx(file), &VetOptions::default()).unwrap();
     assert!(report.is_rejected(false), "expected {file} to be rejected");
-    let found: Vec<&str> = report.findings.iter().map(|f| f.rule_id.as_str()).collect();
+    let rejected: Vec<&str> = report
+      .findings
+      .iter()
+      .filter(|f| f.severity == Severity::Reject)
+      .map(|f| f.rule_id.as_str())
+      .collect();
     for rule in *expected {
-      assert!(found.contains(rule), "{file}: expected rule '{rule}', got {:?}", found);
+      assert!(
+        rejected.contains(rule),
+        "{file}: expected Reject rule '{rule}', got {:?}",
+        report.findings
+      );
     }
   }
 }
