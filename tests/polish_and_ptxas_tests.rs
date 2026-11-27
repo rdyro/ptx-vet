@@ -570,3 +570,50 @@ L_k:
     rep_ok.findings
   );
 }
+
+#[test]
+fn low_gqa_flashdecoding_shfl_ex2_loop_allowed_without_missed_tc_false_positive() {
+  let flash_dec = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry local_dec(.param .u64 pk, .param .u64 pv)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .b32 %r<16>;
+  .reg .b64 %rd<4>;
+  .reg .f32 %f<24>;
+  ld.param.u64 %rd0, [pk];
+  ld.param.u64 %rd1, [pv];
+  mov.u32 %r0, 0;
+L_tok:
+  ld.global.nc.v4.b32 {%r4,%r5,%r6,%r7}, [%rd0];
+  ld.global.nc.v4.b32 {%r8,%r9,%r10,%r11}, [%rd1];
+  shl.b32 %r12, %r4, 16; and.b32 %r13, %r4, 0xffff0000;
+  mov.b32 %f0, %r12; mov.b32 %f1, %r13;
+  fma.rn.f32 %f2, %f0, %f10, %f2; fma.rn.f32 %f2, %f1, %f11, %f2;
+  fma.rn.f32 %f3, %f0, %f12, %f3; fma.rn.f32 %f3, %f1, %f13, %f3;
+  fma.rn.f32 %f2, %f0, %f14, %f2; fma.rn.f32 %f2, %f1, %f15, %f2;
+  fma.rn.f32 %f3, %f0, %f16, %f3; fma.rn.f32 %f3, %f1, %f17, %f3;
+  fma.rn.f32 %f2, %f0, %f10, %f2; fma.rn.f32 %f2, %f1, %f11, %f2;
+  fma.rn.f32 %f3, %f0, %f12, %f3; fma.rn.f32 %f3, %f1, %f13, %f3;
+  fma.rn.f32 %f2, %f0, %f14, %f2; fma.rn.f32 %f2, %f1, %f15, %f2;
+  fma.rn.f32 %f3, %f0, %f16, %f3; fma.rn.f32 %f3, %f1, %f17, %f3;
+  fma.rn.f32 %f4, %f0, %f10, %f4; fma.rn.f32 %f5, %f1, %f11, %f5;
+  fma.rn.f32 %f6, %f0, %f12, %f6; fma.rn.f32 %f7, %f1, %f13, %f7;
+  shfl.sync.bfly.b32 %f8, %f2, 16, 31, -1; add.f32 %f2, %f2, %f8;
+  ex2.approx.ftz.f32 %f9, %f2;
+  add.u32 %r0, %r0, 4;
+  setp.lt.u32 %p0, %r0, 128;
+  @%p0 bra L_tok;
+  ret;
+}
+"#;
+  let rep = vet_ptx(flash_dec, &VetOptions::default()).unwrap();
+  assert!(
+    !rep.findings.iter().any(|f| f.rule_id == "f32-fma-loop-missed-tc"),
+    "low-GQA FlashDecoding shfl+ex2 loop must not false-trigger missed-tc: {:?}",
+    rep.findings
+  );
+}

@@ -433,6 +433,8 @@ impl Rule for F32FmaLoopMissedTcRule {
       let mut accum_fmas = 0usize;
       let mut load_lanes = 0usize;
       let mut has_async_load = false;
+      let mut has_warp_shfl = false;
+      let mut has_online_exp = false;
 
       for inst in &loop_insts {
         if let Some((weight, _)) = is_reg_reg_fp_fma(inst) {
@@ -454,7 +456,17 @@ impl Rule for F32FmaLoopMissedTcRule {
           load_lanes += inst.transfer_bits().div_ceil(elem_bits) as usize;
         } else if inst.is_tma_gmem_to_smem() || inst.is_cp_async() {
           has_async_load = true;
+        } else if inst.opcode == "shfl" {
+          has_warp_shfl = true;
+        } else if inst.opcode == "ex2" {
+          has_online_exp = true;
         }
+      }
+
+      // Skip low-GQA bs=1 online-softmax FlashDecoding loops (shfl dot-product + ex2 online softmax,
+      // <= 4 FMA/loaded-element, where m16n8k16 Tensor Cores would waste >=75% of M lanes).
+      if has_warp_shfl && has_online_exp && load_lanes > 0 && fma_ops <= load_lanes.saturating_mul(4) {
+        continue;
       }
 
       // Require actual reuse (> 1 FMA per loaded element) so 1D bandwidth-bound RMSNorm / LayerNorm /
