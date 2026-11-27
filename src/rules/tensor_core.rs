@@ -47,7 +47,6 @@ impl Rule for ScalarSmemForMmaRule {
         continue;
       }
       let mut lp_narrow: Vec<&Instruction<'_>> = Vec::new();
-      let mut lp_sub32: Vec<&Instruction<'_>> = Vec::new();
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
@@ -55,27 +54,12 @@ impl Rule for ScalarSmemForMmaRule {
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           if is_narrow_smem_ld(&inst) {
             lp_narrow.push(inst);
-            if inst.transfer_bits() <= 16 {
-              lp_sub32.push(inst);
-            }
           }
         }
       }
-      let hits = if uses_fast_feed {
-        if lp_sub32.len() >= 6 {
-          Some(lp_sub32)
-        } else if lp_narrow.len() >= 6 {
-          Some(lp_narrow)
-        } else {
-          None
-        }
-      } else if lp_narrow.len() >= 2 {
-        Some(lp_narrow)
-      } else {
-        None
-      };
-      if let Some(hits) = hits {
-        let first = hits[0];
+      let thresh = if uses_fast_feed { 6 } else { 2 };
+      if lp_narrow.len() >= thresh {
+        let first = lp_narrow[0];
         return vec![Finding {
           rule_id: self.id().into(),
           severity: Severity::Reject,
@@ -83,7 +67,7 @@ impl Rule for ScalarSmemForMmaRule {
           line: first.line,
           loop_depth: first.loop_depth,
           instruction: first.format_short(),
-          count: hits.len(),
+          count: lp_narrow.len(),
           why_slow: format!(
             "Tensor Core kernel issues narrow {}-bit ld.shared loads instead of warp-cooperative ldmatrix.sync.aligned, WGMMA SMEM descriptors, or ld.shared.v4.b32, burning 4x-8x LSU slots and inviting bank conflicts.",
             first.transfer_bits()
@@ -224,15 +208,16 @@ impl Rule for F32FmaLoopMissedTcRule {
       if !matches!(inst.opcode, "fma" | "mad") {
         return None;
       }
-      let (weight, is_packed_16) = match inst.dtype {
-        Some(DataType::F32 | DataType::F16 | DataType::Bf16) => (1, false),
+      let (weight, is_16bit) = match inst.dtype {
+        Some(DataType::F32) => (1, false),
+        Some(DataType::F16 | DataType::Bf16) => (1, true),
         Some(DataType::F32x2) => (2, false),
         Some(DataType::F16x2 | DataType::Bf16x2) => (2, true),
         _ => return None,
       };
       let mul_a_is_reg = inst.operands.get(1).is_some_and(|o| !o.regs().is_empty());
       let mul_b_is_reg = inst.operands.get(2).is_some_and(|o| !o.regs().is_empty());
-      if mul_a_is_reg && mul_b_is_reg { Some((weight, is_packed_16)) } else { None }
+      if mul_a_is_reg && mul_b_is_reg { Some((weight, is_16bit)) } else { None }
     };
 
     for lp in &kernel.loops {
@@ -422,46 +407,24 @@ impl Rule for WgmmaSyncHazardRule {
       }
     }
 
-    // CFG forward dataflow check 2: track whether an uncommitted MMA or an in-flight committed group
-    // can reach a kernel exit (`ret`/`exit` or no successors, excluding `trap`) without `commit_group` + `wait_group 0`.
-    let nb = kernel.blocks.len();
-    let mut uncommitted_out = vec![false; nb];
-    let mut inflight_out = vec![false; nb];
-    let mut changed = true;
-    let mut iters = 0usize;
-    let max_iters = nb.saturating_mul(4).max(32);
-    while changed && iters < max_iters {
-      changed = false;
-      iters += 1;
-      for b in &kernel.blocks {
-        let mut unc = b.preds.iter().any(|&p| uncommitted_out[p]);
-        let mut inf = b.preds.iter().any(|&p| inflight_out[p]);
-        for inst in &kernel.instructions[b.inst_range.clone()] {
-          if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
-            unc = true;
-          } else if inst.opcode == "wgmma" && inst.has_mod("commit_group") {
-            if unc {
-              unc = false;
-              inf = true;
-            }
-          } else if inst.opcode == "wgmma"
-            && inst.has_mod("wait_group")
-            && inst.operands.first().and_then(|o| o.as_i64()) == Some(0)
-          {
-            inf = false;
-          }
+    // CFG forward dataflow check 2: bit 0 = uncommitted MMA, bit 1 = in-flight committed group.
+    let wgmma_out = forward_mask_dataflow(kernel, &|mut s, inst| {
+      if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
+        s |= 1;
+      } else if inst.opcode == "wgmma" && inst.has_mod("commit_group") {
+        if s & 1 != 0 {
+          s = (s & !1) | 2;
         }
-        if unc != uncommitted_out[b.id] || inf != inflight_out[b.id] {
-          uncommitted_out[b.id] = unc;
-          inflight_out[b.id] = inf;
-          changed = true;
-        }
+      } else if inst.opcode == "wgmma"
+        && inst.has_mod("wait_group")
+        && inst.operands.first().and_then(|o| o.as_i64()) == Some(0)
+      {
+        s &= !2;
       }
-    }
-    let undrained_exit = kernel
-      .blocks
-      .iter()
-      .any(|b| is_exit_block(kernel, b) && (uncommitted_out[b.id] || inflight_out[b.id]));
+      s
+    });
+    let undrained_exit =
+      kernel.blocks.iter().any(|b| is_exit_block(kernel, b) && wgmma_out[b.id] != 0);
 
     if unfenced_mma.is_some() || undrained_exit {
       let offender = unfenced_mma.unwrap_or(first_mma);
@@ -642,7 +605,8 @@ impl Rule for Tcgen05SyncHazardRule {
         .instructions
         .iter()
         .any(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_exact_mod("wait::ld"));
-      let ld_missing_wait = !has_wait_ld || tmem_ld_reaches_release_unwaited(kernel);
+      let (reaches_unwaited, saw_rmw_sync) = tmem_ld_release_status(kernel);
+      let ld_missing_wait = (!has_wait_ld && !saw_rmw_sync) || reaches_unwaited;
       if ld_missing_wait {
         return vec![Finding {
           rule_id: self.id().into(),
@@ -750,30 +714,13 @@ fn is_exit_block(kernel: &KernelIr<'_>, b: &BasicBlock<'_>) -> bool {
   }
 }
 
-/// Forward may-dataflow for `tcgen05.ld` -> `tcgen05.fence::before_thread_sync`:
-/// `wait::ld` always satisfies pending loads; `wait::st` only satisfies an in-place read-modify-write
-/// sequence (`ld -> st -> wait::st`) and never satisfies a bare `ld -> wait::st` with no intervening store.
-fn tmem_ld_reaches_release_unwaited(kernel: &KernelIr<'_>) -> bool {
+/// Generic forward bitmask may-dataflow over CFG blocks (OR-join across predecessors).
+fn forward_mask_dataflow<'a, F: Fn(u8, &Instruction<'a>) -> u8>(
+  kernel: &KernelIr<'a>,
+  step: &F,
+) -> Vec<u8> {
   let nb = kernel.blocks.len();
-  // Two-bit may-state per block exit: bit 0 = unwaited ld (no st yet), bit 1 = unwaited ld followed by st.
   let mut state_out = vec![0u8; nb];
-  let step = |mut s: u8, inst: &Instruction<'_>| -> u8 {
-    if !matches!(inst.opcode, "tcgen05" | "tcgen06") {
-      return s;
-    }
-    if inst.has_mod("ld") {
-      s |= 1;
-    } else if inst.has_mod("st") {
-      if s & 1 != 0 {
-        s = (s & !1) | 2;
-      }
-    } else if inst.has_exact_mod("wait::ld") {
-      s = 0;
-    } else if inst.has_exact_mod("wait::st") {
-      s &= !2;
-    }
-    s
-  };
   let mut changed = true;
   let mut iters = 0usize;
   let max_iters = nb.saturating_mul(4).max(32);
@@ -791,19 +738,49 @@ fn tmem_ld_reaches_release_unwaited(kernel: &KernelIr<'_>) -> bool {
       }
     }
   }
+  state_out
+}
+
+/// Forward may-dataflow for `tcgen05.ld` -> `tcgen05.fence::before_thread_sync`.
+/// Returns `(reaches_unwaited, saw_rmw_sync)`: `wait::ld` always satisfies pending loads; `wait::st`
+/// only satisfies an in-place read-modify-write sequence (`ld -> st -> wait::st`) and sets `saw_rmw_sync`.
+fn tmem_ld_release_status(kernel: &KernelIr<'_>) -> (bool, bool) {
+  // Bit 0 = unwaited ld (no st yet), bit 1 = unwaited ld followed by st.
+  let step = |mut s: u8, inst: &Instruction<'_>| -> u8 {
+    if !matches!(inst.opcode, "tcgen05" | "tcgen06") {
+      return s;
+    }
+    if inst.has_mod("ld") {
+      s |= 1;
+    } else if inst.has_mod("st") {
+      if s & 1 != 0 {
+        s = (s & !1) | 2;
+      }
+    } else if inst.has_exact_mod("wait::ld") {
+      s = 0;
+    } else if inst.has_exact_mod("wait::st") {
+      s &= !2;
+    }
+    s
+  };
+  let state_out = forward_mask_dataflow(kernel, &step);
+  let mut reaches_unwaited = false;
+  let mut saw_rmw_sync = false;
   for b in &kernel.blocks {
     let mut s = b.preds.iter().fold(0u8, |acc, &p| acc | state_out[p]);
     for inst in &kernel.instructions[b.inst_range.clone()] {
-      if s != 0
-        && matches!(inst.opcode, "tcgen05" | "tcgen06")
-        && inst.has_exact_mod("fence::before_thread_sync")
-      {
-        return true;
+      if matches!(inst.opcode, "tcgen05" | "tcgen06") {
+        if s != 0 && inst.has_exact_mod("fence::before_thread_sync") {
+          reaches_unwaited = true;
+        }
+        if s & 2 != 0 && inst.has_exact_mod("wait::st") {
+          saw_rmw_sync = true;
+        }
       }
       s = step(s, inst);
     }
   }
-  false
+  (reaches_unwaited, saw_rmw_sync)
 }
 
 /// Forward CFG reachability: true if some `gen_fn` instruction can reach a normal kernel exit block
@@ -813,30 +790,16 @@ where
   G: Fn(&Instruction<'a>) -> bool,
   K: Fn(&Instruction<'a>) -> bool,
 {
-  let nb = kernel.blocks.len();
-  let mut pending_out = vec![false; nb];
-  let mut changed = true;
-  let mut iters = 0usize;
-  let max_iters = nb.saturating_mul(4).max(32);
-  while changed && iters < max_iters {
-    changed = false;
-    iters += 1;
-    for b in &kernel.blocks {
-      let mut pend = b.preds.iter().any(|&p| pending_out[p]);
-      for inst in &kernel.instructions[b.inst_range.clone()] {
-        if gen_fn(inst) {
-          pend = true;
-        } else if kill_fn(inst) {
-          pend = false;
-        }
-      }
-      if pend != pending_out[b.id] {
-        pending_out[b.id] = pend;
-        changed = true;
-      }
+  let pending_out = forward_mask_dataflow(kernel, &|s, inst| {
+    if gen_fn(inst) {
+      1
+    } else if kill_fn(inst) {
+      0
+    } else {
+      s
     }
-  }
-  kernel.blocks.iter().any(|b| is_exit_block(kernel, b) && pending_out[b.id])
+  });
+  kernel.blocks.iter().any(|b| is_exit_block(kernel, b) && pending_out[b.id] != 0)
 }
 
 pub struct LegacyMmaOnHopperPlusRule;

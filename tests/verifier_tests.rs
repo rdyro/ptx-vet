@@ -1637,3 +1637,165 @@ $L__trap:
     "assertion trap branch must not trigger wgmma-sync-hazard"
   );
 }
+
+#[test]
+fn code_rigor_r2_regressions_warn_shadowing_pure_rmw_f16_parens_and_tma_alias_kill() {
+  // 1. NarrowSmemStoreRule outer-loop Warn must NOT shadow inner-loop Reject.
+  let nested_narrow_smem = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry outer_warn_inner_rej(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<8>;
+$L__outer:
+  st.shared.b32 [%r0], %r1;
+  st.shared.b32 [%r0+4], %r2;
+  st.shared.b32 [%r0+8], %r3;
+  st.shared.b32 [%r0+12], %r4;
+$L__inner:
+  st.shared.b32 [%r0+16], %r1;
+  st.shared.b32 [%r0+20], %r2;
+  @%p1 bra $L__inner;
+  @%p2 bra $L__outer;
+  ret;
+}
+"#;
+  let rep_smem = vet_ptx(nested_narrow_smem, &VetOptions::default()).unwrap();
+  let smem_f = rep_smem.findings.iter().find(|f| f.rule_id == "narrow-smem-store").unwrap();
+  assert_eq!(smem_f.severity, Severity::Reject);
+
+  // 2. ExcessiveBarSyncRule 2-bar loop Warn must NOT shadow later >=3-bar loop Reject.
+  let two_then_three_bars = r#"
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry bars_order(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<4>;
+$L__lp1:
+  bar.sync 0;
+  ld.shared.v4.b32 {%r0, %r1, %r2, %r3}, [%r0];
+  bar.sync 0;
+  @%p1 bra $L__lp1;
+$L__lp2:
+  bar.sync 0;
+  ld.shared.v4.b32 {%r0, %r1, %r2, %r3}, [%r0];
+  bar.sync 0;
+  ld.shared.v4.b32 {%r0, %r1, %r2, %r3}, [%r0];
+  bar.sync 0;
+  @%p2 bra $L__lp2;
+  ret;
+}
+"#;
+  let rep_bars = vet_ptx(two_then_three_bars, &VetOptions::default()).unwrap();
+  let bar_f = rep_bars.findings.iter().find(|f| f.rule_id == "excessive-bar-sync").unwrap();
+  assert_eq!(bar_f.severity, Severity::Reject);
+
+  // 3. Pure RMW TMEM kernel (`tcgen05.ld -> tcgen05.st -> tcgen05.wait::st -> fence::before_thread_sync`)
+  //    with no unrelated `wait::ld` must pass cleanly.
+  let pure_rmw = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry pure_rmw_tmem(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .b32 %r<8>;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r2];
+  tcgen05.st.sync.aligned.32x32b.x4.b32 [%r2], {%r4, %r5, %r6, %r7};
+  tcgen05.wait::st.sync.aligned;
+  tcgen05.fence::before_thread_sync;
+  ret;
+}
+"#;
+  assert!(vet_ptx(pure_rmw, &VetOptions::default()).unwrap().findings.is_empty());
+
+  // 4. Scalar fma.rn.f16 1D loop (8x f16 from 1x 128-bit load) must not false-reject as missed TC.
+  let f16_1d = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry f16_1d_norm(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b16 %h<10>;
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<4>;
+$L__lp:
+  ld.global.v4.b32 {%r0, %r1, %r2, %r3}, [%rd1];
+  mov.b32 {%h1, %h2}, %r0;
+  fma.rn.f16 %h0, %h1, %h1, %h0;
+  fma.rn.f16 %h0, %h2, %h2, %h0;
+  fma.rn.f16 %h0, %h3, %h3, %h0;
+  fma.rn.f16 %h0, %h4, %h4, %h0;
+  fma.rn.f16 %h0, %h5, %h5, %h0;
+  fma.rn.f16 %h0, %h6, %h6, %h0;
+  fma.rn.f16 %h0, %h7, %h7, %h0;
+  fma.rn.f16 %h0, %h8, %h8, %h0;
+  @%p1 bra $L__lp;
+  ret;
+}
+"#;
+  assert!(vet_ptx(f16_1d, &VetOptions::default()).unwrap().findings.is_empty());
+
+  // 5. Parenthesized constant operands `(0)` / `(16)` parse as Int, not ParamList.
+  let paren_const = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry paren_wait(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .b64 %rd<4>;
+$L__lp:
+  cp.async.ca.shared.global [%r1], [%rd1], (16);
+  cp.async.commit_group;
+  cp.async.wait_group (0);
+  @%p1 bra $L__lp;
+  ret;
+}
+"#;
+  assert!(has_rule(paren_const, "cp-async-l1-pollution"));
+  assert!(has_rule(paren_const, "unpipelined-async-wait"));
+
+  // 6. TMA mov-alias kills overwritten alias and catches aliased wait even if original reg was incremented.
+  let alias_killed = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry tma_alias_kill(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<11>;
+  .reg .b64 %rd<4>;
+$L__k:
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r1], [%rd1, {%r2, %r3}], [%r7];
+  mov.u32 %r10, %r7;
+  add.u32 %r10, %r10, 8;
+$L__wait:
+  mbarrier.try_wait.parity.shared.b64 %p0, [%r10], %r8, %r9;
+  @!%p0 bra $L__wait;
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(!has_rule(alias_killed, "unpipelined-tma-loop"));
+
+  let orig_inc_alias_wait = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry tma_orig_inc(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<11>;
+  .reg .b64 %rd<4>;
+$L__k:
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r1], [%rd1, {%r2, %r3}], [%r7];
+  mov.u32 %r10, %r7;
+  add.u32 %r7, %r7, 8;
+$L__wait:
+  mbarrier.try_wait.parity.shared.b64 %p0, [%r10], %r8, %r9;
+  @!%p0 bra $L__wait;
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(has_rule(orig_inc_alias_wait, "unpipelined-tma-loop"));
+}

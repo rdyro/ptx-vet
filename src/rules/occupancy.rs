@@ -106,12 +106,16 @@ impl Rule for RegisterPressureCliffRule {
     }
 
     let live = kernel.max_live_32bit_regs;
-    // Tensor Core / TMA kernels carry ~60-100 uniform descriptors, tensor maps, and loop strides
+    // Tensor Core / TMA / setmaxnreg kernels carry ~60-100 uniform descriptors, tensor maps, and loop strides
     // that ptxas absorbs into the 64-entry Uniform Register File (UR0..UR63); require >= 360 live
     // before hard-rejecting those, while non-TC/non-TMA kernels hard-reject at >= 256.
-    let has_heavy_uniform_state = kernel.caps.has_any_tensor_core() || kernel.caps.has_tma;
-    let reject_live = if has_heavy_uniform_state { 360 } else { 256 };
-    if live >= reject_live && (!kernel.caps.has_setmaxnreg || live >= 360) {
+    let reject_live =
+      if kernel.caps.has_any_tensor_core() || kernel.caps.has_tma || kernel.caps.has_setmaxnreg {
+        360
+      } else {
+        256
+      };
+    if live >= reject_live {
       return vec![Finding {
         rule_id: self.id().into(),
         severity: Severity::Reject,

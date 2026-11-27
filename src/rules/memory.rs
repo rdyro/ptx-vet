@@ -2,7 +2,9 @@ use std::collections::HashSet;
 
 use crate::cfg::strip_vec_lane;
 use crate::ir::{Instruction, KernelIr, StateSpace};
-use crate::rules::pipeline::{has_nested_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop};
+use crate::rules::pipeline::{
+  has_nested_compute_loop, innermost_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop,
+};
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct LocalMemSpillRule;
@@ -94,6 +96,7 @@ impl Rule for NarrowSmemStoreRule {
       "st.shared.v4.b32 / st.shared.v2.b32"
     };
 
+    let mut best_warn: Option<(&Instruction<'_>, usize)> = None;
     for lp in &kernel.loops {
       if is_mbarrier_spin_loop(kernel, lp) {
         continue;
@@ -113,21 +116,43 @@ impl Rule for NarrowSmemStoreRule {
       let thresh = if is_outer { 4 } else { loop_threshold };
       if unpred_narrow.len() >= thresh {
         let first = unpred_narrow[0];
-        return vec![Finding {
-          rule_id: self.id().into(),
-          severity: if is_outer { Severity::Warn } else { Severity::Reject },
-          kernel: kernel.name.to_string(),
-          line: first.line,
-          loop_depth: first.loop_depth,
-          instruction: first.format_short(),
-          count: unpred_narrow.len(),
-          why_slow: format!(
-            "Narrow {}-bit shared-memory store inside loop wastes 4x LSU issue slots and frequently triggers SMEM bank conflicts instead of {}.",
-            first.transfer_bits(), target_hint
-          ),
-          mgpu_fix: "Attach plgpu.TilingTransform + plgpu.SwizzleTransform to the SMEM ref and match producer register fragment layout so Mosaic lowers to stmatrix or 128-bit st.shared.v4.".into(),
-        }];
+        if !is_outer {
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: first.line,
+            loop_depth: first.loop_depth,
+            instruction: first.format_short(),
+            count: unpred_narrow.len(),
+            why_slow: format!(
+              "Narrow {}-bit shared-memory store inside loop wastes 4x LSU issue slots and frequently triggers SMEM bank conflicts instead of {}.",
+              first.transfer_bits(), target_hint
+            ),
+            mgpu_fix: "Attach plgpu.TilingTransform + plgpu.SwizzleTransform to the SMEM ref and match producer register fragment layout so Mosaic lowers to stmatrix or 128-bit st.shared.v4.".into(),
+          }];
+        }
+        if best_warn.is_none() {
+          best_warn = Some((first, unpred_narrow.len()));
+        }
       }
+    }
+
+    if let Some((first, count)) = best_warn {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
+        count,
+        why_slow: format!(
+          "Narrow {}-bit shared-memory store inside outer loop wastes 4x LSU issue slots and frequently triggers SMEM bank conflicts instead of {}.",
+          first.transfer_bits(), target_hint
+        ),
+        mgpu_fix: "Attach plgpu.TilingTransform + plgpu.SwizzleTransform to the SMEM ref and match producer register fragment layout so Mosaic lowers to stmatrix or 128-bit st.shared.v4.".into(),
+      }];
     }
 
     if !kernel.caps.has_stmatrix {
@@ -348,10 +373,7 @@ impl Rule for ManualGmemToSmemRule {
           return;
         }
       }
-      if inst.predicate.is_none()
-        && !(inst.opcode == "st" && inst.state_space == StateSpace::Shared)
-        && inst.opcode != "stmatrix"
-      {
+      if inst.predicate.is_none() {
         for r in inst.dst_regs() {
           tainted.remove(strip_vec_lane(r));
         }
@@ -519,12 +541,7 @@ impl Rule for SerializingAtomicsRule {
       // Downgrade tile-scheduler atomics (predicated OR conditionally branched) and Split-K
       // epilogue reductions that sit strictly in an outer loop enclosing a nested compute loop.
       let is_outer_scheduler = |inst: &&Instruction<'_>| {
-        let enclosing = kernel
-          .loops
-          .iter()
-          .filter(|lp| lp.body.contains(&inst.block_id) && !is_mbarrier_spin_loop(kernel, lp))
-          .max_by_key(|lp| lp.depth);
-        let Some(lp) = enclosing else {
+        let Some(lp) = innermost_compute_loop(kernel, inst.block_id) else {
           return false;
         };
         if !has_nested_compute_loop(kernel, lp) {

@@ -53,15 +53,21 @@ pub(crate) fn has_nested_compute_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -
   })
 }
 
+pub(crate) fn innermost_compute_loop<'a>(
+  kernel: &'a KernelIr<'_>,
+  block_id: usize,
+) -> Option<&'a NaturalLoop> {
+  kernel
+    .loops
+    .iter()
+    .filter(|lp| lp.body.contains(&block_id) && !is_mbarrier_spin_loop(kernel, lp))
+    .max_by_key(|lp| lp.depth)
+}
+
 /// True if `inst` sits inside a non-spin loop whose innermost enclosing loop itself contains
 /// a real nested compute loop (e.g. a persistent outer tile loop around a K-loop).
 pub(crate) fn is_in_outer_loop_only(kernel: &KernelIr<'_>, inst: &Instruction<'_>) -> bool {
-  let enclosing = kernel
-    .loops
-    .iter()
-    .filter(|lp| lp.body.contains(&inst.block_id) && !is_mbarrier_spin_loop(kernel, lp))
-    .max_by_key(|lp| lp.depth);
-  enclosing.is_some_and(|lp| has_nested_compute_loop(kernel, lp))
+  innermost_compute_loop(kernel, inst.block_id).is_some_and(|lp| has_nested_compute_loop(kernel, lp))
 }
 
 fn nested_loop_has<'a, F: Fn(&Instruction<'a>) -> bool>(
@@ -286,24 +292,23 @@ impl Rule for UnpipelinedTmaLoopRule {
           if !same_iter_after {
             continue;
           }
-          // If the same barrier register is explicitly overwritten with a different value between
-          // TMA and try_wait (same block or directly into a `$L__wait:` spin-wait block), it refers
-          // to a different pipeline slot.
-          if !tma_bar_regs.is_empty() {
-            if let Some(ranges) = intervening_inst_ranges(kernel, tma_idx, w_idx) {
-              let redefined = ranges.iter().any(|r| {
-                r.clone().any(|k| {
-                  let mid = &kernel.instructions[k];
-                  mid.opcode != "mov" && mid.dst_regs().iter().any(|d| tma_bar_regs.contains(d))
-                })
-              });
-              if redefined {
-                continue;
-              }
+          let w_bar = w.barrier_operand_key();
+          let bar_matches = match (tma_bar.as_deref(), w_bar.as_deref()) {
+            (Some(a), Some(b)) if a == b => {
+              // If the same barrier register is explicitly overwritten with a different value between
+              // TMA and try_wait, it refers to a different pipeline slot.
+              let redefined = !tma_bar_regs.is_empty()
+                && intervening_inst_ranges(kernel, tma_idx, w_idx).is_some_and(|ranges| {
+                  ranges.iter().any(|r| {
+                    r.clone().any(|k| {
+                      let mid = &kernel.instructions[k];
+                      mid.opcode != "mov" && mid.dst_regs().iter().any(|d| tma_bar_regs.contains(d))
+                    })
+                  })
+                });
+              !redefined
             }
-          }
-          let bar_matches = match (tma_bar.as_deref(), w.barrier_operand_key().as_deref()) {
-            (Some(a), Some(b)) => a == b || intervening_mov_alias(kernel, tma_idx, w_idx, a, b),
+            (Some(a), Some(b)) => intervening_mov_alias(kernel, tma_idx, w_idx, a, b),
             _ => true,
           };
           if bar_matches {
@@ -411,11 +416,13 @@ fn intervening_mov_alias(kernel: &KernelIr<'_>, tma_idx: usize, w_idx: usize, a:
   for range in ranges {
     for k in range {
       let inst = &kernel.instructions[k];
-      if inst.opcode == "mov" {
-        if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-          if src.regs().iter().any(|r| aliases.contains(r)) {
-            aliases.extend(dst.regs());
-          }
+      let copied_alias = inst.opcode == "mov"
+        && inst.operands.get(1).is_some_and(|src| src.regs().iter().any(|r| aliases.contains(r)));
+      if copied_alias {
+        aliases.extend(inst.dst_regs());
+      } else if inst.predicate.is_none() {
+        for d in inst.dst_regs() {
+          aliases.remove(d);
         }
       }
     }
@@ -568,6 +575,7 @@ impl Rule for ExcessiveBarSyncRule {
       }
     }
 
+    let mut best_loop_warn: Option<(&Instruction<'_>, usize)> = None;
     for lp in &kernel.loops {
       if is_mbarrier_spin_loop(kernel, lp) || has_nested_compute_loop(kernel, lp) {
         continue;
@@ -641,20 +649,23 @@ impl Rule for ExcessiveBarSyncRule {
         && !kernel.caps.has_tma
         && !kernel.caps.has_wgmma
         && !kernel.caps.has_tcgen05
+        && best_loop_warn.is_none()
       {
-        let first = first_bar.unwrap();
-        return vec![Finding {
-          rule_id: self.id().into(),
-          severity: Severity::Warn,
-          kernel: kernel.name.to_string(),
-          line: first.line,
-          loop_depth: first.loop_depth,
-          instruction: first.format_short(),
-          count: max_path_bars,
-          why_slow: "Two CTA bar.sync barriers per loop iteration (typical single-buffer load-sync-compute-sync) serialize memory load and compute phases.".into(),
-          mgpu_fix: "Double-buffer SMEM (max_concurrent_steps >= 2) to eliminate one barrier per iteration and overlap loads with compute.".into(),
-        }];
+        best_loop_warn = Some((first_bar.unwrap(), max_path_bars));
       }
+    }
+    if let Some((first, count)) = best_loop_warn {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
+        count,
+        why_slow: "Two CTA bar.sync barriers per loop iteration (typical single-buffer load-sync-compute-sync) serialize memory load and compute phases.".into(),
+        mgpu_fix: "Double-buffer SMEM (max_concurrent_steps >= 2) to eliminate one barrier per iteration and overlap loads with compute.".into(),
+      }];
     }
     if let Some(inst) = prologue_dup_bar {
       return vec![Finding {

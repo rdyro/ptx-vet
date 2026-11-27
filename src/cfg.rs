@@ -199,7 +199,7 @@ pub(crate) fn build_cfg_and_loops<'a>(
   }
 
   let (doms, rpo) = compute_dominators(&blocks);
-  let loops = detect_natural_loops(&blocks, &instructions, &doms, &rpo);
+  let loops = detect_natural_loops(&blocks, &doms, &rpo);
 
   for lp in &loops {
     for &b in &lp.body {
@@ -307,11 +307,10 @@ fn dominates(header: usize, mut node: usize, idom: &[Option<usize>]) -> bool {
 
 fn detect_natural_loops(
   blocks: &[BasicBlock<'_>],
-  instructions: &[Instruction<'_>],
   idom: &[Option<usize>],
   rpo: &[usize],
 ) -> Vec<NaturalLoop> {
-  let mut by_header: BTreeMap<usize, (BTreeSet<usize>, usize)> = BTreeMap::new();
+  let mut by_header: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
 
   for b in blocks {
     if idom[b.id].is_none() {
@@ -319,25 +318,19 @@ fn detect_natural_loops(
     }
     for &succ in &b.succs {
       if dominates(succ, b.id, idom) {
-        let back_line = b
-          .inst_range
-          .end
-          .checked_sub(1)
-          .filter(|&i| i >= b.inst_range.start)
-          .map_or(0, |i| instructions[i].line);
         let entry = by_header.entry(succ).or_insert_with(|| {
           let mut set = BTreeSet::new();
           set.insert(succ);
-          (set, back_line)
+          set
         });
-        if entry.0.insert(b.id) || b.id == succ {
+        if entry.insert(b.id) || b.id == succ {
           let mut stack = vec![b.id];
           while let Some(cur) = stack.pop() {
             if cur == succ {
               continue;
             }
             for &p in &blocks[cur].preds {
-              if idom[p].is_some() && entry.0.insert(p) {
+              if idom[p].is_some() && entry.insert(p) {
                 stack.push(p);
               }
             }
@@ -349,7 +342,7 @@ fn detect_natural_loops(
 
   // Tarjan SCC fallback: catch irreducible / mid-entry loops missed by single-dominator back-edges.
   let mut covered: BTreeSet<usize> = BTreeSet::new();
-  for (body, _) in by_header.values() {
+  for body in by_header.values() {
     covered.extend(body.iter().copied());
   }
   let mut rpo_pos: HashMap<usize, usize> = HashMap::with_capacity(rpo.len());
@@ -366,29 +359,10 @@ fn detect_natural_loops(
       .copied()
       .min_by_key(|b| rpo_pos.get(b).copied().unwrap_or(usize::MAX))
       .unwrap_or(scc[0]);
-    let back_line = scc
-      .iter()
-      .copied()
-      .filter(|&b| blocks[b].succs.contains(&header))
-      .filter_map(|b| {
-        blocks[b]
-          .inst_range
-          .end
-          .checked_sub(1)
-          .filter(|&i| i >= blocks[b].inst_range.start)
-          .map(|i| instructions[i].line)
-      })
-      .next()
-      .unwrap_or(0);
-    let body: BTreeSet<usize> = scc.into_iter().collect();
-    let entry = by_header.entry(header).or_insert_with(|| (BTreeSet::new(), back_line));
-    entry.0.extend(body);
+    by_header.entry(header).or_default().extend(scc);
   }
 
-  by_header
-    .into_iter()
-    .map(|(header, (body, back_edge_line))| NaturalLoop { header, body, depth: 1, back_edge_line })
-    .collect()
+  by_header.into_iter().map(|(header, body)| NaturalLoop { header, body, depth: 1 }).collect()
 }
 
 fn tarjan_sccs(blocks: &[BasicBlock<'_>], idom: &[Option<usize>]) -> Vec<Vec<usize>> {

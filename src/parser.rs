@@ -837,7 +837,7 @@ impl<'a, 't> Parser<'a, 't> {
           self.bump();
         }
         _ => {
-          if let Some(op) = self.parse_operand(reg_decls, scope_parents, cur_scope) {
+          if let Some(op) = self.parse_operand(opcode, reg_decls, scope_parents, cur_scope) {
             operands.push(op);
           } else {
             self.bump();
@@ -863,6 +863,7 @@ impl<'a, 't> Parser<'a, 't> {
 
   fn parse_operand(
     &mut self,
+    opcode: &'a str,
     reg_decls: &RegDeclMap<'a>,
     scope_parents: &[Option<usize>],
     cur_scope: usize,
@@ -889,7 +890,7 @@ impl<'a, 't> Parser<'a, 't> {
         }
         Some(Operand::Vec(regs))
       }
-      TokenKind::LParen => {
+      TokenKind::LParen if opcode == "call" => {
         self.bump();
         let mut regs = Vec::new();
         let mut depth = 1u32;
@@ -912,6 +913,7 @@ impl<'a, 't> Parser<'a, 't> {
         }
         Some(Operand::ParamList(regs))
       }
+      TokenKind::LParen => self.parse_const_operand(),
       TokenKind::LBracket => {
         self.bump();
         let mut base = None;

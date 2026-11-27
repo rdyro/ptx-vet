@@ -222,7 +222,6 @@ pub enum DataType {
   Ue8m0x2,
   Ue4m3,
   S2f6x2,
-  Other,
 }
 
 impl DataType {
@@ -327,7 +326,6 @@ impl DataType {
       | Self::E3m2x4 => 32,
       Self::B64 | Self::U64 | Self::S64 | Self::F64 | Self::F32x2 => 64,
       Self::B128 => 128,
-      Self::Other => 32,
     }
   }
 
@@ -605,12 +603,6 @@ impl<'a> Instruction<'a> {
     })
   }
 
-  pub fn is_tensor_core(&self) -> bool {
-    self.opcode == "mma"
-      || (self.opcode == "wgmma" && self.has_mod("mma_async"))
-      || (matches!(self.opcode, "tcgen05" | "tcgen06") && self.has_mod("mma"))
-  }
-
   pub fn is_tma(&self) -> bool {
     self.opcode == "cp"
       && self.has_mod("async")
@@ -620,24 +612,23 @@ impl<'a> Instruction<'a> {
       && !self.has_mod("wait_group")
   }
 
+  fn tma_space_positions(&self) -> Option<(usize, usize)> {
+    if !self.is_tma() {
+      return None;
+    }
+    let shared_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("shared"))?;
+    let global_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("global"))?;
+    Some((shared_pos, global_pos))
+  }
+
   /// True for TMA global -> shared loads (destination `.shared*` appears before source `.global`).
   pub fn is_tma_gmem_to_smem(&self) -> bool {
-    if !self.is_tma() {
-      return false;
-    }
-    let shared_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("shared"));
-    let global_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("global"));
-    matches!((shared_pos, global_pos), (Some(s), Some(g)) if s < g)
+    self.tma_space_positions().is_some_and(|(s, g)| s < g)
   }
 
   /// True for TMA shared -> global stores (destination `.global` appears before source `.shared*`).
   pub fn is_tma_smem_to_gmem(&self) -> bool {
-    if !self.is_tma() {
-      return false;
-    }
-    let shared_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("shared"));
-    let global_pos = self.modifiers.iter().position(|m| m.split("::").next() == Some("global"));
-    matches!((shared_pos, global_pos), (Some(s), Some(g)) if g < s)
+    self.tma_space_positions().is_some_and(|(s, g)| g < s)
   }
 
   pub fn is_cp_async(&self) -> bool {
@@ -845,7 +836,6 @@ pub struct NaturalLoop {
   pub header: usize,
   pub body: BTreeSet<usize>,
   pub depth: u32,
-  pub back_edge_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
