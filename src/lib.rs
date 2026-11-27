@@ -47,7 +47,8 @@ impl VetOptions {
 
   /// Validates that custom rules have unique IDs that do not collide with built-in rule IDs.
   pub fn validate_custom_rules(&self) -> Result<(), String> {
-    let builtins: BTreeSet<String> = default_rules().into_iter().map(|r| r.id().to_string()).collect();
+    let mut builtins: BTreeSet<String> = default_rules().into_iter().map(|r| r.id().to_string()).collect();
+    builtins.insert("ptxas-physical-spill".into());
     let mut seen = BTreeSet::new();
     for c in &self.custom_rules {
       if builtins.contains(&c.id) {
@@ -116,7 +117,10 @@ pub fn vet_ptx_with_rules(
     }
   }
 
-  let ptxas_stats = if opts.run_ptxas {
+  let want_ptxas = opts.run_ptxas
+    || opts.only_rules.contains("ptxas-physical-spill")
+    || opts.enable_rules.contains("ptxas-physical-spill");
+  let ptxas_stats = if want_ptxas {
     let kernel_threads: Vec<(String, u32)> = module
       .kernels
       .iter()
@@ -214,6 +218,13 @@ pub fn all_rule_metadata(extra: &[CustomRuleSpec]) -> Vec<RuleMeta> {
       summary: r.summary().to_string(),
     })
     .collect();
+  out.push(RuleMeta {
+    id: "ptxas-physical-spill".into(),
+    severity: Severity::Reject,
+    tier: RuleTier::Strict,
+    min_sm: 0,
+    summary: "Opt-in `ptxas -v` ground-truth pass rejecting real physical spills and reporting regs/SMEM/occupancy (--ptxas)".into(),
+  });
   for r in extra {
     out.push(RuleMeta {
       id: r.id.clone(),

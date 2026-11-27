@@ -8,8 +8,10 @@ use super::{
 
 impl<'a> WarpSim<'a> {
   pub(super) fn new(kernel: &'a KernelIr<'a>, warp_id: u32, track_tags: bool) -> Self {
-    let raw_dims = kernel.directives.reqntid.or(kernel.directives.maxntid).unwrap_or([128, 1, 1]);
-    let cta_dims = [u64::from(raw_dims[0].max(1)), u64::from(raw_dims[1].max(1)), u64::from(raw_dims[2].max(1))];
+    let cta_dims = match kernel.directives.reqntid.or(kernel.directives.maxntid) {
+      Some(d) => [u64::from(d[0].max(1)), u64::from(d[1].max(1)), u64::from(d[2].max(1))],
+      None => [u64::from(warp_id).saturating_add(1).saturating_mul(32).max(128), 1, 1],
+    };
     Self {
       warp_id: u64::from(warp_id),
       cta_dims,

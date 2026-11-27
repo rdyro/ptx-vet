@@ -47,17 +47,17 @@ ptx-vet --json kernel.ptx
 ptx-vet --list-rules
 ```
 
-## Built-In Rules (25 Static + Opt-In `--ptxas`)
+## Built-In Rules (28 Static + Opt-In `--ptxas`)
 
 Correctness and warp-layout safety (`core` tier):
-- `reg-def-use-safety` (reject): catches undeclared or uninitialized register reads via forward CFG must-definition analysis.
-- `divergent-sync-hazard` (reject): catches `bar.sync` / `barrier.sync` / `bar.warp.sync` / `mbarrier` waits reachable from lane-divergent branches (`%tid`/`%laneid`).
+- `reg-def-use-safety` (reject): catches undeclared or uninitialized register reads via forward CFG reaching-definition analysis.
+- `divergent-sync-hazard` (reject): catches `bar.sync` / `barrier.sync` / `bar.warp.sync` reachable from lane-divergent branches (`%tid`/`%laneid`).
 - `tma-store-ordering-hazard` (reject): catches `cp.async.bulk.tensor` SMEM-to-GMEM stores without a preceding `fence.proxy.async.shared::cta`.
 - `smem-static-oob` (reject): catches statically provable out-of-bounds SMEM accesses against declared `.shared` buffers.
-- `smem-bank-conflict-sim` (reject/warn): 32-lane CFG-aware warp simulator flagging misaligned SMEM accesses and >=4-way bank conflicts (auto-probes consumer warp 4 on warp-specialized CTAs).
+- `smem-bank-conflict-sim` (reject/warn): 32-lane CFG-aware warp simulator flagging misaligned SMEM accesses and >=4-way bank conflicts (auto-probes consumer warp 4 and warp 1 on warp-specialized CTAs).
 
 Memory, pipeline, register, and occupancy (`core` / `ml` / `strict` tiers):
-- `local-mem-spill`, `scalar-smem-for-mma`, `narrow-smem-store`, `narrow-gmem-in-loop`, `manual-gmem-to-smem-staging`, `cp-async-l1-pollution`, `unpipelined-async-wait`, `unpipelined-tma-loop`, `hot-loop-layout-relayout`, `accidental-fp64`, `int-div-rem-in-loop`, `unapprox-fp32-div-sqrt`, `f32-fma-loop-missed-tc`, `excessive-bar-sync-in-loop`, `uncoalesced-atomic-in-loop`, `generic-addr-in-loop`, `register-pressure-cliff`, `wgmma-sync-hazard`, `tcgen05-sync-hazard`, `missing-launch-bounds`, `legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`.
+- `local-mem-spill`, `scalar-smem-for-mma`, `narrow-smem-store`, `narrow-gmem-in-loop`, `manual-gmem-to-smem-staging`, `cp-async-l1-pollution`, `unpipelined-async-wait`, `unpipelined-tma-loop`, `hot-loop-layout-relayout`, `accidental-fp64`, `int-divrem-in-loop`, `unapprox-fp32-in-loop`, `f32-fma-loop-missed-tc`, `excessive-bar-sync`, `serializing-atomics-in-loop`, `generic-addr-space-in-loop`, `register-pressure-cliff`, `wgmma-sync-hazard`, `tcgen05-sync-hazard`, `missing-launch-bounds`, `legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`.
 - Opt-in `--ptxas` ground truth: `ptxas-physical-spill` (rejects any real `ptxas -v` spill store/load bytes and prints physical registers, SMEM, and SM occupancy %).
 
 ## Profiles and Rule Tiers

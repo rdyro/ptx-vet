@@ -362,8 +362,7 @@ fn main() -> ExitCode {
       m.severity = sev;
     }
   }
-  let mut valid_rules: BTreeSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
-  valid_rules.insert("ptxas-physical-spill");
+  let valid_rules: BTreeSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
   if let Some(unknown) = opts
     .allow_rules
     .iter()

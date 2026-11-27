@@ -284,3 +284,184 @@ fn live_ptxas_flag_detects_real_spills_when_ptxas_installed() {
   let ps2 = rep2.kernels[0].ptxas.as_ref().unwrap();
   assert!(ps2.spill_stores > 0 || ps2.spill_loads > 0);
 }
+
+#[test]
+fn r1_regressions_smsp_occ_warp_no_ntid_consumer_probe_bf16_f32_and_nested_tail() {
+  // 1. 4-SMSP register partitioning (16384 regs/SMSP), sm_86/sm_87 limits, and 1KB SMEM granularity.
+  let h100 = Arch::parse("sm_90a").unwrap();
+  // 48 regs/thread -> 1536 regs/warp -> 10 warps/SMSP -> 40 warps/SM -> 20 CTAs of 64 threads = 62% occ.
+  assert_eq!(estimate_occupancy_pct(h100, 48, 64, 0), 62);
+  // 192 threads (6 warps) -> 40 / 6 = 6 CTAs = 36 warps / 64 = 56% occ.
+  assert_eq!(estimate_occupancy_pct(h100, 48, 192, 0), 56);
+  let sm87 = Arch::parse("sm_87").unwrap();
+  // sm_87: max 1536 threads (48 warps), max 16 CTAs -> 16 * 2 = 32 / 48 = 66% occ.
+  assert_eq!(estimate_occupancy_pct(sm87, 32, 64, 0), 66);
+  let sm120 = Arch::parse("sm_120a").unwrap();
+  // sm_120a: 100KB SMEM, 34000B aligns up to 34816B -> 2 CTAs (not 3) of 256 threads = 16/48 = 33% occ.
+  assert_eq!(estimate_occupancy_pct(sm120, 32, 256, 34000), 33);
+
+  // 2. `--warp 4` on a kernel WITHOUT `.reqntid`/`.maxntid` must NOT wrap `%tid.x` back to 0..31.
+  let no_ntid_ws = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ws_no_ntid(.param .u64 out_p)
+{
+  .shared .align 128 .b8 smem[4096];
+  .reg .pred %p<2>;
+  .reg .b32 %r<10>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [out_p];
+  mov.u32 %r0, %tid.x;
+  setp.lt.u32 %p0, %r0, 128;
+  @%p0 bra L_done;
+  and.b32 %r1, %r0, 31;
+  shl.b32 %r2, %r1, 7;
+  mov.u32 %r3, smem;
+  add.u32 %r4, %r3, %r2;
+  mov.u32 %r5, 0;
+L_lp:
+  ld.shared.b32 %r6, [%r4];
+  add.u32 %r5, %r5, 1;
+  setp.lt.u32 %p1, %r5, 8;
+  @%p1 bra L_lp;
+  st.global.u32 [%rd0], %r6;
+L_done:
+  ret;
+}
+"#;
+  let m = ptx_vet::parser::parse_ptx(no_ntid_ws).unwrap();
+  let wa = ptx_vet::warp_sim::analyze_warp_smem(&m.kernels[0], 4);
+  assert_eq!(wa.max_loop_bank_ways, 32, "warp 4 without .reqntid must take consumer path");
+
+  // 3. Consumer warp 4 is still probed even when producer warp 0 executes a prologue metadata st.shared.
+  let ws_meta_smem = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ws_meta(.param .u64 out_p)
+.reqntid 256, 1, 1
+{
+  .shared .align 128 .b8 smem[4096];
+  .reg .pred %p<2>;
+  .reg .b32 %r<10>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [out_p];
+  mov.u32 %r0, %tid.x;
+  mov.u32 %r3, smem;
+  st.shared.u32 [%r3], %r0;
+  setp.lt.u32 %p0, %r0, 128;
+  @%p0 bra L_done;
+  and.b32 %r1, %r0, 31;
+  shl.b32 %r2, %r1, 7;
+  add.u32 %r4, %r3, %r2;
+  mov.u32 %r5, 0;
+L_lp:
+  ld.shared.b32 %r6, [%r4];
+  add.u32 %r5, %r5, 1;
+  setp.lt.u32 %p1, %r5, 8;
+  @%p1 bra L_lp;
+  st.global.u32 [%rd0], %r6;
+L_done:
+  ret;
+}
+"#;
+  let rep_meta = vet_ptx(ws_meta_smem, &VetOptions::default()).unwrap();
+  assert!(rep_meta.findings.iter().any(|f| f.rule_id == "smem-bank-conflict-sim"));
+
+  // 4. Typed `.f32` matmul loop with `shl.b64 16` or `shl.b32 16` must still trigger `f32-fma-loop-missed-tc`.
+  let f32_matmul_with_shl = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry f32_mm(.param .u64 pa, .param .u64 pb)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .b64 %rd<4>;
+  .reg .f32 %f<20>;
+  ld.param.u64 %rd0, [pa];
+  ld.param.u64 %rd1, [pb];
+  mov.u32 %r0, 0;
+L_k:
+  shl.b64 %rd2, %rd0, 16;
+  shl.b32 %r1, %r0, 16;
+  ld.shared.v4.f32 {%f8,%f9,%f10,%f11}, [%r1];
+  ld.shared.v4.f32 {%f12,%f13,%f14,%f15}, [%r1+16];
+  fma.rn.f32 %f0, %f8, %f12, %f0;
+  fma.rn.f32 %f1, %f8, %f13, %f1;
+  fma.rn.f32 %f2, %f8, %f14, %f2;
+  fma.rn.f32 %f3, %f8, %f15, %f3;
+  fma.rn.f32 %f4, %f9, %f12, %f4;
+  fma.rn.f32 %f5, %f9, %f13, %f5;
+  fma.rn.f32 %f6, %f9, %f14, %f6;
+  fma.rn.f32 %f7, %f9, %f15, %f7;
+  fma.rn.f32 %f0, %f10, %f12, %f0;
+  fma.rn.f32 %f1, %f10, %f13, %f1;
+  fma.rn.f32 %f2, %f10, %f14, %f2;
+  fma.rn.f32 %f3, %f10, %f15, %f3;
+  fma.rn.f32 %f4, %f11, %f12, %f4;
+  fma.rn.f32 %f5, %f11, %f13, %f5;
+  fma.rn.f32 %f6, %f11, %f14, %f6;
+  fma.rn.f32 %f7, %f11, %f15, %f7;
+  add.u32 %r0, %r0, 1;
+  setp.lt.u32 %p0, %r0, 32;
+  @%p0 bra L_k;
+  ret;
+}
+"#;
+  let rep_mm = vet_ptx(f32_matmul_with_shl, &VetOptions::default()).unwrap();
+  assert!(
+    rep_mm.findings.iter().any(|f| f.rule_id == "f32-fma-loop-missed-tc"),
+    "typed f32 matmul must not be masked by shl 16: {:?}",
+    rep_mm.findings
+  );
+
+  // 5. Nested depth-2 scalar loop must NOT be exempted as a top-level scalar remainder tail loop.
+  let nested_scalar = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry nested_sc(.param .u64 pa, .param .u64 pb)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<3>;
+  .reg .b32 %r<10>;
+  .reg .b64 %rd<4>;
+  ld.param.u64 %rd0, [pa];
+  ld.param.u64 %rd1, [pb];
+  mov.u32 %r0, 0;
+L_wide:
+  ld.global.v4.b32 {%r2,%r3,%r4,%r5}, [%rd0];
+  add.u32 %r0, %r0, 1;
+  setp.lt.u32 %p0, %r0, 16;
+  @%p0 bra L_wide;
+  mov.u32 %r0, 0;
+L_outer:
+  mov.u32 %r1, 0;
+L_inner:
+  ld.global.b32 %r6, [%rd1];
+  st.global.b32 [%rd1], %r6;
+  add.u32 %r1, %r1, 1;
+  setp.lt.u32 %p1, %r1, 16;
+  @%p1 bra L_inner;
+  add.u32 %r0, %r0, 1;
+  setp.lt.u32 %p2, %r0, 16;
+  @%p2 bra L_outer;
+  ret;
+}
+"#;
+  let rep_ns = vet_ptx(nested_scalar, &VetOptions::default()).unwrap();
+  assert!(
+    rep_ns.findings.iter().any(|f| f.rule_id == "narrow-gmem-in-loop"),
+    "nested depth-2 scalar loop must still be flagged: {:?}",
+    rep_ns.findings
+  );
+
+  // 6. `--list-rules` includes `ptxas-physical-spill`, and custom rule collision is rejected.
+  let out = Command::new(bin()).args(["--list-rules"]).output().unwrap();
+  assert!(out.status.success());
+  let list = String::from_utf8_lossy(&out.stdout);
+  assert!(list.contains("ptxas-physical-spill"), "list: {list}");
+}

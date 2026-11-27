@@ -248,8 +248,8 @@ impl Rule for NarrowGmemInLoopRule {
         }
         continue;
       }
-      // Dedicated small scalar remainder tail loop (e.g. N % 16) paired with a wide vectorized main loop.
-      if has_vec128_gmem_loop && !lp_has_wide && scalar.len() <= 3 && lp_inst_count <= 24 {
+      // Dedicated small top-level scalar remainder tail loop (e.g. N % 16) paired with a wide vectorized main loop.
+      if lp.depth == 1 && has_vec128_gmem_loop && !lp_has_wide && scalar.len() <= 3 && lp_inst_count <= 24 {
         continue;
       }
       if has_vec128_gmem_loop && scalar.len() <= 2 {

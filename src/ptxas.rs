@@ -1,12 +1,16 @@
 //! Optional `ptxas -v` ground-truth physical resource, spill, and SM occupancy analyzer.
 //!
-//! Invoked only when explicitly requested (`--ptxas` CLI flag or `ptxas=True` in Python).
-//! Surfaces exact physical registers, real local spill bytes (including `ptxas` CSE spills
-//! invisible to virtual PTX liveness), SMEM bytes, and achieved SM occupancy percentage.
+//! Invoked when explicitly requested (`--ptxas` CLI flag, `ptxas=True` in Python, or
+//! `--enable`/`--only ptxas-physical-spill`). Surfaces exact physical registers, real local spill
+//! bytes (including `ptxas` CSE spills invisible to virtual PTX liveness), SMEM bytes, and
+//! achieved SM occupancy percentage.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ir::{Arch, GpuGen};
 use crate::report::json_escape;
@@ -52,25 +56,33 @@ fn find_ptxas() -> PathBuf {
       return PathBuf::from(p);
     }
   }
-  for candidate in ["/usr/local/cuda/bin/ptxas", "ptxas"] {
-    let path = PathBuf::from(candidate);
-    if candidate == "ptxas" || path.exists() {
-      return path;
+  if let Some(path_var) = std::env::var_os("PATH") {
+    for dir in std::env::split_paths(&path_var) {
+      let cand = dir.join("ptxas");
+      if cand.is_file() {
+        return cand;
+      }
     }
+  }
+  let cuda_default = PathBuf::from("/usr/local/cuda/bin/ptxas");
+  if cuda_default.is_file() {
+    return cuda_default;
   }
   PathBuf::from("ptxas")
 }
 
-/// Exact SM max-threads and register-granularity occupancy estimate for a given target `Arch`.
+/// Hardware-accurate SM occupancy percentage modeling 4-SMSP register partitioning (16,384 regs/SMSP,
+/// 8-reg/thread warp allocation granularity), per-arch max threads/CTAs, and SMEM allocation granularity.
 pub fn estimate_occupancy_pct(arch: Arch, regs_per_thread: u32, threads_per_cta: u32, smem_bytes: u64) -> u32 {
   let max_threads_per_sm: u32 = match arch.gen() {
     GpuGen::Turing => 1024,
+    GpuGen::Ampere if arch.sm != 80 => 1536,
     GpuGen::Ada | GpuGen::BlackwellConsumer => 1536,
-    GpuGen::Ampere if arch.sm != 80 && arch.sm != 87 => 1536,
     _ => 2048,
   };
   let max_ctas_per_sm: u32 = match arch.gen() {
     GpuGen::Turing => 16,
+    GpuGen::Ampere if arch.sm != 80 => 16,
     GpuGen::Ada | GpuGen::BlackwellConsumer => 24,
     _ => 32,
   };
@@ -78,15 +90,21 @@ pub fn estimate_occupancy_pct(arch: Arch, regs_per_thread: u32, threads_per_cta:
   let warps_per_cta = cta_threads.div_ceil(32);
   let max_warps_per_sm = max_threads_per_sm / 32;
 
-  // Register limit: 65536 32-bit regs/SM, 256-reg/warp (8-reg/thread) allocation granularity.
+  // 4 warp-scheduler sub-partitions (SMSPs) per SM, each with 16,384 32-bit registers
+  // and 256-register/warp (8-reg/thread) allocation granularity.
   let regs_aligned = regs_per_thread.max(1).div_ceil(8) * 8;
-  let regs_per_cta = regs_aligned.saturating_mul(warps_per_cta * 32);
-  let by_regs = 65536u32.checked_div(regs_per_cta).unwrap_or(max_ctas_per_sm);
+  let regs_per_warp = regs_aligned.saturating_mul(32);
+  let max_warps_per_smsp = 16384u32.checked_div(regs_per_warp).unwrap_or(max_warps_per_sm / 4);
+  let by_regs = max_warps_per_smsp.saturating_mul(4) / warps_per_cta.max(1);
+
   let by_threads = max_warps_per_sm / warps_per_cta.max(1);
+  let smem_gran: u64 = if arch.gen() == GpuGen::Turing { 256 } else { 1024 };
+  let smem_aligned = if smem_bytes > 0 { smem_bytes.div_ceil(smem_gran) * smem_gran } else { 0 };
   let by_smem = arch
     .max_smem_bytes()
-    .checked_div(smem_bytes)
+    .checked_div(smem_aligned)
     .map_or(max_ctas_per_sm, |v| v.min(u64::from(max_ctas_per_sm)) as u32);
+
   let active_ctas = by_regs.min(by_threads).min(by_smem).min(max_ctas_per_sm);
   let active_warps = active_ctas.saturating_mul(warps_per_cta).min(max_warps_per_sm);
   ((active_warps * 100) / max_warps_per_sm.max(1)).min(100)
@@ -173,25 +191,52 @@ fn extract_u64_before(line: &str, suffix: &str) -> Option<u64> {
   digits.parse().ok()
 }
 
-/// Assemble `src` with `ptxas -v -arch=<arch> -o /dev/null` and return exact physical stats per entry.
+fn create_exclusive_temp_ptx(src: &str) -> Result<(PathBuf, TempFileGuard), String> {
+  let nanos = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_nanos() as u64);
+  let pid = std::process::id();
+  let tmp_dir = std::env::temp_dir();
+  for _ in 0..16 {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = tmp_dir.join(format!("ptx_vet_{pid}_{nanos:x}_{seq}.ptx"));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt;
+      opts.mode(0o600);
+    }
+    match opts.open(&path) {
+      Ok(mut f) => {
+        let guard = TempFileGuard(path.clone());
+        f.write_all(src.as_bytes())
+          .map_err(|e| format!("failed to write temp PTX for ptxas: {e}"))?;
+        return Ok((path, guard));
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+      Err(e) => return Err(format!("failed to create temp PTX for ptxas: {e}")),
+    }
+  }
+  Err("failed to allocate unique temp PTX file for ptxas".into())
+}
+
+/// Assemble `src` with `ptxas -v -O3 -arch=<arch> -o /dev/null` and return exact physical stats per entry.
 pub fn run_ptxas_check(
   src: &str,
   arch: Arch,
   kernel_threads: &[(String, u32)],
 ) -> Result<Vec<PtxasKernelStats>, String> {
-  let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-  let tmp_ptx = std::env::temp_dir().join(format!("ptx_vet_ptxas_{}_{}.ptx", std::process::id(), id));
-  let tmp_cubin = std::env::temp_dir().join(format!("ptx_vet_ptxas_{}_{}.cubin", std::process::id(), id));
-  std::fs::write(&tmp_ptx, src).map_err(|e| format!("failed to write temp PTX for ptxas: {e}"))?;
-  let _guard_ptx = TempFileGuard(tmp_ptx.clone());
-  let _guard_cubin = TempFileGuard(tmp_cubin.clone());
+  let (tmp_ptx, _guard_ptx) = create_exclusive_temp_ptx(src)?;
+  let out_target = if cfg!(unix) { PathBuf::from("/dev/null") } else { tmp_ptx.with_extension("cubin") };
+  let _guard_out = if cfg!(unix) { None } else { Some(TempFileGuard(out_target.clone())) };
 
   let ptxas_bin = find_ptxas();
   let output = Command::new(&ptxas_bin)
     .args(["-v", "-O3", &format!("-arch={}", arch.label())])
     .arg(&tmp_ptx)
     .arg("-o")
-    .arg(&tmp_cubin)
+    .arg(&out_target)
     .output()
     .map_err(|e| format!("failed to invoke '{}': {e}", ptxas_bin.display()))?;
 

@@ -71,7 +71,7 @@ When `ptx-vet` rejects a kernel, fix the root cause in this priority order:
 
 1. **Correctness & Safety (never suppress)**:
    - `reg-def-use-safety`: undeclared or uninitialized register read on some CFG path.
-   - `divergent-sync-hazard`: `bar.sync` / `mbarrier` reachable under lane-divergent branch (`%tid` / `%laneid`).
+   - `divergent-sync-hazard`: `bar.sync` / `barrier.sync` / `bar.warp.sync` reachable under lane-divergent branch (`%tid` / `%laneid`).
    - `tma-store-ordering-hazard`: missing `fence.proxy.async.shared::cta` before `cp.async.bulk.tensor` SMEM->GMEM.
    - `smem-static-oob`: constant SMEM access past declared `.shared` buffer bounds.
    - `wgmma-sync-hazard` / `tcgen05-sync-hazard`: missing `fence` / `commit_group` / `wait_group` / `mbarrier` sync around async MMA.
@@ -89,7 +89,7 @@ When `ptx-vet` rejects a kernel, fix the root cause in this priority order:
    - Replace synchronous `ld.global` + `st.shared` staging with `cp.async.cg.shared.global` (16B, bypasses L1) or TMA `cp.async.bulk.tensor`.
    - Use multi-stage ring buffers (`N >= 2` stages): prefetch `N-1` stages in prologue, then in the K-loop issue `cp.async` for stage `k + N - 1`, `cp.async.commit_group`, `cp.async.wait_group N-2`, `bar.sync 0`, compute stage `k`.
 
-5. **Memory Width & ALU Hygiene (`narrow-gmem-in-loop`, `narrow-smem-store`, `int-div-rem-in-loop`, `accidental-fp64`)**:
+5. **Memory Width & ALU Hygiene (`narrow-gmem-in-loop`, `narrow-smem-store`, `int-divrem-in-loop`, `accidental-fp64`)**:
    - Vectorize global memory loops to 128-bit (`v4.b32`) or 256-bit (`v8.b32` on `sm_100+`/`sm_120a`); keep any scalar remainder in a small dedicated tail loop.
    - Hoist integer division/modulo out of inner loops or replace with shifts/magic-number multiplies.
    - Use `mul.wide.u32` / `mad.wide.u32` instead of `cvt.u64` chains where possible, and keep float math in FP32/BF16/FP16 rather than FP64.
