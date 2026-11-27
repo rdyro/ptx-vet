@@ -84,6 +84,7 @@ pub fn estimate_occupancy_pct(arch: Arch, regs_per_thread: u32, threads_per_cta:
     GpuGen::Turing => 16,
     GpuGen::Ampere if arch.sm != 80 => 16,
     GpuGen::Ada | GpuGen::BlackwellConsumer => 24,
+    GpuGen::BlackwellDc if arch.sm == 110 => 24,
     _ => 32,
   };
   let cta_threads = threads_per_cta.clamp(32, 1024);
@@ -98,8 +99,13 @@ pub fn estimate_occupancy_pct(arch: Arch, regs_per_thread: u32, threads_per_cta:
   let by_regs = max_warps_per_smsp.saturating_mul(4) / warps_per_cta.max(1);
 
   let by_threads = max_warps_per_sm / warps_per_cta.max(1);
-  let smem_gran: u64 = if arch.gen() == GpuGen::Turing { 256 } else { 1024 };
-  let smem_aligned = if smem_bytes > 0 { smem_bytes.div_ceil(smem_gran) * smem_gran } else { 0 };
+  // Per CUDA `cuda_occupancy.h`: sm_80+ reserves 1024B/CTA and allocates in 128B chunks (256B on sm_75).
+  let (smem_gran, smem_reserved): (u64, u64) = if arch.sm >= 80 { (128, 1024) } else { (256, 0) };
+  let smem_aligned = if smem_bytes > 0 || smem_reserved > 0 {
+    smem_bytes.saturating_add(smem_reserved).div_ceil(smem_gran) * smem_gran
+  } else {
+    0
+  };
   let by_smem = arch
     .max_smem_bytes()
     .checked_div(smem_aligned)

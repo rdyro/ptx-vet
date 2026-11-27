@@ -20,26 +20,30 @@ impl Rule for SmemBankConflictSimRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    let report0 = analyze_warp_smem(kernel, 0);
-    let f0 = findings_for_report(self.id(), kernel, &report0);
-    if !f0.is_empty() {
-      return f0;
-    }
     let cta_threads = kernel.directives.threads_per_cta().unwrap_or(0);
-    // In warp-specialized kernels (warp 0 = TMA producer, warps >= 4 = MMA consumers), probe consumer warp 4
-    // even if warp 0 touched prologue/metadata SMEM, and probe warp 1 for 128-thread producer/consumer CTAs.
+    // Probe warp 0 first; in warp-specialized CTAs (warp 0 = producer), also probe consumer warp 4
+    // (>=160 threads) or warp 1 (64..159 threads) unless an earlier warp already hit a Reject.
+    let mut probes = [0u32; 3];
+    let mut n_probes = 1usize;
     if cta_threads >= 160 {
-      let report4 = analyze_warp_smem(kernel, 4);
-      let f4 = findings_for_report(self.id(), kernel, &report4);
-      if !f4.is_empty() {
-        return f4;
+      probes[n_probes] = 4;
+      n_probes += 1;
+    } else if cta_threads >= 64 {
+      probes[n_probes] = 1;
+      n_probes += 1;
+    }
+    let mut first_warn: Option<Vec<Finding>> = None;
+    for &wid in &probes[..n_probes] {
+      let report = analyze_warp_smem(kernel, wid);
+      let fs = findings_for_report(self.id(), kernel, &report);
+      if fs.iter().any(|f| f.severity == Severity::Reject) {
+        return fs;
+      }
+      if !fs.is_empty() && first_warn.is_none() {
+        first_warn = Some(fs);
       }
     }
-    if report0.simulated_smem_ops == 0 && cta_threads >= 64 {
-      let report1 = analyze_warp_smem(kernel, 1);
-      return findings_for_report(self.id(), kernel, &report1);
-    }
-    Vec::new()
+    first_warn.unwrap_or_default()
   }
 }
 

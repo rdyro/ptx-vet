@@ -31,9 +31,8 @@ ptxas info    : Used 40 registers, used 0 barriers, 0 bytes smem, 384 bytes cmem
   assert_eq!(stats[0].spill_loads, 0);
   assert_eq!(stats[0].smem_bytes, 16384);
   assert_eq!(stats[0].cmem_bytes, 384);
-  // sm_120a: 1536 threads/SM = 6 CTAs of 256, 32 regs * 256 = 8192 regs/CTA (8 CTAs),
-  // 99KB SMEM / 16384B = 6 CTAs -> 6 * 8 = 48 warps = 100% occ.
-  assert_eq!(stats[0].occupancy_pct, 100);
+  // sm_120a: 100KB SMEM, 16384B + 1024B driver-reserved = 17408B/CTA -> 5 CTAs of 256 threads = 40/48 = 83% occ.
+  assert_eq!(stats[0].occupancy_pct, 83);
 
   assert_eq!(stats[1].name, "spill_k");
   assert_eq!(stats[1].registers, 40);
@@ -297,8 +296,12 @@ fn r1_regressions_smsp_occ_warp_no_ntid_consumer_probe_bf16_f32_and_nested_tail(
   // sm_87: max 1536 threads (48 warps), max 16 CTAs -> 16 * 2 = 32 / 48 = 66% occ.
   assert_eq!(estimate_occupancy_pct(sm87, 32, 64, 0), 66);
   let sm120 = Arch::parse("sm_120a").unwrap();
-  // sm_120a: 100KB SMEM, 34000B aligns up to 34816B -> 2 CTAs (not 3) of 256 threads = 16/48 = 33% occ.
-  assert_eq!(estimate_occupancy_pct(sm120, 32, 256, 34000), 33);
+  // sm_120a: 100KB SMEM, 51200B + 1024B reserved = 52224B/CTA -> 1 CTA of 256 threads = 8/48 = 16% occ.
+  assert_eq!(estimate_occupancy_pct(sm120, 32, 256, 51200), 16);
+  // 102400B + 1024B reserved > 102400B SMEM -> 0% occ.
+  assert_eq!(estimate_occupancy_pct(sm120, 32, 256, 102400), 0);
+  // 15360B + 1024B reserved = 16384B/CTA -> 6 CTAs of 256 threads = 48/48 = 100% occ.
+  assert_eq!(estimate_occupancy_pct(sm120, 32, 256, 15360), 100);
 
   // 2. `--warp 4` on a kernel WITHOUT `.reqntid`/`.maxntid` must NOT wrap `%tid.x` back to 0..31.
   let no_ntid_ws = r#"

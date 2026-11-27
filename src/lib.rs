@@ -117,9 +117,13 @@ pub fn vet_ptx_with_rules(
     }
   }
 
-  let want_ptxas = opts.run_ptxas
-    || opts.only_rules.contains("ptxas-physical-spill")
-    || opts.enable_rules.contains("ptxas-physical-spill");
+  let ptxas_selected = !opts.allow_rules.contains("ptxas-physical-spill")
+    && if !opts.only_rules.is_empty() {
+      opts.only_rules.contains("ptxas-physical-spill")
+    } else {
+      opts.enable_rules.contains("ptxas-physical-spill")
+    };
+  let want_ptxas = opts.run_ptxas || ptxas_selected;
   let ptxas_stats = if want_ptxas {
     let kernel_threads: Vec<(String, u32)> = module
       .kernels
