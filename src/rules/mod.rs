@@ -1,9 +1,11 @@
 pub mod compute;
+pub mod correctness;
 pub mod custom;
 pub mod memory;
 pub mod occupancy;
 pub mod pipeline;
 pub mod tensor_core;
+pub mod warp_layout;
 
 use crate::ir::{Arch, KernelIr};
 
@@ -149,6 +151,12 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
     Box::new(memory::GenericAddrSpaceRule),
     Box::new(occupancy::RegisterPressureCliffRule),
     Box::new(occupancy::MissingLaunchBoundsRule),
+    // Static PTX correctness & 32-lane warp SMEM layout/bank-conflict rules:
+    Box::new(correctness::RegDefUseSafetyRule),
+    Box::new(correctness::DivergentSyncHazardRule),
+    Box::new(correctness::TmaStoreOrderingHazardRule),
+    Box::new(correctness::SmemStaticOobRule),
+    Box::new(warp_layout::SmemBankConflictSimRule),
     // Opt-in Strict rules (enabled via `--profile strict` or `--enable <id>`):
     Box::new(tensor_core::LegacyMmaOnHopperPlusRule),
     Box::new(memory::MissingTmaOnHopperPlusRule),

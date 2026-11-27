@@ -152,6 +152,37 @@ def vet_file(path: str | os.PathLike[str], **kwargs: Any) -> dict[str, Any]:
   return vet_ptx(pathlib.Path(path).read_text(encoding="utf-8", errors="replace"), **kwargs)
 
 
+def warp_report(ptx: str, *, check_funcs: bool = False, _binary: pathlib.Path | None = None) -> list[dict[str, Any]]:
+  """Run 32-lane SMEM bank-conflict and alignment simulation on a PTX module."""
+  binary = _binary if _binary is not None else find_binary()
+  cmd = [str(binary), "--warp-report", "--json"]
+  if check_funcs:
+    cmd.append("--check-funcs")
+  cmd.append("-")
+  proc = subprocess.run(cmd, input=ptx, text=True, encoding="utf-8", capture_output=True)
+  if proc.returncode != 0:
+    raise RuntimeError(f"ptx-vet --warp-report failed (exit {proc.returncode}): {proc.stderr.strip()}")
+  return json.loads(proc.stdout)
+
+
+def diff_layout(orig_ptx: str, edited_ptx: str, *, _binary: pathlib.Path | None = None) -> dict[str, Any]:
+  """Compare 32-lane MMA input and SMEM store layouts between original and edited PTX."""
+  binary = _binary if _binary is not None else find_binary()
+  with tempfile.NamedTemporaryFile("w", suffix=".ptx", encoding="utf-8") as tmp:
+    tmp.write(edited_ptx)
+    tmp.flush()
+    proc = subprocess.run(
+      [str(binary), "--diff-layout", tmp.name, "--json", "-"],
+      input=orig_ptx,
+      text=True,
+      encoding="utf-8",
+      capture_output=True,
+    )
+  if proc.returncode not in (0, 1):
+    raise RuntimeError(f"ptx-vet --diff-layout failed (exit {proc.returncode}): {proc.stderr.strip()}")
+  return json.loads(proc.stdout)
+
+
 def dump_mgpu_ptx(fn: Callable[..., Any], /, *example_args: Any, **example_kwargs: Any) -> dict[str, str]:
   """Compile a JAX Mosaic GPU Pallas callable and capture all emitted .ptx files."""
   import jax

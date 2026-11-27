@@ -1,72 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{BasicBlock, Instruction, NaturalLoop};
+use crate::ir::{BasicBlock, FastHashMap, Instruction, NaturalLoop, RegDeclTable};
 use crate::parser::BodyItem;
 
-/// Scope-aware register declaration table supporting exact names and parameterized `%r<N>` prefixes.
-#[derive(Debug, Default)]
-pub(crate) struct RegDeclMap<'a> {
-  exact: HashMap<(usize, &'a str), u32>,
-  param: HashMap<usize, Vec<(&'a str, u32, u32)>>,
-}
-
-impl<'a> RegDeclMap<'a> {
-  pub(crate) fn insert_exact(&mut self, scope_id: usize, name: &'a str, slots: u32) {
-    self.exact.insert((scope_id, name), slots);
-  }
-
-  pub(crate) fn insert_param(&mut self, scope_id: usize, prefix: &'a str, count: u32, slots: u32) {
-    self.param.entry(scope_id).or_default().push((prefix, count, slots));
-  }
-
-  /// Resolve `(decl_scope, slots)` for a register reference from `scope_id`, walking parent scopes.
-  pub(crate) fn resolve(
-    &self,
-    scope_parents: &[Option<usize>],
-    mut scope_id: usize,
-    name: &str,
-  ) -> Option<(usize, u32)> {
-    let base = strip_vec_lane(name);
-    loop {
-      if let Some(&slots) = self.exact.get(&(scope_id, base)) {
-        return Some((scope_id, slots));
-      }
-      if let Some(entries) = self.param.get(&scope_id) {
-        let mut best: Option<(usize, u32)> = None;
-        for &(prefix, count, slots) in entries {
-          if let Some(rest) = base.strip_prefix(prefix) {
-            if !rest.is_empty()
-              && rest.bytes().all(|b| b.is_ascii_digit())
-              && rest.parse::<u32>().ok().is_some_and(|idx| idx < count)
-              && best.is_none_or(|(best_len, _)| prefix.len() > best_len)
-            {
-              best = Some((prefix.len(), slots));
-            }
-          }
-        }
-        if let Some((_, slots)) = best {
-          return Some((scope_id, slots));
-        }
-      }
-      match scope_parents.get(scope_id).copied().flatten() {
-        Some(parent) => scope_id = parent,
-        None => return None,
-      }
-    }
-  }
-
-  pub(crate) fn is_declared(
-    &self,
-    scope_parents: &[Option<usize>],
-    scope_id: usize,
-    name: &str,
-  ) -> bool {
-    self.resolve(scope_parents, scope_id, name).is_some()
-  }
-}
-
 fn resolve_scoped<'a, 'm, T>(
-  map: &'m HashMap<(usize, &'a str), T>,
+  map: &'m FastHashMap<(usize, &'a str), T>,
   scope_parents: &[Option<usize>],
   mut scope_id: usize,
   name: &'a str,
@@ -86,18 +24,18 @@ fn resolve_scoped<'a, 'm, T>(
 pub(crate) fn build_cfg_and_loops<'a>(
   items: Vec<BodyItem<'a>>,
   scope_parents: &[Option<usize>],
-  branch_targets: &HashMap<(usize, &'a str), Vec<&'a str>>,
+  branch_targets: &FastHashMap<(usize, &'a str), Vec<&'a str>>,
 ) -> (Vec<Instruction<'a>>, Vec<usize>, Vec<BasicBlock<'a>>, Vec<NaturalLoop>, Vec<usize>) {
   let mut instructions: Vec<Instruction<'a>> = Vec::new();
   let mut inst_scopes: Vec<usize> = Vec::new();
   let mut blocks: Vec<BasicBlock<'a>> = Vec::new();
-  let mut label_to_block: HashMap<(usize, &'a str), usize> = HashMap::new();
+  let mut label_to_block: FastHashMap<(usize, &'a str), usize> = FastHashMap::default();
 
   let mut cur_label: Option<(&'a str, usize)> = None;
   let mut cur_start = 0usize;
 
   let flush_block = |blocks: &mut Vec<BasicBlock<'a>>,
-                     label_to_block: &mut HashMap<(usize, &'a str), usize>,
+                     label_to_block: &mut FastHashMap<(usize, &'a str), usize>,
                      cur_label: &mut Option<(&'a str, usize)>,
                      cur_start: &mut usize,
                      cur_end: usize| {
@@ -345,20 +283,16 @@ fn detect_natural_loops(
   for body in by_header.values() {
     covered.extend(body.iter().copied());
   }
-  let mut rpo_pos: HashMap<usize, usize> = HashMap::with_capacity(rpo.len());
+  let mut rpo_pos: Vec<usize> = vec![usize::MAX; blocks.len()];
   for (pos, &bid) in rpo.iter().enumerate() {
-    rpo_pos.insert(bid, pos);
+    rpo_pos[bid] = pos;
   }
   for scc in tarjan_sccs(blocks, idom) {
     let is_cyclic = scc.len() >= 2 || blocks[scc[0]].succs.contains(&scc[0]);
     if !is_cyclic || scc.iter().all(|b| covered.contains(b)) {
       continue;
     }
-    let header = scc
-      .iter()
-      .copied()
-      .min_by_key(|b| rpo_pos.get(b).copied().unwrap_or(usize::MAX))
-      .unwrap_or(scc[0]);
+    let header = scc.iter().copied().min_by_key(|&b| rpo_pos[b]).unwrap_or(scc[0]);
     by_header.entry(header).or_default().extend(scc);
   }
 
@@ -426,7 +360,7 @@ fn tarjan_sccs(blocks: &[BasicBlock<'_>], idom: &[Option<usize>]) -> Vec<Vec<usi
   sccs
 }
 
-fn is_ptx_special_reg(r: &str) -> bool {
+pub(crate) fn is_ptx_special_reg(r: &str) -> bool {
   const SPECIAL_PREFIXES: &[&str] = &[
     "%tid.",
     "%ntid.",
@@ -483,34 +417,34 @@ pub(crate) fn strip_vec_lane(name: &str) -> &str {
   }
 }
 
-fn has_vec_lane_suffix(name: &str) -> bool {
+pub(crate) fn has_vec_lane_suffix(name: &str) -> bool {
   strip_vec_lane(name) != name
 }
 
-/// Bitset-based CFG liveness analysis estimating peak simultaneous live 32-bit registers.
-/// Uses a forward reaching-defs pass so predicated/partial-lane writes do not leak live to entry
-/// across loops or preceding blocks, while preserving loop-carried values and synthetic free inputs.
+/// Flat-bitset CFG liveness analysis estimating peak simultaneous live 32-bit registers.
+/// Uses contiguous `nb * words` bitsets, CSR per-instruction def/use tables, and O(1) incremental
+/// live-slot counting for high CPU throughput on multi-thousand-register kernels.
 pub(crate) fn compute_max_live_32bit_regs<'a>(
   instructions: &[Instruction<'a>],
   inst_scopes: &[usize],
   blocks: &[BasicBlock<'a>],
   rpo: &[usize],
   scope_parents: &[Option<usize>],
-  reg_decls: &RegDeclMap<'a>,
+  reg_decls: &RegDeclTable<'a>,
   entry_defined_regs: &[&'a str],
 ) -> u32 {
   if blocks.is_empty() || instructions.is_empty() {
     return 0;
   }
 
-  let mut reg_to_id: HashMap<(usize, &'a str), usize> = HashMap::new();
+  let mut reg_to_id: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
   let mut id_slots: Vec<u32> = Vec::new();
-  let mut intern = |r: &'a str, scope_id: usize| -> Option<usize> {
+  let mut intern = |r: &'a str, scope_id: usize| -> Option<u32> {
     if is_ptx_special_reg(r) {
       return None;
     }
-    let (decl_scope, slots) = if let Some(found) = reg_decls.resolve(scope_parents, scope_id, r) {
-      found
+    let (decl_scope, slots) = if let Some((sc, s, _)) = reg_decls.resolve(scope_parents, scope_id, r) {
+      (sc, s)
     } else if r.starts_with('%') {
       let prefix = strip_vec_lane(r).trim_end_matches(|c: char| c.is_ascii_digit());
       let s = if prefix == "%p" || prefix == "%pred" {
@@ -531,25 +465,35 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     if let Some(&id) = reg_to_id.get(&(decl_scope, canonical)) {
       return Some(id);
     }
-    let id = id_slots.len();
+    let id = id_slots.len() as u32;
     reg_to_id.insert((decl_scope, canonical), id);
     id_slots.push(slots);
     Some(id)
   };
 
-  let entry_ids: Vec<usize> = entry_defined_regs.iter().filter_map(|&r| intern(r, 0)).collect();
-  let mut inst_defs: Vec<Vec<(usize, bool)>> = Vec::with_capacity(instructions.len());
-  let mut inst_uses: Vec<Vec<usize>> = Vec::with_capacity(instructions.len());
+  let entry_ids: Vec<u32> = entry_defined_regs.iter().filter_map(|&r| intern(r, 0)).collect();
+  let n_inst = instructions.len();
+  // Pack per-instruction defs `(id << 1) | is_partial` and uses into flat CSR arrays.
+  let mut def_offs = Vec::with_capacity(n_inst + 1);
+  let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
+  let mut use_offs = Vec::with_capacity(n_inst + 1);
+  let mut use_data: Vec<u32> = Vec::with_capacity(n_inst * 3);
+  def_offs.push(0u32);
+  use_offs.push(0u32);
   for (idx, inst) in instructions.iter().enumerate() {
     let sc = inst_scopes[idx];
-    let defs: Vec<(usize, bool)> = inst
-      .dst_regs()
-      .into_iter()
-      .filter_map(|r| intern(r, sc).map(|id| (id, has_vec_lane_suffix(r))))
-      .collect();
-    let uses: Vec<usize> = inst.src_regs().into_iter().filter_map(|r| intern(r, sc)).collect();
-    inst_defs.push(defs);
-    inst_uses.push(uses);
+    for r in inst.dst_regs() {
+      if let Some(id) = intern(r, sc) {
+        def_data.push((id << 1) | u32::from(has_vec_lane_suffix(r)));
+      }
+    }
+    def_offs.push(def_data.len() as u32);
+    for r in inst.src_regs() {
+      if let Some(id) = intern(r, sc) {
+        use_data.push(id);
+      }
+    }
+    use_offs.push(use_data.len() as u32);
   }
 
   let num_regs = id_slots.len();
@@ -558,30 +502,37 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   }
   let words = num_regs.div_ceil(64);
   let nb = blocks.len();
+  let total_words = nb * words;
   let max_iters = nb.saturating_mul(2).max(256);
 
-  // Forward reaching-defs pass (registers that may already have a definition upon entering each block).
+  // Forward reaching-defs pass using contiguous flat bitsets.
   let mut entry_seed = vec![0u64; words];
   for id in entry_ids {
-    entry_seed[id / 64] |= 1u64 << (id % 64);
+    entry_seed[(id as usize) / 64] |= 1u64 << ((id as usize) % 64);
   }
-  let mut blk_gen_def = vec![vec![0u64; words]; nb];
+  let mut blk_gen_def = vec![0u64; total_words];
   let mut ever_def = entry_seed.clone();
   for (bid, b) in blocks.iter().enumerate() {
+    let row = bid * words;
     for idx in b.inst_range.clone() {
-      for &(d, _) in &inst_defs[idx] {
-        blk_gen_def[bid][d / 64] |= 1u64 << (d % 64);
-        ever_def[d / 64] |= 1u64 << (d % 64);
+      for &packed in &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize] {
+        let d = (packed >> 1) as usize;
+        let (w, bit) = (d / 64, 1u64 << (d % 64));
+        blk_gen_def[row + w] |= bit;
+        ever_def[w] |= bit;
       }
     }
   }
-  let mut reach_in = vec![vec![0u64; words]; nb];
-  let mut reach_out = vec![vec![0u64; words]; nb];
+  let mut reach_in = vec![0u64; total_words];
+  let mut reach_out = vec![0u64; total_words];
   let mut rpo_all: Vec<usize> = rpo.to_vec();
   if rpo_all.len() < nb {
-    let in_rpo: BTreeSet<usize> = rpo.iter().copied().collect();
-    for bid in 0..nb {
-      if !in_rpo.contains(&bid) {
+    let mut in_rpo = vec![false; nb];
+    for &b in rpo {
+      in_rpo[b] = true;
+    }
+    for (bid, &present) in in_rpo.iter().enumerate() {
+      if !present {
         rpo_all.push(bid);
       }
     }
@@ -592,112 +543,134 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     changed = false;
     iters += 1;
     for &bid in &rpo_all {
+      let row = bid * words;
       for w in 0..words {
         let mut in_w = if bid == 0 { entry_seed[w] } else { 0u64 };
         for &p in &blocks[bid].preds {
-          in_w |= reach_out[p][w];
+          in_w |= reach_out[p * words + w];
         }
-        let out_w = in_w | blk_gen_def[bid][w];
-        if in_w != reach_in[bid][w] || out_w != reach_out[bid][w] {
-          reach_in[bid][w] = in_w;
-          reach_out[bid][w] = out_w;
+        let out_w = in_w | blk_gen_def[row + w];
+        if in_w != reach_in[row + w] || out_w != reach_out[row + w] {
+          reach_in[row + w] = in_w;
+          reach_out[row + w] = out_w;
           changed = true;
         }
       }
     }
   }
 
-  // Per-instruction kill decision: unpredicated full write always kills; predicated or first-lane write
-  // kills iff no prior definition can reach it (prevents SSA/lane-init leaks back to entry).
-  let mut inst_kills: Vec<Vec<usize>> = vec![Vec::new(); instructions.len()];
+  // Per-instruction kill decision packed in-place into `def_data` (reusing the low bit = is_kill).
   let mut cur_reach = vec![0u64; words];
   for (bid, b) in blocks.iter().enumerate() {
-    cur_reach.copy_from_slice(&reach_in[bid]);
+    let row = bid * words;
+    cur_reach.copy_from_slice(&reach_in[row..row + words]);
     for idx in b.inst_range.clone() {
       let is_pred = instructions[idx].predicate.is_some();
-      for &(d, is_partial) in &inst_defs[idx] {
+      let range = def_offs[idx] as usize..def_offs[idx + 1] as usize;
+      for packed in &mut def_data[range] {
+        let d = (*packed >> 1) as usize;
+        let is_partial = (*packed & 1) != 0;
         let (w, bit) = (d / 64, 1u64 << (d % 64));
         let had_prior = (cur_reach[w] & bit) != 0;
-        if (!is_partial && !is_pred) || !had_prior {
-          inst_kills[idx].push(d);
-        }
+        let kills = (!is_partial && !is_pred) || !had_prior;
+        *packed = ((d as u32) << 1) | u32::from(kills);
         cur_reach[w] |= bit;
       }
     }
   }
 
-  let mut blk_use = vec![vec![0u64; words]; nb];
-  let mut blk_def = vec![vec![0u64; words]; nb];
+  let mut blk_use = vec![0u64; total_words];
+  let mut blk_def = vec![0u64; total_words];
   for (bid, b) in blocks.iter().enumerate() {
+    let row = bid * words;
     for idx in b.inst_range.clone() {
-      for &u in &inst_uses[idx] {
-        let (w, bit) = (u / 64, 1u64 << (u % 64));
-        if (blk_def[bid][w] & bit) == 0 {
-          blk_use[bid][w] |= bit;
+      for &u in &use_data[use_offs[idx] as usize..use_offs[idx + 1] as usize] {
+        let (w, bit) = ((u as usize) / 64, 1u64 << ((u as usize) % 64));
+        if (blk_def[row + w] & bit) == 0 {
+          blk_use[row + w] |= bit;
         }
       }
-      for &d in &inst_kills[idx] {
-        blk_def[bid][d / 64] |= 1u64 << (d % 64);
+      for &packed in &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize] {
+        if (packed & 1) != 0 {
+          let d = (packed >> 1) as usize;
+          blk_def[row + d / 64] |= 1u64 << (d % 64);
+        }
       }
     }
   }
 
   let postorder: Vec<usize> = rpo_all.iter().rev().copied().collect();
-  let mut live_in = vec![vec![0u64; words]; nb];
-  let mut live_out = vec![vec![0u64; words]; nb];
+  let mut live_in = vec![0u64; total_words];
+  let mut live_out = vec![0u64; total_words];
   changed = true;
   iters = 0;
   while changed && iters < max_iters {
     changed = false;
     iters += 1;
     for &bid in &postorder {
+      let row = bid * words;
       for w in 0..words {
         let mut out_w = 0u64;
         for &s in &blocks[bid].succs {
-          out_w |= live_in[s][w];
+          out_w |= live_in[s * words + w];
         }
-        // Mask out registers defined elsewhere that cannot yet have been defined at this block boundary.
-        out_w &= reach_out[bid][w] | !ever_def[w];
-        let in_w = (blk_use[bid][w] | (out_w & !blk_def[bid][w])) & (reach_in[bid][w] | !ever_def[w]);
-        if out_w != live_out[bid][w] || in_w != live_in[bid][w] {
-          live_out[bid][w] = out_w;
-          live_in[bid][w] = in_w;
+        let undef_mask = !ever_def[w];
+        out_w &= reach_out[row + w] | undef_mask;
+        let in_w = (blk_use[row + w] | (out_w & !blk_def[row + w])) & (reach_in[row + w] | undef_mask);
+        if out_w != live_out[row + w] || in_w != live_in[row + w] {
+          live_out[row + w] = out_w;
+          live_in[row + w] = in_w;
           changed = true;
         }
       }
     }
   }
 
-  let count_slots = |bits: &[u64]| -> u32 {
-    let mut total = 0u32;
-    for (w, &word) in bits.iter().enumerate() {
-      let mut x = word;
-      while x != 0 {
-        let tz = x.trailing_zeros() as usize;
-        total = total.saturating_add(id_slots[w * 64 + tz]);
-        x &= x - 1;
-      }
-    }
-    total
-  };
-
   let mut peak = 0u32;
   let mut cur = vec![0u64; words];
   for (bid, b) in blocks.iter().enumerate() {
-    cur.copy_from_slice(&live_out[bid]);
-    peak = peak.max(count_slots(&cur));
+    let row = bid * words;
+    cur.copy_from_slice(&live_out[row..row + words]);
+    let mut cur_slots = 0u32;
+    for (w, &word) in cur.iter().enumerate() {
+      let mut x = word;
+      while x != 0 {
+        let tz = x.trailing_zeros() as usize;
+        cur_slots = cur_slots.saturating_add(id_slots[w * 64 + tz]);
+        x &= x - 1;
+      }
+    }
+    peak = peak.max(cur_slots);
     for idx in b.inst_range.clone().rev() {
-      for &(d, _) in &inst_defs[idx] {
-        cur[d / 64] |= 1u64 << (d % 64);
+      let dr = def_offs[idx] as usize..def_offs[idx + 1] as usize;
+      for &packed in &def_data[dr.clone()] {
+        let d = (packed >> 1) as usize;
+        let (w, bit) = (d / 64, 1u64 << (d % 64));
+        if (cur[w] & bit) == 0 {
+          cur[w] |= bit;
+          cur_slots = cur_slots.saturating_add(id_slots[d]);
+        }
       }
-      peak = peak.max(count_slots(&cur));
-      for &d in &inst_kills[idx] {
-        cur[d / 64] &= !(1u64 << (d % 64));
+      peak = peak.max(cur_slots);
+      for &packed in &def_data[dr] {
+        if (packed & 1) != 0 {
+          let d = (packed >> 1) as usize;
+          let (w, bit) = (d / 64, 1u64 << (d % 64));
+          if (cur[w] & bit) != 0 {
+            cur[w] &= !bit;
+            cur_slots = cur_slots.saturating_sub(id_slots[d]);
+          }
+        }
       }
-      for &u in &inst_uses[idx] {
-        cur[u / 64] |= 1u64 << (u % 64);
+      for &u in &use_data[use_offs[idx] as usize..use_offs[idx + 1] as usize] {
+        let u = u as usize;
+        let (w, bit) = (u / 64, 1u64 << (u % 64));
+        if (cur[w] & bit) == 0 {
+          cur[w] |= bit;
+          cur_slots = cur_slots.saturating_add(id_slots[u]);
+        }
       }
-      peak = peak.max(count_slots(&cur));
+      peak = peak.max(cur_slots);
     }
   }
   peak

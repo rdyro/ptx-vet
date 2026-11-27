@@ -1,9 +1,7 @@
-use std::collections::HashMap;
-
-use crate::cfg::{build_cfg_and_loops, compute_max_live_32bit_regs, RegDeclMap};
+use crate::cfg::{build_cfg_and_loops, compute_max_live_32bit_regs};
 use crate::ir::{
-  parse_ptx_int, Arch, DataType, Instruction, KernelCaps, KernelDirectives, KernelIr, LocalDecl,
-  Operand, Predicate, PtxModule, RegSummary, StateSpace,
+  parse_ptx_int, Arch, DataType, FastHashMap, Instruction, KernelCaps, KernelDirectives, KernelIr,
+  LocalDecl, Operand, Predicate, PtxModule, RegDeclTable, RegSummary, SharedDecl, StateSpace,
 };
 use crate::lexer::{tokenize, LexError, Token, TokenKind};
 
@@ -217,11 +215,21 @@ impl<'a, 't> Parser<'a, 't> {
     let mut parsed_arch: Option<Arch> = None;
     let mut address_size = None;
     let mut global_shared_bytes = 0u64;
+    let mut global_shared_decls: Vec<SharedDecl<'a>> = Vec::new();
     let mut kernels = Vec::new();
+    let mut saw_extern = false;
 
     while let Some(tok) = self.peek() {
       match tok.kind {
+        TokenKind::Ident(".extern") => {
+          saw_extern = true;
+          self.bump();
+        }
+        TokenKind::Ident(".visible") | TokenKind::Ident(".weak") | TokenKind::Ident(".common") => {
+          self.bump();
+        }
         TokenKind::Ident(".version") => {
+          saw_extern = false;
           self.bump();
           if let Some(Token { kind: TokenKind::Number(v), .. }) = self.bump() {
             if let Some((maj, min)) = v.split_once('.') {
@@ -256,29 +264,32 @@ impl<'a, 't> Parser<'a, 't> {
             address_size = parse_ptx_int(n).and_then(|v| u32::try_from(v).ok());
           }
         }
-        TokenKind::Ident(".visible")
-        | TokenKind::Ident(".weak")
-        | TokenKind::Ident(".extern")
-        | TokenKind::Ident(".common") => {
-          self.bump();
-        }
         TokenKind::Ident(".entry") => {
+          saw_extern = false;
           if let Some(kernel) = self.parse_kernel(true)? {
             kernels.push(kernel);
           }
         }
         TokenKind::Ident(".func") => {
+          saw_extern = false;
           if let Some(kernel) = self.parse_kernel(false)? {
             kernels.push(kernel);
           }
         }
         TokenKind::Ident(s) if directive_head(s) == Some("shared") => {
-          let (_, bytes) = self.parse_mem_decl();
+          let decl_line = tok.line;
+          let is_extern = saw_extern;
+          saw_extern = false;
+          let (name, bytes, is_sized_array) = self.parse_mem_decl();
           global_shared_bytes = global_shared_bytes.saturating_add(bytes);
+          if !is_extern && is_sized_array && bytes > 0 {
+            global_shared_decls.push(SharedDecl { name, bytes, line: decl_line });
+          }
         }
         TokenKind::Ident(s)
           if matches!(directive_head(s), Some("global" | "const" | "tex")) =>
         {
+          saw_extern = false;
           self.bump();
           self.skip_until_semi();
         }
@@ -297,6 +308,11 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
+    if !global_shared_decls.is_empty() {
+      for k in &mut kernels {
+        k.shared_decls.extend(global_shared_decls.iter().cloned());
+      }
+    }
     let arch = parsed_arch.unwrap_or_default();
     Ok(PtxModule { version, target, arch, address_size, global_shared_bytes, kernels })
   }
@@ -306,7 +322,7 @@ impl<'a, 't> Parser<'a, 't> {
     let start_line = start_tok.line;
 
     let mut regs = RegSummary::default();
-    let mut reg_decls = RegDeclMap::default();
+    let mut reg_decls = RegDeclTable::default();
     let mut entry_defined_regs: Vec<&'a str> = Vec::new();
 
     if matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
@@ -380,8 +396,10 @@ impl<'a, 't> Parser<'a, 't> {
     self.bump(); // consume '{'
     let mut local_decls = Vec::new();
     let mut shared_bytes = 0u64;
+    let mut shared_decls: Vec<SharedDecl<'a>> = Vec::new();
     let mut items = Vec::new();
-    let mut branch_targets: HashMap<(usize, &'a str), Vec<&'a str>> = HashMap::new();
+    let mut branch_targets: FastHashMap<(usize, &'a str), Vec<&'a str>> = FastHashMap::default();
+    let mut saw_extern = false;
 
     let mut scope_parents: Vec<Option<usize>> = vec![None];
     let mut scope_stack: Vec<usize> = vec![0];
@@ -390,12 +408,14 @@ impl<'a, 't> Parser<'a, 't> {
       let cur_scope = *scope_stack.last().unwrap_or(&0);
       match tok.kind {
         TokenKind::LBrace => {
+          saw_extern = false;
           self.bump();
           let new_scope = scope_parents.len();
           scope_parents.push(Some(cur_scope));
           scope_stack.push(new_scope);
         }
         TokenKind::RBrace => {
+          saw_extern = false;
           self.bump();
           scope_stack.pop();
           if scope_stack.is_empty() {
@@ -403,22 +423,35 @@ impl<'a, 't> Parser<'a, 't> {
           }
         }
         TokenKind::Semi => {
+          saw_extern = false;
           self.bump();
         }
-        TokenKind::Ident(".extern") | TokenKind::Ident(".visible") | TokenKind::Ident(".weak") => {
+        TokenKind::Ident(".extern") => {
+          saw_extern = true;
+          self.bump();
+        }
+        TokenKind::Ident(".visible") | TokenKind::Ident(".weak") => {
           self.bump();
         }
         TokenKind::Ident(s) if directive_head(s) == Some("reg") => {
+          saw_extern = false;
           self.parse_reg_decl(&mut regs, &mut reg_decls, cur_scope);
         }
         TokenKind::Ident(s) if directive_head(s) == Some("local") => {
+          saw_extern = false;
           let decl_line = tok.line;
-          let (decl_name, bytes) = self.parse_mem_decl();
+          let (decl_name, bytes, _) = self.parse_mem_decl();
           local_decls.push(LocalDecl { name: decl_name, bytes, line: decl_line });
         }
         TokenKind::Ident(s) if directive_head(s) == Some("shared") => {
-          let (_, bytes) = self.parse_mem_decl();
+          let decl_line = tok.line;
+          let is_extern = saw_extern;
+          saw_extern = false;
+          let (decl_name, bytes, is_sized_array) = self.parse_mem_decl();
           shared_bytes = shared_bytes.saturating_add(bytes);
+          if !is_extern && is_sized_array && bytes > 0 {
+            shared_decls.push(SharedDecl { name: decl_name, bytes, line: decl_line });
+          }
         }
         TokenKind::Ident(".loc") => {
           self.skip_loc_directive(tok.line);
@@ -517,9 +550,15 @@ impl<'a, 't> Parser<'a, 't> {
       max_live_32bit_regs,
       local_decls,
       shared_bytes,
+      shared_decls,
       instructions,
+      inst_scopes,
+      scope_parents,
+      reg_decls,
+      entry_defined_regs,
       blocks,
       loops,
+      rpo,
       caps,
     }))
   }
@@ -575,7 +614,7 @@ impl<'a, 't> Parser<'a, 't> {
   fn parse_func_reg_params(
     &mut self,
     regs: &mut RegSummary,
-    reg_decls: &mut RegDeclMap<'a>,
+    reg_decls: &mut RegDeclTable<'a>,
     mut seed_inputs: Option<&mut Vec<&'a str>>,
   ) {
     if !matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
@@ -599,10 +638,11 @@ impl<'a, 't> Parser<'a, 't> {
         TokenKind::Ident(s) if depth == 1 && directive_head(s) == Some("reg") => {
           let (vec_width, dtype) = self.consume_reg_qualifiers();
           let slots_per_reg = reg_slots_per_var(dtype, vec_width);
+          let bit_width = dtype.bit_width().saturating_mul(vec_width);
           if let Some(Token { kind: TokenKind::Ident(reg_name), .. }) = self.peek() {
             if !reg_name.starts_with('.') {
               self.bump();
-              reg_decls.insert_exact(0, reg_name, slots_per_reg);
+              reg_decls.insert_exact(0, reg_name, slots_per_reg, bit_width);
               regs.add(dtype, vec_width);
               if let Some(ref mut seeds) = seed_inputs {
                 seeds.push(reg_name);
@@ -649,9 +689,10 @@ impl<'a, 't> Parser<'a, 't> {
     (vec_width, dtype)
   }
 
-  fn parse_reg_decl(&mut self, regs: &mut RegSummary, reg_decls: &mut RegDeclMap<'a>, scope_id: usize) {
+  fn parse_reg_decl(&mut self, regs: &mut RegSummary, reg_decls: &mut RegDeclTable<'a>, scope_id: usize) {
     let (vec_width, dtype) = self.consume_reg_qualifiers();
     let slots_per_reg = reg_slots_per_var(dtype, vec_width);
+    let bit_width = dtype.bit_width().saturating_mul(vec_width);
     loop {
       match self.peek() {
         None | Some(Token { kind: TokenKind::Semi, .. }) => {
@@ -677,9 +718,9 @@ impl<'a, 't> Parser<'a, 't> {
             }
           }
           if is_param {
-            reg_decls.insert_param(scope_id, reg_name, count, slots_per_reg);
+            reg_decls.insert_param(scope_id, reg_name, count, slots_per_reg, bit_width);
           } else {
-            reg_decls.insert_exact(scope_id, reg_name, slots_per_reg);
+            reg_decls.insert_exact(scope_id, reg_name, slots_per_reg, bit_width);
           }
           regs.add(dtype, count.saturating_mul(vec_width));
         }
@@ -690,13 +731,14 @@ impl<'a, 't> Parser<'a, 't> {
     }
   }
 
-  fn parse_mem_decl(&mut self) -> (&'a str, u64) {
+  fn parse_mem_decl(&mut self) -> (&'a str, u64, bool) {
     let mut elem_bytes = 1u64;
     let mut vec_width = 1u64;
     let mut first_name: Option<&'a str> = None;
     let mut total_bytes = 0u64;
     let mut cur_elems = 1u64;
     let mut have_var = false;
+    let mut is_sized_array = false;
 
     let apply_mem_dot = |s: &str, elem: &mut u64, vw: &mut u64| -> bool {
       let mut saw_align = false;
@@ -763,6 +805,7 @@ impl<'a, 't> Parser<'a, 't> {
           self.bump();
           if matches!(self.peek().map(|t| t.kind), Some(TokenKind::RBracket)) {
             cur_elems = 0;
+            is_sized_array = false;
             self.bump();
           } else {
             let mut expr_tokens = Vec::new();
@@ -774,6 +817,9 @@ impl<'a, 't> Parser<'a, 't> {
             }
             if let Some(d) = eval_const_dim_expr(&expr_tokens) {
               cur_elems = cur_elems.saturating_mul(d);
+              if d > 0 {
+                is_sized_array = true;
+              }
             }
           }
         }
@@ -787,12 +833,12 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
     flush_var(&mut total_bytes, &mut have_var, &mut cur_elems, elem_bytes, vec_width);
-    (first_name.unwrap_or("<anon>"), total_bytes)
+    (first_name.unwrap_or("<anon>"), total_bytes, is_sized_array)
   }
 
   fn parse_instruction(
     &mut self,
-    reg_decls: &RegDeclMap<'a>,
+    reg_decls: &RegDeclTable<'a>,
     scope_parents: &[Option<usize>],
     cur_scope: usize,
   ) -> Option<Instruction<'a>> {
@@ -864,7 +910,7 @@ impl<'a, 't> Parser<'a, 't> {
   fn parse_operand(
     &mut self,
     opcode: &'a str,
-    reg_decls: &RegDeclMap<'a>,
+    reg_decls: &RegDeclTable<'a>,
     scope_parents: &[Option<usize>],
     cur_scope: usize,
   ) -> Option<Operand<'a>> {

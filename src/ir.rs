@@ -1,4 +1,42 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast non-cryptographic FxHash for internal register/label tables (zero external crates).
+#[derive(Default)]
+pub struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    let mut h = self.0;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in chunks.by_ref() {
+      let w = u64::from_ne_bytes(c.try_into().unwrap());
+      h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+      let mut tail = 0u64;
+      for (i, &b) in rem.iter().enumerate() {
+        tail |= u64::from(b) << (i * 8);
+      }
+      h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    self.0 = h;
+  }
+
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+  }
+}
+
+pub type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuGen {
@@ -860,6 +898,79 @@ impl KernelCaps {
 }
 
 #[derive(Debug, Clone)]
+pub struct SharedDecl<'a> {
+  pub name: &'a str,
+  pub bytes: u64,
+  pub line: usize,
+}
+
+/// Scope-aware register declaration table storing `(slots_32b, bit_width)` for exact names
+/// and O(1)-indexed parameterized `%r<N>` declarations.
+#[derive(Debug, Clone, Default)]
+pub struct RegDeclTable<'a> {
+  exact: FastHashMap<(usize, &'a str), (u32, u32)>,
+  param: FastHashMap<(usize, &'a str), (u32, u32, u32)>,
+}
+
+impl<'a> RegDeclTable<'a> {
+  pub fn is_empty(&self) -> bool {
+    self.exact.is_empty() && self.param.is_empty()
+  }
+
+  pub fn insert_exact(&mut self, scope_id: usize, name: &'a str, slots: u32, bit_width: u32) {
+    self.exact.insert((scope_id, name), (slots, bit_width));
+  }
+
+  pub fn insert_param(
+    &mut self,
+    scope_id: usize,
+    prefix: &'a str,
+    count: u32,
+    slots: u32,
+    bit_width: u32,
+  ) {
+    self.param.insert((scope_id, prefix), (count, slots, bit_width));
+  }
+
+  /// Resolve `(decl_scope, slots_32b, bit_width)` walking parent scopes from `scope_id`.
+  #[inline]
+  pub fn resolve(
+    &self,
+    scope_parents: &[Option<usize>],
+    mut scope_id: usize,
+    name: &str,
+  ) -> Option<(usize, u32, u32)> {
+    let base = crate::cfg::strip_vec_lane(name);
+    let split = base.bytes().rposition(|b| !b.is_ascii_digit()).map_or(base.len(), |i| i + 1);
+    let param_key = if split < base.len() {
+      base[split..].parse::<u32>().ok().map(|idx| (&base[..split], idx))
+    } else {
+      None
+    };
+    loop {
+      if let Some(&(slots, bits)) = self.exact.get(&(scope_id, base)) {
+        return Some((scope_id, slots, bits));
+      }
+      if let Some((prefix, idx)) = param_key {
+        if let Some(&(count, slots, bits)) = self.param.get(&(scope_id, prefix)) {
+          if idx < count {
+            return Some((scope_id, slots, bits));
+          }
+        }
+      }
+      match scope_parents.get(scope_id).copied().flatten() {
+        Some(parent) => scope_id = parent,
+        None => return None,
+      }
+    }
+  }
+
+  pub fn is_declared(&self, scope_parents: &[Option<usize>], scope_id: usize, name: &str) -> bool {
+    self.resolve(scope_parents, scope_id, name).is_some()
+  }
+}
+
+#[derive(Debug, Clone)]
 pub struct KernelIr<'a> {
   pub name: &'a str,
   pub is_entry: bool,
@@ -869,9 +980,15 @@ pub struct KernelIr<'a> {
   pub max_live_32bit_regs: u32,
   pub local_decls: Vec<LocalDecl<'a>>,
   pub shared_bytes: u64,
+  pub shared_decls: Vec<SharedDecl<'a>>,
   pub instructions: Vec<Instruction<'a>>,
+  pub inst_scopes: Vec<usize>,
+  pub scope_parents: Vec<Option<usize>>,
+  pub reg_decls: RegDeclTable<'a>,
+  pub entry_defined_regs: Vec<&'a str>,
   pub blocks: Vec<BasicBlock<'a>>,
   pub loops: Vec<NaturalLoop>,
+  pub rpo: Vec<usize>,
   pub caps: KernelCaps,
 }
 

@@ -5,16 +5,19 @@ use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
 
 use ptx_vet::ir::Arch;
+use ptx_vet::parser::parse_ptx;
 use ptx_vet::report::json_escape;
 use ptx_vet::rules::custom::parse_rule_file;
 use ptx_vet::rules::{Profile, Severity};
+use ptx_vet::warp_sim::{analyze_warp_smem, diff_warp_layouts};
 use ptx_vet::{all_rule_metadata, vet_ptx, VetOptions};
 
 fn print_usage() {
   eprintln!(
-    "ptx-vet - fast, opinionated PTX performance verifier for Mosaic GPU (Pallas) kernels\n\n\
+    "ptx-vet - fast, opinionated PTX performance & correctness verifier for Mosaic GPU (Pallas) kernels\n\n\
      USAGE:\n  \
-       ptx-vet [OPTIONS] <file.ptx | ->\n\n\
+       ptx-vet [OPTIONS] <file.ptx | ->\n  \
+       ptx-vet --diff-layout <edited.ptx> <orig.ptx>\n\n\
      OPTIONS:\n  \
        --arch <target>           Override SM arch or alias (e.g. a100, sm_80, ada, h100, sm_90a, b200, sm_100a, b300, rtx50, sm_120a, rubin, sm_130a)\n  \
        --profile <name>          Rule profile: default (core+ml), scientific (core only), memory (mem/pipe/reg), strict (all)\n  \
@@ -22,9 +25,11 @@ fn print_usage() {
        --allow <r1,r2,...>       Suppress specific rule IDs (comma-separated, repeatable)\n  \
        --enable <r1,r2,...>      Opt into specific strict/ml rule IDs (comma-separated, repeatable)\n  \
        --only <r1,r2,...>        Run only specified rule IDs (comma-separated, repeatable)\n  \
+       --warp-report             Print 32-lane SMEM bank-conflict and alignment simulation summary and exit\n  \
+       --diff-layout <file.ptx>  Compare 32-lane MMA input & SMEM store layouts of <orig.ptx> against <file.ptx>\n  \
        --check-funcs             Also check non-.entry device .func bodies\n  \
        --deny-warnings           Exit non-zero on warnings as well as rejections\n  \
-       --json                    Emit machine-readable JSON report (also works with --list-rules)\n  \
+       --json                    Emit machine-readable JSON report (also works with --list-rules, --warp-report, --diff-layout)\n  \
        --no-color                Disable ANSI colors\n  \
        --list-rules              Print all available rules (including loaded --rules) and exit\n  \
        -h, --help                Show this help"
@@ -70,6 +75,8 @@ fn main() -> ExitCode {
   let mut json_out = false;
   let mut deny_warnings = false;
   let mut list_rules = false;
+  let mut warp_report = false;
+  let mut diff_layout_path: Option<String> = None;
   let mut no_color = !io::stdout().is_terminal() || env::var_os("NO_COLOR").is_some();
 
   let mut cli_profile: Option<Profile> = None;
@@ -147,6 +154,19 @@ fn main() -> ExitCode {
           return code;
         }
         opts.check_device_funcs = true;
+      }
+      "--warp-report" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
+        warp_report = true;
+      }
+      "--diff-layout" => {
+        let path = match take_value(&args, &mut i, inline_val, "--diff-layout") {
+          Ok(v) => v,
+          Err(code) => return code,
+        };
+        diff_layout_path = Some(path.to_string());
       }
       "--arch" => {
         let val = match take_value(&args, &mut i, inline_val, "--arch") {
@@ -344,6 +364,61 @@ fn main() -> ExitCode {
       }
     },
   };
+
+  if let Some(edited_path) = diff_layout_path {
+    let edited_src = match fs::read_to_string(&edited_path) {
+      Ok(s) => s,
+      Err(e) => {
+        eprintln!("error reading '{edited_path}': {e}");
+        return ExitCode::from(2);
+      }
+    };
+    let diff = match diff_warp_layouts(&src, &edited_src, 0) {
+      Ok(d) => d,
+      Err(e) => {
+        eprintln!("error: {e}");
+        return ExitCode::from(2);
+      }
+    };
+    if json_out {
+      println!("{}", diff.to_json());
+    } else {
+      print!("{}", diff.format_pretty());
+    }
+    return if diff.matched { ExitCode::SUCCESS } else { ExitCode::from(1) };
+  }
+
+  if warp_report {
+    let module = match parse_ptx(&src) {
+      Ok(m) => m,
+      Err(e) => {
+        eprintln!("error: {e}");
+        return ExitCode::from(2);
+      }
+    };
+    let reports: Vec<_> = module
+      .kernels
+      .iter()
+      .filter(|k| k.is_entry || opts.check_device_funcs)
+      .map(|k| analyze_warp_smem(k, 0))
+      .collect();
+    if json_out {
+      let mut s = String::from("[");
+      for (idx, r) in reports.iter().enumerate() {
+        if idx > 0 {
+          s.push(',');
+        }
+        s.push_str(&r.to_json());
+      }
+      s.push(']');
+      println!("{s}");
+    } else {
+      for r in &reports {
+        print!("{}", r.format_pretty());
+      }
+    }
+    return ExitCode::SUCCESS;
+  }
 
   let report = match vet_ptx(&src, &opts) {
     Ok(r) => r,

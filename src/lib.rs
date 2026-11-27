@@ -4,6 +4,7 @@ pub mod lexer;
 pub mod parser;
 pub mod report;
 pub mod rules;
+pub mod warp_sim;
 
 use std::collections::{BTreeMap, BTreeSet};
 

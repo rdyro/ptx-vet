@@ -130,4 +130,31 @@ fn cli_flags_exit_codes_and_precedence() {
   // End-of-options `--` works cleanly
   let (rc_sep, _, _) = run_cli(&["--no-color", "--", pass_file.to_str().unwrap()], None);
   assert_eq!(rc_sep, 0);
+
+  // --warp-report and --diff-layout CLI modes (text and JSON, match exit 0 and mismatch exit 1)
+  let ptx_a = ".version 8.5\n.target sm_90\n.address_size 64\n.visible .entry k() {\n  .shared .align 128 .b8 buf[512];\n  .reg .b64 %rd<3>;\n  .reg .b32 %r<8>;\n  cvta.to.shared.u64 %rd0, buf;\n  mov.u32 %r0, %laneid;\n  shl.b32 %r1, %r0, 2;\n  cvt.u64.u32 %rd1, %r1;\n  add.u64 %rd2, %rd0, %rd1;\n  ld.shared.b32 %r2, [%rd2];\n  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r4,%r5,%r6,%r7}, {%r2,%r2,%r2,%r2}, {%r2,%r2}, {%r0,%r0,%r0,%r0};\n  ret;\n}\n";
+  let ptx_b = ptx_a.replace("[%rd2]", "[%rd2+4]");
+  let tmp_a = std::env::temp_dir().join(format!("ptx_vet_cli_wa_{}.ptx", std::process::id()));
+  let tmp_b = std::env::temp_dir().join(format!("ptx_vet_cli_wb_{}.ptx", std::process::id()));
+  std::fs::write(&tmp_a, ptx_a).unwrap();
+  std::fs::write(&tmp_b, &ptx_b).unwrap();
+
+  let (rc_wr, out_wr, _) = run_cli(&["--warp-report", tmp_a.to_str().unwrap()], None);
+  assert_eq!(rc_wr, 0, "warp-report stdout={out_wr}");
+  assert!(out_wr.contains("Warp sim [k]"));
+
+  let (rc_wr_j, out_wr_j, _) = run_cli(&["--warp-report", "--json", tmp_a.to_str().unwrap()], None);
+  assert_eq!(rc_wr_j, 0);
+  assert!(out_wr_j.contains("\"max_bank_ways\":1"));
+
+  let (rc_dm, out_dm, _) = run_cli(&["--diff-layout", tmp_a.to_str().unwrap(), tmp_a.to_str().unwrap()], None);
+  assert_eq!(rc_dm, 0, "diff match stdout={out_dm}");
+  assert!(out_dm.contains("LAYOUT MATCH"));
+
+  let (rc_dx, out_dx, _) = run_cli(&["--diff-layout", tmp_b.to_str().unwrap(), "--json", tmp_a.to_str().unwrap()], None);
+  assert_eq!(rc_dx, 1, "diff mismatch stdout={out_dx}");
+  assert!(out_dx.contains("\"matched\":false"));
+
+  let _ = std::fs::remove_file(&tmp_a);
+  let _ = std::fs::remove_file(&tmp_b);
 }
