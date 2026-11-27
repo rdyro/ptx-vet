@@ -757,3 +757,149 @@ L_loop:
 "#;
   assert!(!has_rule(ptx_mma_mixed, "reg-def-use-safety", Severity::Reject));
 }
+
+#[test]
+fn code_rigor_r3_regressions_subwarp_mask_b128_fp8_cvt_mad_f32_pmask_and_m16n16_lanes() {
+  // 1. Sub-warp bar.warp.sync & shfl.sync with partial membermask -> PASS!
+  let ptx_subwarp = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_subwarp() {
+  .reg .b32 %r<3>;
+  .reg .pred %p<2>;
+  mov.u32 %r0, %laneid;
+  setp.lt.u32 %p0, %r0, 16;
+  @!%p0 bra L_skip;
+  bar.warp.sync 0x0000ffff;
+L_skip:
+  @%p0 shfl.sync.down.b32 %r1, %r0, 1, 31, 0x0000ffff;
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_subwarp, "divergent-sync-hazard", Severity::Reject));
+
+  // 2. .b128 shr / mul.hi must NOT shift-overflow panic in WarpSim.
+  let ptx_b128 = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_b128() {
+  .shared .align 16 .b8 buf[256];
+  .reg .b128 %q<3>;
+  .reg .b32 %r<2>;
+  mov.u32 %r0, 64;
+  shr.b128 %q1, %q0, 64;
+  mul.hi.b128 %q2, %q0, %q0;
+  ld.shared.b32 %r1, [buf];
+  ret;
+}
+"#;
+  let m128 = parse_ptx(ptx_b128).unwrap();
+  let _ = analyze_warp_smem(&m128.kernels[0], 0);
+
+  // 3. FP8 packed cvt.rn.satfinite.e4m3x2.f32 tracks BOTH sources (1 byte each) + mad.rn.f32 preserves acc tags!
+  let ptx_fp8_a = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_fp8() {
+  .shared .align 128 .b8 out[512];
+  .reg .b64 %rd<4>;
+  .reg .b32 %r<10>;
+  .reg .b16 %rs<2>;
+  mov.u32 %r0, 0;
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r4,%r5,%r6,%r7}, {%r0,%r0,%r0,%r0}, {%r0,%r0}, {%r0,%r0,%r0,%r0};
+  mad.rn.f32 %r4, %r4, %r0, %r0;
+  mad.rn.f32 %r5, %r5, %r0, %r0;
+  cvt.rn.satfinite.e4m3x2.f32 %rs0, %r5, %r4;
+  cvta.to.shared.u64 %rd0, out;
+  mov.u32 %r1, %laneid;
+  shl.b32 %r2, %r1, 1;
+  cvt.u64.u32 %rd1, %r2;
+  add.u64 %rd2, %rd0, %rd1;
+  st.shared.b16 [%rd2], %rs0;
+  ret;
+}
+"#;
+  let ptx_fp8_b = ptx_fp8_a.replace("cvt.rn.satfinite.e4m3x2.f32 %rs0, %r5, %r4;", "cvt.rn.satfinite.e4m3x2.f32 %rs0, %r7, %r4;");
+  let rep_fp8_ok = diff_warp_layouts(ptx_fp8_a, ptx_fp8_a, 0).unwrap();
+  assert!(rep_fp8_ok.matched && rep_fp8_ok.smem_bytes_compared == 64, "rep={rep_fp8_ok:?}");
+  let rep_fp8_bad = diff_warp_layouts(ptx_fp8_a, &ptx_fp8_b, 0).unwrap();
+  assert!(!rep_fp8_bad.matched, "swapping upper FP8 source must mismatch!");
+
+  // 4. User register `%pmask` must NOT be swallowed as a `%pm` special register!
+  let ptx_pmask = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_pmask() {
+  .reg .b32 %r<2>;
+  .reg .pred %pmask;
+  mov.u32 %r0, %laneid;
+  setp.lt.u32 %pmask, %r0, 16;
+  @%pmask bar.sync 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_pmask, "divergent-sync-hazard", Severity::Reject));
+
+  // 5. Blackwell m16n16.x1 upper lanes 8..15 misalignment MUST be caught!
+  let ptx_m16_upper = r#"
+.version 8.6
+.target sm_100a
+.address_size 64
+.visible .entry k_m16_upper() {
+  .shared .align 128 .b8 buf[4096];
+  .reg .b64 %rd<4>;
+  .reg .b32 %r<8>;
+  .reg .pred %p<2>;
+  cvta.to.shared.u64 %rd0, buf;
+  mov.u32 %r0, %laneid;
+  setp.ge.u32 %p0, %r0, 8;
+  selp.u32 %r1, 4, 0, %p0;
+  shl.b32 %r2, %r0, 4;
+  add.u32 %r3, %r2, %r1;
+  cvt.u64.u32 %rd1, %r3;
+  add.u64 %rd2, %rd0, %rd1;
+  ldmatrix.sync.aligned.m16n16.x1.trans.shared::cta.b8 {%r4, %r5}, [%rd2];
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_m16_upper, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 6. Non-multiple-of-32 CTA `.reqntid 48, 2, 1`: `%tid.y` varies within warp 1 -> REJECT!
+  let ptx_48x2 = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_48x2()
+.reqntid 48, 2, 1
+{
+  .reg .b32 %r<2>;
+  .reg .pred %p<2>;
+  mov.u32 %r0, %tid.y;
+  setp.eq.u32 %p0, %r0, 0;
+  @%p0 bar.sync 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_48x2, "divergent-sync-hazard", Severity::Reject));
+
+  // 7. Segmented shfl.sync.idx (`c = 0x181f`, 8-lane segments) is NOT warp-uniform -> REJECT!
+  let ptx_seg_shfl = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_seg() {
+  .reg .b32 %r<3>;
+  .reg .pred %p<2>;
+  mov.u32 %r0, %laneid;
+  shfl.sync.idx.b32 %r1, %r0, 0, 0x181f, 0xffffffff;
+  setp.eq.u32 %p0, %r1, 0;
+  @%p0 bar.sync 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_seg_shfl, "divergent-sync-hazard", Severity::Reject));
+}

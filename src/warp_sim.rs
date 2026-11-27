@@ -736,14 +736,13 @@ impl<'a> WarpSim<'a> {
     let new_tags = if self.track_tags {
       if let (Operand::Reg(s1), Some(Operand::Reg(s2))) = (src, inst.operands.get(2)) {
         if let (Some(id1), Some(id2)) = (self.lookup(s1, sc), self.lookup(s2, sc)) {
+          let half_bytes = (dst_dt.map_or(32, DataType::bit_width) / 16).clamp(1, 4) as usize;
           let mut packed = [[0u64; 8]; 32];
           for (l, dst_l) in packed.iter_mut().enumerate() {
             let t1 = &self.state.reg_tags[id1][l];
             let t2 = &self.state.reg_tags[id2][l];
-            dst_l[0] = t2[0];
-            dst_l[1] = t2[1];
-            dst_l[2] = t1[0];
-            dst_l[3] = t1[1];
+            dst_l[..half_bytes].copy_from_slice(&t2[..half_bytes]);
+            dst_l[half_bytes..2 * half_bytes].copy_from_slice(&t1[..half_bytes]);
           }
           Some(packed)
         } else {
@@ -945,9 +944,13 @@ impl<'a> WarpSim<'a> {
       return;
     }
 
+    let bits = inst.dtype.map_or(32, DataType::bit_width);
+    if bits > 64 {
+      self.write_reg(dst, sc, RegSlot::default(), mask);
+      return;
+    }
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
-    let bits = inst.dtype.map_or(32, DataType::bit_width);
     let signed = matches!(inst.dtype, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
     let is_wide = inst.opcode == "mul" && inst.has_exact_mod("wide");
     let is_hi = inst.opcode == "mul" && inst.has_exact_mod("hi");
@@ -1055,13 +1058,25 @@ impl<'a> WarpSim<'a> {
       return;
     };
     if inst.dtype.is_some_and(DataType::is_float) {
+      let saved_tags = if self.track_tags {
+        self.find_acc_src_id(inst, sc).map(|sid| self.state.reg_tags[sid])
+      } else {
+        None
+      };
+      self.write_reg(dst, sc, RegSlot::default(), mask);
+      if let (Some(did), Some(tags)) = (self.lookup(dst, sc), saved_tags) {
+        self.write_tags_masked(did, &tags, mask);
+      }
+      return;
+    }
+    let bits = inst.dtype.map_or(32, DataType::bit_width);
+    if bits > 64 {
       self.write_reg(dst, sc, RegSlot::default(), mask);
       return;
     }
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
     let c = self.eval_operand(op3, sc);
-    let bits = inst.dtype.map_or(32, DataType::bit_width);
     let signed = matches!(inst.dtype, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
     let is_wide = inst.has_exact_mod("wide");
     let is_hi = inst.has_exact_mod("hi");
@@ -1070,7 +1085,7 @@ impl<'a> WarpSim<'a> {
       (ValKind::Concrete, ValKind::Concrete, ValKind::BasePtr(base)) => RegSlot {
         kind: ValKind::BasePtr(base),
         lanes: Lanes::from_fn(|i| {
-          let prod = eval_mul(a.lanes.0[i], b.lanes.0[i], bits, signed, is_hi);
+          let prod = mask_int(eval_mul(a.lanes.0[i], b.lanes.0[i], bits, signed, is_hi), out_bits, signed);
           c.lanes.0[i].wrapping_add(prod)
         }),
       },
@@ -1558,9 +1573,10 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
               } else {
                 1
               };
-              let mat_mask = if num_m == 4 { 0xFFFF_FFFFu32 } else { (1u32 << (num_m * 8)) - 1 };
+              let groups = (num_m * if inst.has_exact_mod("m16n16") { 2 } else { 1 }).min(4);
+              let mat_mask = if groups == 4 { 0xFFFF_FFFFu32 } else { (1u32 << (groups * 8)) - 1 };
               let eff = mask & mat_mask;
-              let ways = compute_matrix_bank_ways(&addrs.0, eff, num_m);
+              let ways = compute_matrix_bank_ways(&addrs.0, eff, groups);
               (16u32, 16u64, ways, eff)
             } else {
               let bytes = inst.transfer_bits().div_ceil(8);
@@ -1752,7 +1768,7 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
                   let base_off = addrs.0[l].wrapping_add((ri * elem_bytes) as u64);
                   for (bi, &tag) in src_l.iter().enumerate().take(elem_bytes.min(8)) {
                     if tag != 0 {
-                      smem_writes.insert((base, base_off.wrapping_add(bi as u64)), tag);
+                      smem_writes.insert((base, base_off.wrapping_add(bi as u64) & 0xFFFF_FFFF), tag);
                     }
                   }
                 }
@@ -1785,23 +1801,23 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
                       let off = addrs.0[m * 8 + row_in_m].wrapping_add((col_pair * 4) as u64);
                       for (bi, &tag) in src_l.iter().enumerate().take(4) {
                         if tag != 0 {
-                          smem_writes.insert((base, off.wrapping_add(bi as u64)), tag);
+                          smem_writes.insert((base, off.wrapping_add(bi as u64) & 0xFFFF_FFFF), tag);
                         }
                       }
                     } else {
                       let r0 = addrs.0[m * 8 + col_pair * 2].wrapping_add((row_in_m * 2) as u64);
                       let r1 = addrs.0[m * 8 + col_pair * 2 + 1].wrapping_add((row_in_m * 2) as u64);
                       if src_l[0] != 0 {
-                        smem_writes.insert((base, r0), src_l[0]);
+                        smem_writes.insert((base, r0 & 0xFFFF_FFFF), src_l[0]);
                       }
                       if src_l[1] != 0 {
-                        smem_writes.insert((base, r0.wrapping_add(1)), src_l[1]);
+                        smem_writes.insert((base, r0.wrapping_add(1) & 0xFFFF_FFFF), src_l[1]);
                       }
                       if src_l[2] != 0 {
-                        smem_writes.insert((base, r1), src_l[2]);
+                        smem_writes.insert((base, r1 & 0xFFFF_FFFF), src_l[2]);
                       }
                       if src_l[3] != 0 {
-                        smem_writes.insert((base, r1.wrapping_add(1)), src_l[3]);
+                        smem_writes.insert((base, r1.wrapping_add(1) & 0xFFFF_FFFF), src_l[3]);
                       }
                     }
                   }

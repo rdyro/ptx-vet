@@ -371,12 +371,17 @@ pub(crate) fn is_ptx_special_reg(r: &str) -> bool {
     "%cluster_ctaid.",
     "%cluster_nctaid.",
     "%lanemask_",
-    "%envreg",
-    "%pm",
     "%reserved_smem_offset_",
   ];
   if SPECIAL_PREFIXES.iter().any(|p| r.starts_with(p)) {
     return true;
+  }
+  if let Some(rest) = r.strip_prefix("%envreg") {
+    return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+  }
+  if let Some(rest) = r.strip_prefix("%pm") {
+    let idx = rest.strip_suffix("_64").unwrap_or(rest);
+    return idx.len() == 1 && matches!(idx.as_bytes()[0], b'0'..=b'7');
   }
   matches!(
     r,

@@ -488,9 +488,26 @@ impl Rule for DivergentSyncHazardRule {
   }
 }
 
+fn is_full_warp_membermask(op: Option<&Operand<'_>>) -> bool {
+  op.and_then(Operand::as_i64).is_some_and(|m| (m as u32) == 0xFFFF_FFFF)
+}
+
+fn is_collective_barrier_sync(inst: &Instruction<'_>) -> bool {
+  if !matches!(inst.opcode, "bar" | "barrier") || !inst.has_mod("sync") {
+    return false;
+  }
+  if inst.has_exact_mod("warp") {
+    // Sub-warp `bar.warp.sync <partial_mask>` is legal under divergent predicates/branches.
+    is_full_warp_membermask(inst.operands.first())
+  } else {
+    true
+  }
+}
+
 fn is_collective_sync_inst(inst: &Instruction<'_>) -> bool {
-  (matches!(inst.opcode, "bar" | "barrier") && inst.has_mod("sync"))
-    || (matches!(inst.opcode, "ldmatrix" | "stmatrix" | "mma" | "shfl") && inst.has_mod("sync"))
+  is_collective_barrier_sync(inst)
+    || (matches!(inst.opcode, "ldmatrix" | "stmatrix" | "mma") && inst.has_mod("sync"))
+    || (inst.opcode == "shfl" && inst.has_mod("sync") && is_full_warp_membermask(inst.operands.get(4)))
     || (inst.opcode == "wgmma"
       && (inst.has_mod("mma_async")
         || inst.has_mod("fence")
@@ -529,6 +546,13 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
   let mut inst_flags = vec![0u8; n_inst];
   // Flag bits: 1=seeds_div, 2=seeds_tid_x, 4=makes_uniform, 8=shift_to_warp, 16=is_mov_copy, 32=has_pred
   let mut pred_id = vec![u32::MAX; n_inst];
+  let cta_dims = kernel.directives.reqntid.or(kernel.directives.maxntid).unwrap_or([128, 1, 1]);
+  let nx = cta_dims[0].max(1);
+  let ny = cta_dims[1].max(1);
+  let nz = cta_dims[2].max(1);
+  let tid_y_varies = ny > 1 && !nx.is_multiple_of(32);
+  let tid_z_varies = nz > 1 && !nx.saturating_mul(ny).is_multiple_of(32);
+  let tid_x_warp_aligned = (ny == 1 && nz == 1) || nx.is_multiple_of(32);
   def_offs.push(0u32);
   use_offs.push(0u32);
   for (idx, inst) in kernel.instructions.iter().enumerate() {
@@ -543,18 +567,14 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
     if matches!(inst.opcode, "elect" | "atom") {
       flags |= 1;
     }
-    if matches!(inst.opcode, "vote" | "redux")
-      || (inst.opcode == "shfl"
-        && inst.has_exact_mod("idx")
-        && inst.operands.get(2).and_then(Operand::as_i64).is_some())
-    {
+    let shfl_idx_full_warp_bcast = inst.opcode == "shfl"
+      && inst.has_exact_mod("idx")
+      && inst.operands.get(2).and_then(Operand::as_i64).is_some()
+      && inst.operands.get(3).and_then(Operand::as_i64).is_some_and(|c| ((c >> 8) & 31) == 0 && (c & 31) == 31)
+      && (inst.operands.get(4).is_none() || is_full_warp_membermask(inst.operands.get(4)));
+    if matches!(inst.opcode, "vote" | "redux") || shfl_idx_full_warp_bcast {
       flags |= 4;
     }
-    let cta_dims = kernel.directives.reqntid.or(kernel.directives.maxntid).unwrap_or([128, 1, 1]);
-    let nx = cta_dims[0].max(1);
-    let ny = cta_dims[1].max(1);
-    let tid_y_varies = nx < 32;
-    let tid_z_varies = nx.saturating_mul(ny) < 32;
     let is_warp_boundary_setp = |i: &Instruction<'_>| -> bool {
       if i.opcode != "setp" || i.operands.len() != 3 {
         return false;
@@ -571,8 +591,6 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
       }
       let is_lt_ge = i.has_exact_mod("lt") || i.has_exact_mod("ge") || i.has_exact_mod("lo") || i.has_exact_mod("hs");
       let is_le_gt = i.has_exact_mod("le") || i.has_exact_mod("gt") || i.has_exact_mod("ls") || i.has_exact_mod("hi");
-      // For `tid < c` / `tid >= c` (or swapped `c > tid` / `c <= tid`), boundary is `c % 32 == 0`.
-      // For `tid <= c` / `tid > c` (or swapped `c >= tid` / `c < tid`), boundary is `(c + 1) % 32 == 0`.
       if (!swapped && is_lt_ge) || (swapped && is_le_gt) {
         imm % 32 == 0
       } else if (!swapped && is_le_gt) || (swapped && is_lt_ge) {
@@ -581,12 +599,13 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
         false
       }
     };
-    if (inst.opcode == "shr" && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|s| s >= 5))
-      || (inst.opcode == "div"
-        && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|d| d >= 32 && d % 32 == 0))
-      || (inst.opcode == "and"
-        && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|m| (m & 31) == 0))
-      || is_warp_boundary_setp(inst)
+    if tid_x_warp_aligned
+      && ((inst.opcode == "shr" && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|s| s >= 5))
+        || (inst.opcode == "div"
+          && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|d| d >= 32 && d % 32 == 0))
+        || (inst.opcode == "and"
+          && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|m| (m & 31) == 0))
+        || is_warp_boundary_setp(inst))
     {
       flags |= 8;
     }
@@ -805,8 +824,8 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
       while let Some(c) = stack.pop() {
         for idx in kernel.blocks[c].inst_range.clone() {
           let inst = &kernel.instructions[idx];
-          // Flag CTA/warp barrier syncs strictly inside a divergent branch region.
-          if matches!(inst.opcode, "bar" | "barrier") && inst.has_mod("sync") {
+          // Flag full-CTA/full-warp barrier syncs strictly inside a divergent branch region.
+          if is_collective_barrier_sync(inst) {
             return vec![Finding {
               rule_id: rule_id.into(),
               severity: Severity::Reject,
