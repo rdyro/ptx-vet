@@ -949,3 +949,557 @@ L_after:
   let ptx_uni_shfl = ptx_div_shfl.replace("setp.lt.u32 %p0, %r0, 8;", "setp.lt.u32 %p0, %r0, 32;");
   assert!(!has_rule(&ptx_uni_shfl, "divergent-sync-hazard", Severity::Reject));
 }
+
+#[test]
+fn unguarded_gmem_tail_oob_catches_partial_guards_and_allows_safe_idioms() {
+  // 1. Buggy Q4 GEMV pattern: W_q guarded by `col < N` while W_s cp.async on `%ctaid.x` is unguarded -> REJECT!
+  let ptx_buggy_ws = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_buggy_ws(.param .u64 p_wq, .param .u64 p_ws, .param .u32 p_N)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[1024];
+  .reg .pred %p<4>;
+  .reg .u32 %r<16>;
+  .reg .u64 %rd<8>;
+  ld.param.u64 %rd0, [p_wq];
+  ld.param.u64 %rd1, [p_ws];
+  ld.param.u32 %r0, [p_N];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, %ctaid.x;
+  shl.b32 %r3, %r2, 5;
+  add.u32 %r4, %r3, %r1;
+  setp.lt.u32 %p0, %r4, %r0;
+  @!%p0 bra L_skip_wq;
+  mul.wide.u32 %rd2, %r4, 16;
+  add.u64 %rd3, %rd0, %rd2;
+  mov.u32 %r5, smem;
+  cp.async.cg.shared.global [%r5], [%rd3], 16;
+L_skip_wq:
+  setp.lt.u32 %p1, %r1, 32;
+  @!%p1 bra L_done;
+  mul.wide.u32 %rd4, %r3, 2;
+  add.u64 %rd5, %rd1, %rd4;
+  mov.u32 %r6, smem;
+  add.u32 %r6, %r6, 512;
+  cp.async.cg.shared.global [%r6], [%rd5], 16;
+L_done:
+  cp.async.commit_group;
+  cp.async.wait_group 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_buggy_ws, "unguarded-gmem-tail-oob", Severity::Reject));
+
+  // 2. Adding `setp.lt.u32 %p2, %r3, %r0; @!%p2 bra L_done;` before W_s cp.async -> PASS!
+  let ptx_fixed_ws = ptx_buggy_ws.replace(
+    "mul.wide.u32 %rd4, %r3, 2;",
+    "setp.lt.u32 %p2, %r3, %r0;\n  @!%p2 bra L_done;\n  mul.wide.u32 %rd4, %r3, 2;",
+  );
+  assert!(!has_rule(&ptx_fixed_ws, "unguarded-gmem-tail-oob", Severity::Reject));
+
+  // 3. Guarding W_s via `cp.async` 4th `src-size` operand -> PASS!
+  let ptx_src_size = ptx_buggy_ws.replace(
+    "cp.async.cg.shared.global [%r6], [%rd5], 16;",
+    "setp.lt.u32 %p2, %r3, %r0;\n  selp.u32 %r7, 16, 0, %p2;\n  cp.async.cg.shared.global [%r6], [%rd5], 16, %r7;",
+  );
+  assert!(!has_rule(&ptx_src_size, "unguarded-gmem-tail-oob", Severity::Reject));
+
+  // 4. L2-swizzled GEMM: M checked via `cp.async` src-size while N is tile-multiple -> PASS!
+  //    (Separates grouped vs ungrouped axes so checking M does not falsely flag N-tile B loads.)
+  let ptx_l2_swiz_m_only = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_l2_swiz(.param .u64 p_a, .param .u64 p_b, .param .u32 p_M)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[1024];
+  .reg .pred %p<4>;
+  .reg .u32 %r<20>;
+  .reg .u64 %rd<8>;
+  ld.param.u64 %rd0, [p_a];
+  ld.param.u64 %rd1, [p_b];
+  ld.param.u32 %r0, [p_M];
+  mov.u32 %r1, %ctaid.x;
+  mov.u32 %r2, %ctaid.y;
+  mov.u32 %r3, %nctaid.x;
+  mov.u32 %r4, %nctaid.y;
+  mad.lo.u32 %r5, %r2, %r3, %r1;
+  shl.b32 %r6, %r3, 3;
+  div.u32 %r7, %r5, %r6;
+  shl.b32 %r8, %r7, 3;
+  sub.u32 %r9, %r4, %r8;
+  min.u32 %r10, %r9, 8;
+  rem.u32 %r11, %r5, %r6;
+  rem.u32 %r12, %r11, %r10;
+  add.u32 %r13, %r8, %r12;
+  div.u32 %r14, %r11, %r10;
+  shl.b32 %r15, %r13, 7;
+  setp.lt.u32 %p0, %r15, %r0;
+  selp.u32 %r16, 16, 0, %p0;
+  mul.wide.u32 %rd2, %r15, 16;
+  add.u64 %rd3, %rd0, %rd2;
+  mov.u32 %r17, smem;
+  cp.async.cg.shared.global [%r17], [%rd3], 16, %r16;
+  shl.b32 %r18, %r14, 7;
+  mul.wide.u32 %rd4, %r18, 16;
+  add.u64 %rd5, %rd1, %rd4;
+  add.u32 %r17, %r17, 512;
+  cp.async.cg.shared.global [%r17], [%rd5], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 0;
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_l2_swiz_m_only, "unguarded-gmem-tail-oob", Severity::Reject));
+
+  // 5. Constant CTA role dispatch (`setp.lt %bid, 16`) + `rem` ring wrap -> PASS (no false positive)!
+  let ptx_role_dispatch = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_role(.param .u64 p_in, .param .u64 p_out, .param .u32 p_T)
+.reqntid 32, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<6>;
+  ld.param.u64 %rd0, [p_in];
+  ld.param.u64 %rd1, [p_out];
+  ld.param.u32 %r0, [p_T];
+  mov.u32 %r1, %ctaid.x;
+  mov.u32 %r2, %ctaid.y;
+  mov.u32 %r3, %tid.x;
+  mad.lo.u32 %r4, %r1, 32, %r3;
+  mul.wide.u32 %rd2, %r4, 4;
+  add.u64 %rd3, %rd0, %rd2;
+  ld.global.u32 %r5, [%rd3];
+  setp.lt.u32 %p0, %r1, 16;
+  @!%p0 bra L_done;
+  rem.u32 %r6, %r2, %r0;
+  mul.wide.u32 %rd4, %r6, 4;
+  add.u64 %rd5, %rd1, %rd4;
+  st.global.u32 [%rd5], %r5;
+L_done:
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_role_dispatch, "unguarded-gmem-tail-oob", Severity::Reject));
+}
+
+#[test]
+fn u32_gmem_offset_overflow_rejects_4gb_byte_wrap_and_warns_elem_wrap() {
+  // 1. Dynamic `mul.lo.u32` + `shl.b32` + `cvt.u64.u32` -> wraps at 4 GB bytes -> REJECT!
+  let ptx_byte_wrap = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_byte_ovf(.param .u64 p_y, .param .u32 p_N)
+.reqntid 128, 1, 1
+{
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_y];
+  ld.param.u32 %r0, [p_N];
+  mov.u32 %r1, %ctaid.y;
+  mov.u32 %r2, %tid.x;
+  mad.lo.u32 %r3, %r1, %r0, %r2;
+  shl.b32 %r4, %r3, 1;
+  cvt.u64.u32 %rd1, %r4;
+  add.u64 %rd2, %rd0, %rd1;
+  st.global.b16 [%rd2], 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_byte_wrap, "u32-gmem-offset-overflow", Severity::Reject));
+
+  // 2. Dynamic `mad.lo.u32` + `mul.wide.u32` -> wraps at 2^32 elements -> WARN (not Reject)!
+  let ptx_elem_wrap = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_elem_ovf(.param .u64 p_y, .param .u32 p_N)
+.reqntid 128, 1, 1
+{
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_y];
+  ld.param.u32 %r0, [p_N];
+  mov.u32 %r1, %ctaid.y;
+  mov.u32 %r2, %tid.x;
+  mad.lo.u32 %r3, %r1, %r0, %r2;
+  mul.wide.u32 %rd1, %r3, 2;
+  add.u64 %rd2, %rd0, %rd1;
+  st.global.b16 [%rd2], 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_elem_wrap, "u32-gmem-offset-overflow", Severity::Warn));
+  assert!(!has_rule(ptx_elem_wrap, "u32-gmem-offset-overflow", Severity::Reject));
+
+  // 3. Proper 64-bit `mul.wide.u32` + `add.u64` + `shl.b64` -> PASS (0 findings)!
+  let ptx_safe_64 = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_safe64(.param .u64 p_y, .param .u32 p_N)
+.reqntid 128, 1, 1
+{
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<6>;
+  ld.param.u64 %rd0, [p_y];
+  ld.param.u32 %r0, [p_N];
+  mov.u32 %r1, %ctaid.y;
+  mov.u32 %r2, %tid.x;
+  mul.wide.u32 %rd1, %r1, %r0;
+  cvt.u64.u32 %rd2, %r2;
+  add.u64 %rd1, %rd1, %rd2;
+  shl.b64 %rd1, %rd1, 1;
+  add.u64 %rd3, %rd0, %rd1;
+  st.global.b16 [%rd3], 0;
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_safe_64, "u32-gmem-offset-overflow", Severity::Warn));
+  assert!(!has_rule(ptx_safe_64, "u32-gmem-offset-overflow", Severity::Reject));
+}
+
+#[test]
+fn smem_static_oob_catches_cp_async_and_symbolic_reg_offsets() {
+  // Out-of-bounds cp.async through `mov %r, smem; add %r, %r, 504; cp.async [%r], [%rd], 16` on 512B smem -> REJECT!
+  let ptx_cp_oob = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_cp_oob(.param .u64 p_x)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[512];
+  .reg .u32 %r<4>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p_x];
+  mov.u32 %r0, smem;
+  add.u32 %r1, %r0, 504;
+  cp.async.cg.shared.global [%r1], [%rd0], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_cp_oob, "smem-static-oob", Severity::Reject));
+
+  // In-bounds offset 496 + 16 == 512 -> PASS!
+  let ptx_cp_ok = ptx_cp_oob.replace("504", "496");
+  assert!(!has_rule(&ptx_cp_ok, "smem-static-oob", Severity::Reject));
+}
+
+#[test]
+fn smem_loop_barrier_hazard_catches_post_loop_epilogue_war_reuse() {
+  // Multi-warp multistage loop exits after `ld.shared` and immediately reuses single `smem` for `st.shared` -> REJECT!
+  let ptx_post_war = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_post_war(.param .u64 p_x, .param .u32 p_K)
+.reqntid 256, 1, 1
+{
+  .shared .align 128 .b8 smem[2048];
+  .reg .pred %p<2>;
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p_x];
+  ld.param.u32 %r0, [p_K];
+  mov.u32 %r1, 0;
+  mov.u32 %r2, smem;
+L_loop:
+  cp.async.cg.shared.global [%r2], [%rd0], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 1;
+  bar.sync 0;
+  ld.shared.u32 %r3, [%r2];
+  add.u32 %r1, %r1, 1;
+  setp.lt.u32 %p0, %r1, %r0;
+  @%p0 bra L_loop;
+  // BUG: missing `bar.sync 0;` before epilogue warp-reduction write into `smem`!
+  st.shared.u32 [%r2], %r3;
+  bar.sync 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_post_war, "smem-loop-barrier-hazard", Severity::Reject));
+
+  // Inserting `bar.sync 0;` before epilogue `st.shared` -> PASS!
+  let ptx_post_ok = ptx_post_war.replace(
+    "st.shared.u32 [%r2], %r3;",
+    "bar.sync 0;\n  st.shared.u32 [%r2], %r3;",
+  );
+  assert!(!has_rule(&ptx_post_ok, "smem-loop-barrier-hazard", Severity::Reject));
+
+  // Top-tested `while` loop exiting from `L_hdr` with live read across back-edge -> REJECT!
+  let ptx_top_tested = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_top_war(.param .u64 p_x, .param .u32 p_K)
+.reqntid 256, 1, 1
+{
+  .shared .align 128 .b8 smem[2048];
+  .reg .pred %p<2>;
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p_x];
+  ld.param.u32 %r0, [p_K];
+  mov.u32 %r1, 0;
+  mov.u32 %r2, smem;
+L_hdr:
+  setp.ge.u32 %p0, %r1, %r0;
+  @%p0 bra L_exit;
+  cp.async.cg.shared.global [%r2], [%rd0], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 1;
+  bar.sync 0;
+  ld.shared.u32 %r3, [%r2];
+  add.u32 %r1, %r1, 1;
+  bra L_hdr;
+L_exit:
+  st.shared.u32 [%r2], %r3;
+  bar.sync 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_top_tested, "smem-loop-barrier-hazard", Severity::Reject));
+
+  // Coexisting `.extern .shared` + disjoint static `.shared` -> PASS (total_shared_decls == 2)!
+  let ptx_two_bufs = format!(".extern .shared .align 128 .b8 tile_smem[];\n{ptx_post_war}");
+  assert!(!has_rule(&ptx_two_bufs, "smem-loop-barrier-hazard", Severity::Reject));
+}
+
+#[test]
+fn audit_r1_edge_cases_for_oob_and_u32_overflow() {
+  // 1. SmemStaticOob: 32-bit two's-complement `0xfffffff0` (-16) from +64 -> +48 (in bounds!) -> PASS!
+  let ptx_neg_wrap_ok = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_wrap()
+{
+  .shared .align 128 .b8 smem[512];
+  .reg .u32 %r<4>;
+  mov.u32 %r0, smem;
+  add.u32 %r1, %r0, 64;
+  add.u32 %r2, %r1, 0xfffffff0;
+  ld.shared.u32 %r3, [%r2];
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_neg_wrap_ok, "smem-static-oob", Severity::Reject));
+
+  // 2. UnguardedGmemTailOob: chained `setp.lt.and.u32 %p1, %tid, 32, %p0` preserves `%p0` taint -> PASS!
+  let ptx_chained_setp = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_chain(.param .u64 p_a, .param .u64 p_b, .param .u32 p_N)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<6>;
+  ld.param.u64 %rd0, [p_a];
+  ld.param.u64 %rd1, [p_b];
+  ld.param.u32 %r0, [p_N];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, %ctaid.x;
+  mad.lo.u32 %r3, %r2, 128, %r1;
+  setp.lt.u32 %p0, %r3, %r0;
+  mul.wide.u32 %rd2, %r3, 4;
+  add.u64 %rd3, %rd0, %rd2;
+  @%p0 ld.global.u32 %r4, [%rd3];
+  setp.lt.and.u32 %p1, %r1, 32, %p0;
+  add.u64 %rd4, %rd1, %rd2;
+  @%p1 ld.global.u32 %r5, [%rd4];
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_chained_setp, "unguarded-gmem-tail-oob", Severity::Reject));
+
+  // 3. UnguardedGmemTailOob: early exit in guarded arm must NOT mark reconverged L_skip as guarded -> REJECT!
+  let ptx_early_exit_reconv = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_early(.param .u64 p_wq, .param .u64 p_ws, .param .u32 p_N)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[1024];
+  .reg .pred %p<4>;
+  .reg .u32 %r<10>;
+  .reg .u64 %rd<8>;
+  ld.param.u64 %rd0, [p_wq];
+  ld.param.u64 %rd1, [p_ws];
+  ld.param.u32 %r0, [p_N];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, %ctaid.x;
+  mad.lo.u32 %r3, %r2, 32, %r1;
+  setp.lt.u32 %p0, %r3, %r0;
+  @!%p0 bra L_skip;
+  setp.lt.u32 %p1, %r1, 64;
+  @!%p1 bra L_done;
+  mul.wide.u32 %rd2, %r3, 16;
+  add.u64 %rd3, %rd0, %rd2;
+  mov.u32 %r4, smem;
+  cp.async.cg.shared.global [%r4], [%rd3], 16;
+L_skip:
+  mul.wide.u32 %rd4, %r3, 2;
+  add.u64 %rd5, %rd1, %rd4;
+  mov.u32 %r5, smem;
+  add.u32 %r5, %r5, 512;
+  cp.async.cg.shared.global [%r5], [%rd5], 16;
+L_done:
+  cp.async.commit_group;
+  cp.async.wait_group 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_early_exit_reconv, "unguarded-gmem-tail-oob", Severity::Reject));
+
+  // 4. U32GmemOffsetOverflow: intra-CTA `tid.y * ntid.x + tid.x` (< 1024) -> PASS!
+  let ptx_cta_small = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_cta_small(.param .u64 p_y)
+{
+  .reg .u32 %r<6>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_y];
+  mov.u32 %r0, %tid.y;
+  mov.u32 %r1, %ntid.x;
+  mov.u32 %r2, %tid.x;
+  mad.lo.u32 %r3, %r0, %r1, %r2;
+  shl.b32 %r4, %r3, 2;
+  cvt.u64.u32 %rd1, %r4;
+  add.u64 %rd2, %rd0, %rd1;
+  st.global.u32 [%rd2], 0;
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_cta_small, "u32-gmem-offset-overflow", Severity::Reject));
+  assert!(!has_rule(ptx_cta_small, "u32-gmem-offset-overflow", Severity::Warn));
+
+  // 5. U32GmemOffsetOverflow: fused `mad.wide.u32` caught as Warn!
+  let ptx_mad_wide = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_mad_wide(.param .u64 p_y, .param .u32 p_N)
+{
+  .reg .u32 %r<6>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_y];
+  ld.param.u32 %r0, [p_N];
+  mov.u32 %r1, %ctaid.y;
+  mov.u32 %r2, %tid.x;
+  mad.lo.u32 %r3, %r1, %r0, %r2;
+  mad.wide.u32 %rd2, %r3, 2, %rd0;
+  st.global.b16 [%rd2], 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_mad_wide, "u32-gmem-offset-overflow", Severity::Warn));
+
+  // 6. UnguardedGmemTailOob: loop exit block after guarded loop header must NOT be marked guarded -> REJECT!
+  let ptx_loop_epilogue_oob = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_loop_epi(.param .u64 p_a, .param .u64 p_out, .param .u32 p_N)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<6>;
+  ld.param.u64 %rd0, [p_a];
+  ld.param.u64 %rd1, [p_out];
+  ld.param.u32 %r0, [p_N];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, %ctaid.x;
+  mad.lo.u32 %r3, %r2, 128, %r1;
+L_hdr:
+  setp.lt.u32 %p0, %r3, %r0;
+  @!%p0 bra L_exit;
+  mul.wide.u32 %rd2, %r3, 4;
+  add.u64 %rd3, %rd0, %rd2;
+  ld.global.u32 %r4, [%rd3];
+  add.u32 %r3, %r3, 128;
+  bra L_hdr;
+L_exit:
+  mad.lo.u32 %r6, %r2, 128, %r1;
+  mul.wide.u32 %rd4, %r6, 4;
+  add.u64 %rd5, %rd1, %rd4;
+  ld.global.u32 %r7, [%rd5];
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_loop_epilogue_oob, "unguarded-gmem-tail-oob", Severity::Reject));
+
+  // 7. U32GmemOffsetOverflow: loop vars initialized from `mov 0` must NOT retain CTA_SMALL -> REJECT!
+  let ptx_loop_ovf = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_loop_ovf(.param .u64 p_y, .param .u32 p_M, .param .u32 p_N)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<10>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_y];
+  ld.param.u32 %r0, [p_M];
+  ld.param.u32 %r1, [p_N];
+  mov.u32 %r2, 0;
+  mov.u32 %r3, 0;
+  mov.u32 %r4, %tid.x;
+L_loop:
+  mad.lo.u32 %r5, %r2, %r3, %r4;
+  shl.b32 %r6, %r5, 2;
+  cvt.u64.u32 %rd1, %r6;
+  add.u64 %rd2, %rd0, %rd1;
+  st.global.u32 [%rd2], 0;
+  add.u32 %r2, %r2, %r0;
+  add.u32 %r3, %r3, %r1;
+  setp.lt.u32 %p0, %r2, %r1;
+  @%p0 bra L_loop;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_loop_ovf, "u32-gmem-offset-overflow", Severity::Reject));
+
+  // 8. U32GmemOffsetOverflow: `shl.b32` by small shift on `%tid.y` preserves CTA_SMALL -> PASS!
+  let ptx_cta_shl_small = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_cta_shl(.param .u64 p_y)
+{
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_y];
+  mov.u32 %r0, %tid.y;
+  shl.b32 %r1, %r0, 2;
+  mov.u32 %r2, %ntid.x;
+  mov.u32 %r3, %tid.x;
+  mad.lo.u32 %r4, %r1, %r2, %r3;
+  shl.b32 %r5, %r4, 2;
+  cvt.u64.u32 %rd1, %r5;
+  add.u64 %rd2, %rd0, %rd1;
+  st.global.u32 [%rd2], 0;
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_cta_shl_small, "u32-gmem-offset-overflow", Severity::Reject));
+  assert!(!has_rule(ptx_cta_shl_small, "u32-gmem-offset-overflow", Severity::Warn));
+}

@@ -220,6 +220,7 @@ impl<'a, 't> Parser<'a, 't> {
     let mut address_size = None;
     let mut global_shared_bytes = 0u64;
     let mut global_shared_decls: Vec<SharedDecl<'a>> = Vec::new();
+    let mut global_total_shared_decls = 0usize;
     let mut kernels = Vec::new();
     let mut saw_extern = false;
 
@@ -285,6 +286,7 @@ impl<'a, 't> Parser<'a, 't> {
           let is_extern = saw_extern;
           saw_extern = false;
           for (name, bytes, is_sized_array) in self.parse_mem_decl() {
+            global_total_shared_decls += 1;
             global_shared_bytes = global_shared_bytes.saturating_add(bytes);
             if !is_extern && is_sized_array && bytes > 0 {
               global_shared_decls.push(SharedDecl { name, bytes, line: decl_line });
@@ -313,12 +315,15 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
-    if !global_shared_decls.is_empty() {
+    if !global_shared_decls.is_empty() || global_total_shared_decls > 0 {
       for k in &mut kernels {
         // Place globals before kernel-local declarations so local `.shared` symbols shadow globals.
-        let mut merged = global_shared_decls.clone();
-        merged.append(&mut k.shared_decls);
-        k.shared_decls = merged;
+        if !global_shared_decls.is_empty() {
+          let mut merged = global_shared_decls.clone();
+          merged.append(&mut k.shared_decls);
+          k.shared_decls = merged;
+        }
+        k.total_shared_decls += global_total_shared_decls;
       }
     }
     let arch = parsed_arch.unwrap_or_default();
@@ -405,6 +410,7 @@ impl<'a, 't> Parser<'a, 't> {
     let mut local_decls = Vec::new();
     let mut shared_bytes = 0u64;
     let mut shared_decls: Vec<SharedDecl<'a>> = Vec::new();
+    let mut total_shared_decls = 0usize;
     let mut items = Vec::new();
     let mut branch_targets: FastHashMap<(usize, &'a str), Vec<&'a str>> = FastHashMap::default();
     let mut saw_extern = false;
@@ -457,6 +463,7 @@ impl<'a, 't> Parser<'a, 't> {
           let is_extern = saw_extern;
           saw_extern = false;
           for (decl_name, bytes, is_sized_array) in self.parse_mem_decl() {
+            total_shared_decls += 1;
             shared_bytes = shared_bytes.saturating_add(bytes);
             if !is_extern && is_sized_array && bytes > 0 {
               shared_decls.push(SharedDecl { name: decl_name, bytes, line: decl_line });
@@ -568,6 +575,7 @@ impl<'a, 't> Parser<'a, 't> {
       local_decls,
       shared_bytes,
       shared_decls,
+      total_shared_decls,
       instructions,
       inst_scopes,
       scope_parents,

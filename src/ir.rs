@@ -1110,6 +1110,7 @@ pub struct KernelIr<'a> {
   pub local_decls: Vec<LocalDecl<'a>>,
   pub shared_bytes: u64,
   pub shared_decls: Vec<SharedDecl<'a>>,
+  pub total_shared_decls: usize,
   pub instructions: Vec<Instruction<'a>>,
   pub inst_scopes: Vec<usize>,
   pub scope_parents: Vec<Option<usize>>,

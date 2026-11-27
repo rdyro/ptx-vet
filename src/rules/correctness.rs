@@ -957,7 +957,8 @@ impl Rule for TmaStoreOrderingHazardRule {
   }
 }
 
-/// Rejects static `[sym + offset]` shared-memory accesses that exceed a declared `.shared` buffer size.
+/// Rejects static `[sym + offset]` or constant-offset register SMEM accesses (including `cp.async`)
+/// that exceed a declared `.shared` buffer size.
 pub struct SmemStaticOobRule;
 
 impl Rule for SmemStaticOobRule {
@@ -965,7 +966,7 @@ impl Rule for SmemStaticOobRule {
     "smem-static-oob"
   }
   fn summary(&self) -> &str {
-    "Rejects constant-offset [sym+off] shared-memory accesses exceeding a static .shared declaration"
+    "Rejects constant-offset [sym+off] shared-memory accesses (including cp.async) exceeding a static .shared declaration"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
@@ -982,46 +983,112 @@ impl Rule for SmemStaticOobRule {
     for d in &kernel.shared_decls {
       sizes.insert(d.name, d.bytes);
     }
+    let lookup = |r: &str, sc: usize| -> Option<usize> { kernel.scoped_regs.lookup(r, sc) };
 
-    for inst in &kernel.instructions {
-      let is_smem_op = (matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Shared)
-        || matches!(inst.opcode, "ldmatrix" | "stmatrix");
-      if !is_smem_op {
-        continue;
-      }
-      let access_bytes = if matches!(inst.opcode, "ldmatrix" | "stmatrix") {
-        16u64
-      } else {
-        u64::from(inst.transfer_bits().div_ceil(8))
-      };
-      for op in &inst.operands {
-        let Operand::Mem { base: None, regs, offset, raw } = op else {
-          continue;
+    let mut sym_regs: FastHashMap<usize, (&str, i64)> = FastHashMap::default();
+    for block in &kernel.blocks {
+      sym_regs.clear();
+      for idx in block.inst_range.clone() {
+        let inst = &kernel.instructions[idx];
+        let sc = kernel.inst_scopes[idx];
+
+        // Check SMEM operand on ld/st.shared, ldmatrix/stmatrix, and cp.async destination.
+        let smem_op_and_bytes: Option<(&Operand<'_>, u64)> = if inst.is_cp_async() {
+          let bytes = inst.operands.get(2).and_then(Operand::as_i64).unwrap_or(16).max(1) as u64;
+          inst.operands.first().map(|op| (op, bytes))
+        } else if matches!(inst.opcode, "ldmatrix" | "stmatrix") {
+          let op_idx = usize::from(inst.opcode == "ldmatrix");
+          inst.operands.get(op_idx).map(|op| (op, 16u64))
+        } else if matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Shared {
+          let op_idx = usize::from(inst.opcode == "ld");
+          inst.operands.get(op_idx).map(|op| (op, u64::from(inst.transfer_bits().div_ceil(8))))
+        } else {
+          None
         };
-        if !regs.is_empty() {
-          continue;
+
+        if let Some((Operand::Mem { base: _, regs, offset, raw }, access_bytes)) = smem_op_and_bytes {
+          let resolved: Option<(&str, i64)> = if regs.is_empty() {
+            let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+            let sym = inner.split(['+', '-']).next().unwrap_or("").trim();
+            sizes.contains_key(sym).then_some((sym, offset.unwrap_or(0)))
+          } else if regs.len() == 1 {
+            lookup(regs[0], sc)
+              .and_then(|id| sym_regs.get(&id).copied())
+              .map(|(sym, base_off)| (sym, base_off.saturating_add(offset.unwrap_or(0))))
+          } else {
+            None
+          };
+          if let Some((sym, off)) = resolved {
+            let limit = sizes[sym];
+            if off < 0 || (off as u64).saturating_add(access_bytes) > limit {
+              return vec![Finding {
+                rule_id: self.id().into(),
+                severity: Severity::Reject,
+                kernel: kernel.name.to_string(),
+                line: inst.line,
+                loop_depth: inst.loop_depth,
+                instruction: inst.format_short(),
+                count: 1,
+                why_slow: format!(
+                  "Static shared-memory access [{} + {}] ({}B) is out of bounds for `.shared {}` ({} bytes).",
+                  sym, off, access_bytes, sym, limit
+                ),
+                mgpu_fix: "Fix the SMEM byte offset or enlarge the static .shared allocation.".into(),
+              }];
+            }
+          }
         }
-        let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
-        let sym = inner.split(['+', '-']).next().unwrap_or("").trim();
-        let Some(&limit) = sizes.get(sym) else {
-          continue;
-        };
-        let off = offset.unwrap_or(0);
-        if off < 0 || (off as u64).saturating_add(access_bytes) > limit {
-          return vec![Finding {
-            rule_id: self.id().into(),
-            severity: Severity::Reject,
-            kernel: kernel.name.to_string(),
-            line: inst.line,
-            loop_depth: inst.loop_depth,
-            instruction: inst.format_short(),
-            count: 1,
-            why_slow: format!(
-              "Static shared-memory access [{} + {}] ({}B) is out of bounds for `.shared {}` ({} bytes).",
-              sym, off, access_bytes, sym, limit
-            ),
-            mgpu_fix: "Fix the SMEM byte offset or enlarge the static .shared allocation.".into(),
-          }];
+
+        // Track intra-block constant-offset symbolic SMEM pointers (`mov`/`cvta.to.shared`/`add`/`sub`).
+        let mut updated_dst: Option<(usize, (&str, i64))> = None;
+        if inst.predicate.is_none() {
+          if matches!(inst.opcode, "mov" | "cvta" | "cvt") && inst.operands.len() == 2 {
+            if let Some(Operand::Reg(dst)) = inst.operands.first() {
+              if let Some(dst_id) = lookup(dst, sc) {
+                match &inst.operands[1] {
+                  Operand::Ident(sym) if sizes.contains_key(sym) => {
+                    updated_dst = Some((dst_id, (sym, 0)));
+                  }
+                  Operand::Reg(src) => {
+                    if let Some(&val) = lookup(src, sc).and_then(|id| sym_regs.get(&id)) {
+                      updated_dst = Some((dst_id, val));
+                    }
+                  }
+                  _ => {}
+                }
+              }
+            }
+          } else if matches!(inst.opcode, "add" | "sub")
+            && inst.operands.len() == 3
+            && inst.dtype.is_some_and(crate::ir::DataType::is_int)
+          {
+            if let Some(Operand::Reg(dst)) = inst.operands.first() {
+              if let Some(dst_id) = lookup(dst, sc) {
+                let is_32 = inst.dtype.map_or(0, crate::ir::DataType::bit_width) == 32;
+                let norm = |v: i64| if is_32 { (v as i32) as i64 } else { v };
+                let sign = if inst.opcode == "sub" { -1i64 } else { 1i64 };
+                if let (Operand::Reg(src), Some(imm)) = (&inst.operands[1], inst.operands[2].as_i64()) {
+                  if let Some(&(sym, off)) = lookup(src, sc).and_then(|id| sym_regs.get(&id)) {
+                    updated_dst = Some((dst_id, (sym, off.saturating_add(norm(imm).saturating_mul(sign)))));
+                  }
+                } else if inst.opcode == "add" {
+                  if let (Some(imm), Operand::Reg(src)) = (inst.operands[1].as_i64(), &inst.operands[2]) {
+                    if let Some(&(sym, off)) = lookup(src, sc).and_then(|id| sym_regs.get(&id)) {
+                      updated_dst = Some((dst_id, (sym, off.saturating_add(norm(imm)))));
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        inst.for_each_dst_reg(|r| {
+          if let Some(id) = lookup(r, sc) {
+            sym_regs.remove(&id);
+          }
+        });
+        if let Some((dst_id, val)) = updated_dst {
+          sym_regs.insert(dst_id, val);
         }
       }
     }
@@ -1098,13 +1165,12 @@ impl Rule for SmemLoopBarrierHazardRule {
           }
         }
       }
-      if !has_bar || !has_write || !has_read || has_multistage_cp_wait {
+      if !has_bar || !has_read {
         continue;
       }
 
       // 1. Propagate `read_since_bar` inside `lp` WITHOUT crossing back-edge to `lp.header`,
-      //    so `read_at_header_entry` is true iff some back-edge reaches `lp.header` with an
-      //    unbarriered SMEM read live.
+      //    so `out_read[b]` is true iff `b` can exit with an unbarriered SMEM read live.
       let mut out_read: FastHashMap<usize, bool> = FastHashMap::default();
       for &bid in &lp.body {
         out_read.insert(bid, false);
@@ -1137,48 +1203,817 @@ impl Rule for SmemLoopBarrierHazardRule {
         }
       }
 
-      let back_edge_has_live_read = kernel.blocks[lp.header]
-        .preds
-        .iter()
-        .any(|p| lp.body.contains(p) && *out_read.get(p).unwrap_or(&false));
-      if !back_edge_has_live_read {
-        continue;
-      }
-
-      // 2. Starting from `lp.header` with live unbarriered read from previous iter, see if any
-      //    SMEM write is reachable BEFORE hitting a CTA `bar.sync`.
-      let mut visited = std::collections::BTreeSet::new();
-      let mut stack = vec![lp.header];
-      visited.insert(lp.header);
-      while let Some(bid) = stack.pop() {
-        let mut hit_bar = false;
-        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
-          if is_cta_bar(inst) {
-            hit_bar = true;
-            break;
-          }
-          if is_smem_write(inst) {
-            return vec![Finding {
-              rule_id: self.id().into(),
-              severity: Severity::Reject,
-              kernel: kernel.name.to_string(),
-              line: inst.line,
-              loop_depth: lp.depth,
-              instruction: inst.format_short(),
-              count: 1,
-              why_slow: "Loop-tail SMEM read reaches this loop-head SMEM write across the back-edge with zero intervening bar.sync; a fast warp can overwrite SMEM while a slower warp is still reading the previous iteration (WAR race).".into(),
-              mgpu_fix: "Insert `bar.sync 0;` after the loop's SMEM consumers (or move the stage-swap barrier to the loop tail) before overwriting SMEM in the next iteration.".into(),
-            }];
-          }
-        }
-        if !hit_bar {
-          for &s in &kernel.blocks[bid].succs {
-            if s != lp.header && lp.body.contains(&s) && visited.insert(s) {
-              stack.push(s);
+      // 2a. Back-edge WAR check (single-stage loops only: multistage cp.async alternates stage slots).
+      if has_write && !has_multistage_cp_wait {
+        let back_edge_has_live_read = kernel.blocks[lp.header]
+          .preds
+          .iter()
+          .any(|p| lp.body.contains(p) && *out_read.get(p).unwrap_or(&false));
+        if back_edge_has_live_read {
+          let mut visited = std::collections::BTreeSet::new();
+          let mut stack = vec![lp.header];
+          visited.insert(lp.header);
+          while let Some(bid) = stack.pop() {
+            let mut hit_bar = false;
+            for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+              if is_cta_bar(inst) {
+                hit_bar = true;
+                break;
+              }
+              if is_smem_write(inst) {
+                return vec![Finding {
+                  rule_id: self.id().into(),
+                  severity: Severity::Reject,
+                  kernel: kernel.name.to_string(),
+                  line: inst.line,
+                  loop_depth: lp.depth,
+                  instruction: inst.format_short(),
+                  count: 1,
+                  why_slow: "Loop-tail SMEM read reaches this loop-head SMEM write across the back-edge with zero intervening bar.sync; a fast warp can overwrite SMEM while a slower warp is still reading the previous iteration (WAR race).".into(),
+                  mgpu_fix: "Insert `bar.sync 0;` after the loop's SMEM consumers (or move the stage-swap barrier to the loop tail) before overwriting SMEM in the next iteration.".into(),
+                }];
+              }
+            }
+            if !hit_bar {
+              for &s in &kernel.blocks[bid].succs {
+                if s != lp.header && lp.body.contains(&s) && visited.insert(s) {
+                  stack.push(s);
+                }
+              }
             }
           }
         }
       }
+
+      // 2b. Post-loop SMEM reuse WAR check (single aliased `.shared` buffer — including `.extern .shared`):
+      //     A loop exit edge carrying an unbarriered SMEM read (including across a back-edge into a
+      //     top-tested loop header) into a post-loop SMEM write without an intervening CTA `bar.sync`
+      //     allows fast warps to clobber SMEM while slower warps still read the final iteration.
+      if kernel.total_shared_decls == 1 {
+        let mut exit_live = out_read.clone();
+        let back_edge_live = kernel.blocks[lp.header]
+          .preds
+          .iter()
+          .any(|p| lp.body.contains(p) && *out_read.get(p).unwrap_or(&false));
+        if back_edge_live {
+          let mut bstack = vec![lp.header];
+          let mut bvis = std::collections::BTreeSet::new();
+          bvis.insert(lp.header);
+          while let Some(bid) = bstack.pop() {
+            let mut hit_bar = false;
+            for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+              if is_cta_bar(inst) {
+                hit_bar = true;
+                break;
+              }
+            }
+            if !hit_bar {
+              exit_live.insert(bid, true);
+              for &s in &kernel.blocks[bid].succs {
+                if lp.body.contains(&s) && bvis.insert(s) {
+                  bstack.push(s);
+                }
+              }
+            }
+          }
+        }
+        let mut visited = std::collections::BTreeSet::new();
+        let mut stack = Vec::new();
+        for &bid in &lp.body {
+          if *exit_live.get(&bid).unwrap_or(&false) {
+            for &s in &kernel.blocks[bid].succs {
+              if !lp.body.contains(&s) && visited.insert(s) {
+                stack.push(s);
+              }
+            }
+          }
+        }
+        while let Some(bid) = stack.pop() {
+          let mut hit_bar = false;
+          for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+            if is_cta_bar(inst) {
+              hit_bar = true;
+              break;
+            }
+            if is_smem_write(inst) {
+              return vec![Finding {
+                rule_id: self.id().into(),
+                severity: Severity::Reject,
+                kernel: kernel.name.to_string(),
+                line: inst.line,
+                loop_depth: inst.loop_depth,
+                instruction: inst.format_short(),
+                count: 1,
+                why_slow: "Post-loop SMEM write reuses the shared buffer after loop SMEM reads with zero intervening bar.sync; fast warps exiting the loop can overwrite SMEM while slower warps are still reading the final iteration (WAR race).".into(),
+                mgpu_fix: "Insert `bar.sync 0;` after the loop before reusing shared memory in the epilogue (e.g. for warp reduction).".into(),
+              }];
+            }
+          }
+          if !hit_bar {
+            for &s in &kernel.blocks[bid].succs {
+              if !lp.body.contains(&s) && visited.insert(s) {
+                stack.push(s);
+              }
+            }
+          }
+        }
+      }
+    }
+    Vec::new()
+  }
+}
+
+/// Global memory address operand + kind helper shared by tail-OOB and u32-overflow rules.
+fn gmem_addr_operand<'a>(inst: &'a Instruction<'a>) -> Option<(&'a Operand<'a>, bool)> {
+  // Returns `(addr_operand, is_store)`.
+  if inst.is_cp_async() {
+    return inst.operands.get(1).map(|op| (op, false));
+  }
+  if inst.state_space != StateSpace::Global {
+    return None;
+  }
+  match inst.opcode {
+    "ld" => inst.operands.get(1).map(|op| (op, false)),
+    "st" | "red" => inst.operands.first().map(|op| (op, true)),
+    "atom" => {
+      if matches!(inst.operands.first(), Some(Operand::Mem { .. })) {
+        inst.operands.first().map(|op| (op, true))
+      } else {
+        inst.operands.get(1).map(|op| (op, true))
+      }
+    }
+    _ => None,
+  }
+}
+
+/// Rejects kernels that bounds-check a CTA grid axis (`%ctaid.{x,y,z}`) on some global memory ops
+/// (proving non-tile-multiple support) yet leave another global memory op on that same CTA axis
+/// unguarded (no predicate, no dominating branch guard, no `cp.async` src-size, and no index clamp).
+pub struct UnguardedGmemTailOobRule;
+
+impl Rule for UnguardedGmemTailOobRule {
+  fn id(&self) -> &str {
+    "unguarded-gmem-tail-oob"
+  }
+  fn summary(&self) -> &str {
+    "Rejects unguarded global memory reads/cp.async/tiled stores along a CTA axis that is bounds-checked elsewhere in the kernel"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    let nb = kernel.blocks.len();
+    let num_regs = kernel.scoped_regs.num_regs;
+    if nb == 0 || nb > 512 || num_regs == 0 || kernel.instructions.is_empty() {
+      return Vec::new();
+    }
+    if !kernel.instructions.iter().any(|i| gmem_addr_operand(i).is_some()) {
+      return Vec::new();
+    }
+
+    let lookup = |r: &str, sc: usize| -> Option<usize> { kernel.scoped_regs.lookup(r, sc) };
+
+    // Per-register 16-bit taint mask:
+    // bits 0..3: CTA axes (%ctaid.x=1, %ctaid.y=2, %ctaid.z=4)
+    // bit 3 (0x08): derived from %nctaid.* (grid dims, e.g. L2 swizzle)
+    // bits 4..7: CTA axes clamped/wrapped via non-grid min/rem/selp
+    // bit 7 (0x80): depends on %tid.* / %laneid (distinguishes tiled ops from 1-per-CTA metadata/reduction slots)
+    // bit 8 (0x100): L2-swizzle `in_grp = rem(pid, grp_sz)` marker so grouped vs ungrouped axes separate cleanly
+    const AXIS_MASK: u16 = 0x0007;
+    const NCTAID_BIT: u16 = 0x0008;
+    const CLAMP_SHIFT: u16 = 4;
+    const TID_BIT: u16 = 0x0080;
+    const SWIZ_REM_BIT: u16 = 0x0100;
+
+    // 1. CFG fixed-point taint propagation across blocks (monotonic join = bitwise OR).
+    let mut reg_out = vec![0u16; nb * num_regs];
+    let mut cur = vec![0u16; num_regs];
+    let step_inst = |idx: usize, state: &mut [u16]| {
+      let inst = &kernel.instructions[idx];
+      let sc = kernel.inst_scopes[idx];
+      let mut src_m = 0u16;
+      // Exclude predicate when propagating data value taint (predicate is handled for selp below).
+      let mut has_dst = false;
+      inst.for_each_dst_reg(|_| has_dst = true);
+      let skip_n = usize::from(has_dst && inst.opcode != "wgmma");
+      for op in inst.operands.iter().skip(skip_n) {
+        op.for_each_reg(|r| match r {
+          "%ctaid.x" => src_m |= 1,
+          "%ctaid.y" => src_m |= 2,
+          "%ctaid.z" => src_m |= 4,
+          "%nctaid.x" | "%nctaid.y" | "%nctaid.z" => src_m |= NCTAID_BIT,
+          "%tid.x" | "%tid.y" | "%tid.z" | "%laneid" => src_m |= TID_BIT,
+          _ => {
+            if let Some(id) = lookup(r, sc) {
+              src_m |= state[id];
+            }
+          }
+        });
+      }
+      // `setp` only represents a dynamic tensor-dimension bounds check when BOTH compared operands
+      // are non-immediate registers (e.g. `setp.lt.u32 %p, %col, %N`), not a constant CTA role
+      // dispatch (`setp.lt.u32 %p, %bid, 16`).
+      // `setp` only represents a dynamic tensor-dimension bounds check when BOTH compared operands
+      // are non-immediate registers (e.g. `setp.lt.u32 %p, %col, %N`), not a constant CTA role
+      // dispatch (`setp.lt.u32 %p, %bid, 16`). For chained `setp.<cmp>.<boolOp> %p, a, b, %q`,
+      // preserve any bounds-check taint carried by the chained predicate operand `%q`.
+      if inst.opcode == "ld" && inst.state_space != StateSpace::Param {
+        src_m = 0;
+      } else if inst.opcode == "setp" {
+        let both_regs = matches!(
+          (inst.operands.get(1), inst.operands.get(2)),
+          (Some(Operand::Reg(_)), Some(Operand::Reg(_)))
+        );
+        if !both_regs {
+          src_m = 0;
+          if let Some(op3) = inst.operands.get(3) {
+            op3.for_each_reg(|r| {
+              if let Some(id) = lookup(r, sc) {
+                src_m |= state[id] & (AXIS_MASK | TID_BIT);
+              }
+            });
+          }
+        } else {
+          src_m &= AXIS_MASK | TID_BIT;
+        }
+      } else if inst.opcode == "div" && (src_m & NCTAID_BIT) != 0 && (src_m & 0x03) == 0x03 {
+        // L2 CTA swizzle de-linearization:
+        //   grp_id = div(pid, grp_sz) -> grouped axis (bit 2)
+        //   other  = div(in_grp, grp_m) where in_grp = rem(pid, grp_sz) -> ungrouped axis (bit 1)
+        let axis = if (src_m & SWIZ_REM_BIT) != 0 { 1 } else { 2 };
+        src_m = (src_m & !(AXIS_MASK | SWIZ_REM_BIT | NCTAID_BIT)) | axis;
+      } else if inst.opcode == "rem" && (src_m & NCTAID_BIT) != 0 && (src_m & 0x03) == 0x03 {
+        if (src_m & SWIZ_REM_BIT) != 0 {
+          // rem(in_grp, grp_m) -> intra-group offset along grouped axis (bit 2)
+          src_m = (src_m & !(AXIS_MASK | SWIZ_REM_BIT | NCTAID_BIT)) | 2;
+        } else {
+          // in_grp = rem(pid, grp_sz)
+          src_m |= SWIZ_REM_BIT;
+        }
+      } else if inst.opcode == "min" || inst.opcode == "rem" {
+        if (src_m & NCTAID_BIT) == 0 {
+          src_m |= (src_m & AXIS_MASK) << CLAMP_SHIFT;
+        }
+      } else if inst.opcode == "selp" {
+        if let Some(Operand::Reg(pred)) = inst.operands.get(3) {
+          if let Some(pid) = lookup(pred, sc) {
+            let pm = state[pid] & AXIS_MASK;
+            src_m |= pm << CLAMP_SHIFT;
+          }
+        }
+      }
+      let unpred = inst.predicate.is_none();
+      inst.for_each_dst_reg(|r| {
+        if let Some(id) = lookup(r, sc) {
+          if unpred {
+            state[id] = src_m;
+          } else {
+            state[id] |= src_m;
+          }
+        }
+      });
+    };
+
+    let mut changed = true;
+    let mut iters = 0usize;
+    let max_iters = nb.saturating_mul(2).max(32);
+    while changed && iters < max_iters {
+      changed = false;
+      iters += 1;
+      for &bid in &kernel.rpo {
+        cur.fill(0);
+        for &p in &kernel.blocks[bid].preds {
+          let prow = p * num_regs;
+          for r in 0..num_regs {
+            cur[r] |= reg_out[prow + r];
+          }
+        }
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          step_inst(idx, &mut cur);
+        }
+        let row = bid * num_regs;
+        for r in 0..num_regs {
+          if cur[r] != reg_out[row + r] {
+            reg_out[row + r] = cur[r];
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // 2. Compute strict dominators (`dom`) and post-dominators (`pdom`) over CFG blocks.
+    let bwords = nb.div_ceil(64);
+    let tail_mask = if nb.is_multiple_of(64) { !0u64 } else { (1u64 << (nb % 64)) - 1 };
+
+    let mut dom = vec![!0u64; nb * bwords];
+    for b in 0..nb {
+      dom[b * bwords + bwords - 1] = tail_mask;
+    }
+    dom[..bwords].fill(0);
+    dom[0] = 1;
+    let mut acc = vec![0u64; bwords];
+    let mut dchanged = true;
+    let mut diters = 0usize;
+    while dchanged && diters < nb.saturating_mul(2).max(64) {
+      dchanged = false;
+      diters += 1;
+      for &bid in &kernel.rpo {
+        if bid == 0 {
+          continue;
+        }
+        let preds = &kernel.blocks[bid].preds;
+        if preds.is_empty() {
+          continue;
+        }
+        let p0 = preds[0] * bwords;
+        acc.copy_from_slice(&dom[p0..p0 + bwords]);
+        for &p in &preds[1..] {
+          let prow = p * bwords;
+          for w in 0..bwords {
+            acc[w] &= dom[prow + w];
+          }
+        }
+        acc[bid / 64] |= 1u64 << (bid % 64);
+        let row = bid * bwords;
+        for w in 0..bwords {
+          if acc[w] != dom[row + w] {
+            dom[row + w] = acc[w];
+            dchanged = true;
+          }
+        }
+      }
+    }
+
+    let mut pdom = vec![!0u64; nb * bwords];
+    for b in 0..nb {
+      pdom[b * bwords + bwords - 1] = tail_mask;
+      if kernel.blocks[b].succs.is_empty() {
+        pdom[b * bwords..(b + 1) * bwords].fill(0);
+        pdom[b * bwords + b / 64] = 1u64 << (b % 64);
+      }
+    }
+    let mut pchanged = true;
+    let mut piters = 0usize;
+    while pchanged && piters < nb.saturating_mul(2).max(64) {
+      pchanged = false;
+      piters += 1;
+      for &bid in kernel.rpo.iter().rev() {
+        let succs = &kernel.blocks[bid].succs;
+        if succs.is_empty() {
+          continue;
+        }
+        let s0 = succs[0] * bwords;
+        acc.copy_from_slice(&pdom[s0..s0 + bwords]);
+        for &s in &succs[1..] {
+          let srow = s * bwords;
+          for w in 0..bwords {
+            acc[w] &= pdom[srow + w];
+          }
+        }
+        acc[bid / 64] |= 1u64 << (bid % 64);
+        let row = bid * bwords;
+        for w in 0..bwords {
+          if acc[w] != pdom[row + w] {
+            pdom[row + w] = acc[w];
+            pchanged = true;
+          }
+        }
+      }
+    }
+
+    // 3. Block `c` is control-guarded by conditional branch `b` iff `b` strictly dominates `c`,
+    //    `c` does NOT post-dominate `b` (excludes loop exits & normal join points), AND `c` is
+    //    reachable from a proper subset of `b`'s successors without re-entering `b` (excludes
+    //    reconverged blocks when one arm has an early exit). Skip self-loop latches.
+    let mut dom_guard = vec![0u8; nb];
+    let mut reach_cnt = vec![0u16; nb];
+    let mut seen = vec![false; nb];
+    let mut stack = Vec::new();
+    for &b in &kernel.rpo {
+      let succs = &kernel.blocks[b].succs;
+      if succs.len() < 2 || succs.contains(&b) {
+        continue;
+      }
+      let Some(last_idx) = kernel.blocks[b].inst_range.end.checked_sub(1) else {
+        continue;
+      };
+      let last = &kernel.instructions[last_idx];
+      if last.opcode != "bra" {
+        continue;
+      }
+      let Some(pred) = &last.predicate else {
+        continue;
+      };
+      let sc = kernel.inst_scopes[last_idx];
+      let Some(pid) = lookup(pred.reg, sc) else {
+        continue;
+      };
+      let g = (reg_out[b * num_regs + pid] & AXIS_MASK) as u8;
+      if g == 0 {
+        continue;
+      }
+      let brow = b * bwords;
+      reach_cnt.fill(0);
+      for &s in succs {
+        if (pdom[brow + s / 64] & (1u64 << (s % 64))) != 0 {
+          continue;
+        }
+        seen.fill(false);
+        stack.clear();
+        seen[s] = true;
+        stack.push(s);
+        while let Some(c) = stack.pop() {
+          reach_cnt[c] += 1;
+          for &ns in &kernel.blocks[c].succs {
+            if ns != b && (pdom[brow + ns / 64] & (1u64 << (ns % 64))) == 0 && !seen[ns] {
+              seen[ns] = true;
+              stack.push(ns);
+            }
+          }
+        }
+      }
+      let n_succ = succs.len() as u16;
+      for c in 0..nb {
+        if c != b && reach_cnt[c] > 0 && reach_cnt[c] < n_succ {
+          let b_dom_c = (dom[c * bwords + b / 64] & (1u64 << (b % 64))) != 0;
+          if b_dom_c {
+            dom_guard[c] |= g;
+          }
+        }
+      }
+    }
+
+    // 4. Inspect every global memory op: record which CTA axes have explicit bounds checks
+    //    (branch/predicate/cp.async src-size — NOT mere `rem` ring-buffer wraps), then flag any
+    //    unguarded cp.async or thread-tiled global read/store along a bounds-checked CTA axis.
+    struct GmemSite {
+      inst_idx: usize,
+      addr_axes: u8,
+      guarded_axes: u8,
+      is_store: bool,
+      check_candidate: bool,
+    }
+    let mut sites: Vec<GmemSite> = Vec::new();
+    let mut checked_axes = 0u8;
+    let mut checked_store_axes = 0u8;
+
+    for &bid in &kernel.rpo {
+      cur.fill(0);
+      for &p in &kernel.blocks[bid].preds {
+        let prow = p * num_regs;
+        for r in 0..num_regs {
+          cur[r] |= reg_out[prow + r];
+        }
+      }
+      let bg = dom_guard[bid];
+      for idx in kernel.blocks[bid].inst_range.clone() {
+        let inst = &kernel.instructions[idx];
+        let sc = kernel.inst_scopes[idx];
+        if let Some((addr_op, is_store)) = gmem_addr_operand(inst) {
+          let mut am = 0u16;
+          addr_op.for_each_reg(|r| {
+            if let Some(id) = lookup(r, sc) {
+              am |= cur[id];
+            }
+          });
+          let addr_axes = (am & AXIS_MASK) as u8;
+          if addr_axes != 0 {
+            let mut explicit_guard = bg;
+            if let Some(pred) = &inst.predicate {
+              if let Some(pid) = lookup(pred.reg, sc) {
+                explicit_guard |= (cur[pid] & AXIS_MASK) as u8;
+              }
+            }
+            if inst.is_cp_async() && inst.operands.len() >= 4 {
+              let mut sm = 0u8;
+              inst.operands[3].for_each_reg(|r| {
+                if let Some(id) = lookup(r, sc) {
+                  sm |= (cur[id] & AXIS_MASK) as u8;
+                }
+              });
+              explicit_guard |= sm;
+            }
+            let clamp_guard = ((am >> CLAMP_SHIFT) & AXIS_MASK) as u8;
+            let guarded = explicit_guard | clamp_guard;
+            let g_hit = addr_axes & explicit_guard;
+            checked_axes |= g_hit;
+            if is_store {
+              checked_store_axes |= g_hit;
+            }
+            // Skip CTA-uniform 1-per-CTA metadata/reduction slots (`tile_meta[ctaid]`, `block_max[ctaid]`),
+            // while always checking `cp.async` tile copies and thread-indexed global loads/stores.
+            let check_candidate = inst.is_cp_async() || (am & TID_BIT) != 0;
+            sites.push(GmemSite { inst_idx: idx, addr_axes, guarded_axes: guarded, is_store, check_candidate });
+          }
+        }
+        step_inst(idx, &mut cur);
+      }
+    }
+
+    if checked_axes == 0 {
+      return Vec::new();
+    }
+    let axis_name = |m: u8| -> &'static str {
+      match m {
+        1 => "%ctaid.x",
+        2 => "%ctaid.y",
+        4 => "%ctaid.z",
+        3 => "%ctaid.x/%ctaid.y",
+        5 => "%ctaid.x/%ctaid.z",
+        6 => "%ctaid.y/%ctaid.z",
+        _ => "%ctaid.{x,y,z}",
+      }
+    };
+
+    let mut offenders: Vec<(usize, u8)> = Vec::new();
+    for s in &sites {
+      let relevant = if s.is_store { checked_store_axes } else { checked_axes };
+      let missing = (s.addr_axes & relevant) & !s.guarded_axes;
+      if s.check_candidate && missing != 0 {
+        offenders.push((s.inst_idx, missing));
+      }
+    }
+    if let Some(&(first_idx, missing)) = offenders.first() {
+      let inst = &kernel.instructions[first_idx];
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line: inst.line,
+        loop_depth: inst.loop_depth,
+        instruction: inst.format_short(),
+        count: offenders.len(),
+        why_slow: format!(
+          "Unguarded global memory access along {} while other global accesses in this kernel bounds-check {} (non-tile-multiple shapes will read/write out of bounds).",
+          axis_name(missing),
+          axis_name(missing)
+        ),
+        mgpu_fix: "Guard this access with a bounds check on the CTA coordinate (`setp.lt` + `@%p`/branch, `min`/`selp` clamp, or `cp.async` 4th `src-size` operand).".into(),
+      }];
+    }
+    Vec::new()
+  }
+}
+
+/// Flags 32-bit `mul.lo`/`mad.lo` dynamic-stride offset arithmetic widened to 64-bit for global memory
+/// pointers, which silently wraps modulo 2^32 on large tensors (>= 4 GB bytes or >= 2^32 elements).
+pub struct U32GmemOffsetOverflowRule;
+
+impl Rule for U32GmemOffsetOverflowRule {
+  fn id(&self) -> &str {
+    "u32-gmem-offset-overflow"
+  }
+  fn summary(&self) -> &str {
+    "Flags 32-bit dynamic mul.lo/mad.lo global pointer offset arithmetic that wraps at 4 GB / 2^32 elements"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    let nb = kernel.blocks.len();
+    let num_regs = kernel.scoped_regs.num_regs;
+    if nb == 0 || num_regs == 0 || kernel.instructions.is_empty() {
+      return Vec::new();
+    }
+    if !kernel.instructions.iter().any(|i| gmem_addr_operand(i).is_some()) {
+      return Vec::new();
+    }
+    let lookup = |r: &str, sc: usize| -> Option<usize> { kernel.scoped_regs.lookup(r, sc) };
+
+    // Taint bits per register:
+    // 1  = MUL32_DYN: 32-bit mul.lo/mad.lo with two dynamic non-CTA-small register multiplicands
+    // 2  = MUL32_BYTE: MUL32_DYN further byte-scaled in 32-bit (shl.b32 >= 1 or mul.lo >= 2)
+    // 4  = WIDE_ELEM: MUL32_DYN widened via cvt.{u64,s64}.{u32,s32} or mul/mad.wide.{u32,s32}
+    // 8  = WIDE_BYTE: MUL32_BYTE widened via cvt.{u64,s64}.{u32,s32} (wraps at 4 GB bytes!)
+    // 16 = CTA_SMALL: derived solely from hardware-bounded intra-CTA regs (%tid/%ntid/%laneid/%warpid)
+    // 32 = NON_CTA_SMALL: poisoned on any write NOT provably CTA-small (turns OR-join into MUST-CTA-small!)
+    const MUL32_DYN: u8 = 1;
+    const MUL32_BYTE: u8 = 2;
+    const WIDE_ELEM: u8 = 4;
+    const WIDE_BYTE: u8 = 8;
+    const CTA_SMALL: u8 = 16;
+    const NON_CTA_SMALL: u8 = 32;
+
+    let is_cta_small_special = |r: &str| {
+      matches!(
+        r,
+        "%tid.x" | "%tid.y" | "%tid.z" | "%ntid.x" | "%ntid.y" | "%ntid.z" | "%laneid" | "%warpid" | "%nwarpid"
+      )
+    };
+
+    let step_inst = |idx: usize, state: &mut [u8]| {
+      let inst = &kernel.instructions[idx];
+      let sc = kernel.inst_scopes[idx];
+      let bits = inst.dtype.map_or(0, |d| d.bit_width());
+      let op_taint = |oi: usize, st: &[u8]| -> u8 {
+        let mut m = 0u8;
+        if let Some(op) = inst.operands.get(oi) {
+          op.for_each_reg(|r| {
+            if is_cta_small_special(r) {
+              m |= CTA_SMALL;
+            } else if let Some(id) = lookup(r, sc) {
+              m |= st[id];
+            }
+          });
+        }
+        m
+      };
+      // Register is provably hardware-bounded CTA-small on ALL reaching paths.
+      let op_reg_is_cta_small = |oi: usize, st: &[u8]| -> bool {
+        let Some(Operand::Reg(r)) = inst.operands.get(oi) else {
+          return false;
+        };
+        is_cta_small_special(r)
+          || lookup(r, sc).is_some_and(|id| (st[id] & CTA_SMALL) != 0 && (st[id] & NON_CTA_SMALL) == 0)
+      };
+      // Either a CTA-small register or a small constant (|c| <= 1024).
+      let op_is_cta_small_or_imm = |oi: usize, st: &[u8]| -> bool {
+        if let Some(c) = inst.operands.get(oi).and_then(Operand::as_i64) {
+          return c.unsigned_abs() <= 1024;
+        }
+        op_reg_is_cta_small(oi, st)
+      };
+
+      let mut dst_taint = 0u8;
+      if matches!(inst.opcode, "mul" | "mad") && inst.has_exact_mod("lo") && bits == 32 {
+        let a_reg = matches!(inst.operands.get(1), Some(Operand::Reg(_)));
+        let b_reg = matches!(inst.operands.get(2), Some(Operand::Reg(_)));
+        let t1 = op_taint(1, state);
+        let t2 = op_taint(2, state);
+        let t3 = op_taint(3, state);
+        let any_cta_reg = op_reg_is_cta_small(1, state) || op_reg_is_cta_small(2, state);
+        let both_cta_small = any_cta_reg && op_is_cta_small_or_imm(1, state) && op_is_cta_small_or_imm(2, state);
+        if a_reg && b_reg && !both_cta_small {
+          dst_taint |= MUL32_DYN | ((t1 | t2 | t3) & (MUL32_DYN | MUL32_BYTE));
+        } else if both_cta_small && (inst.opcode == "mul" || op_is_cta_small_or_imm(3, state)) {
+          dst_taint |= CTA_SMALL;
+        } else {
+          let imm = inst.operands.get(2).and_then(Operand::as_i64).or_else(|| inst.operands.get(1).and_then(Operand::as_i64));
+          let src_mul = (t1 | t2) & (MUL32_DYN | MUL32_BYTE);
+          if src_mul != 0 && imm.is_some_and(|c| c.unsigned_abs() >= 2) {
+            dst_taint |= MUL32_DYN | MUL32_BYTE;
+          } else {
+            dst_taint |= (t1 | t2 | t3) & (MUL32_DYN | MUL32_BYTE);
+          }
+        }
+      } else if inst.opcode == "shl" && bits == 32 {
+        let t1 = op_taint(1, state);
+        let shift_opt = inst.operands.get(2).and_then(Operand::as_i64);
+        let shift = shift_opt.unwrap_or(1);
+        if (t1 & (MUL32_DYN | MUL32_BYTE)) != 0 && shift >= 1 {
+          dst_taint |= MUL32_DYN | MUL32_BYTE;
+        } else if op_reg_is_cta_small(1, state) && shift_opt.is_some_and(|s| (0..=8).contains(&s)) {
+          dst_taint |= CTA_SMALL;
+        }
+      } else if inst.opcode == "cvt" && inst.modifiers.iter().any(|&m| matches!(m, "u64" | "s64")) {
+        let t1 = op_taint(1, state);
+        if (t1 & MUL32_BYTE) != 0 {
+          dst_taint |= WIDE_BYTE | WIDE_ELEM;
+        } else if (t1 & MUL32_DYN) != 0 {
+          dst_taint |= WIDE_ELEM;
+        }
+      } else if matches!(inst.opcode, "mul" | "mad") && inst.has_exact_mod("wide") && bits == 32 {
+        // `mul/mad.wide` performs the byte-scaling multiplication in 64-bit, so any prior 32-bit
+        // dynamic product wraps at 2^32 elements (`WIDE_ELEM` Warn), not 4 GB bytes.
+        let t12 = op_taint(1, state) | op_taint(2, state);
+        if (t12 & (MUL32_DYN | MUL32_BYTE)) != 0 {
+          dst_taint |= WIDE_ELEM;
+        }
+        if inst.opcode == "mad" {
+          dst_taint |= op_taint(3, state) & (WIDE_ELEM | WIDE_BYTE);
+        }
+      } else if matches!(inst.opcode, "add" | "sub" | "or" | "mov" | "selp" | "shl" | "shr" | "and" | "cvta")
+        || (matches!(inst.opcode, "mul" | "mad") && bits == 64)
+      {
+        let m = op_taint(1, state) | op_taint(2, state) | op_taint(3, state);
+        if bits == 64 || inst.opcode == "cvta" {
+          dst_taint |= m & (WIDE_ELEM | WIDE_BYTE);
+        } else if bits == 32 {
+          dst_taint |= m & (MUL32_DYN | MUL32_BYTE);
+          if (dst_taint & (MUL32_DYN | MUL32_BYTE)) == 0
+            && ((matches!(inst.opcode, "mov" | "and" | "shr") && op_reg_is_cta_small(1, state))
+              || (matches!(inst.opcode, "add" | "sub" | "or")
+                && (op_reg_is_cta_small(1, state) || op_reg_is_cta_small(2, state))
+                && op_is_cta_small_or_imm(1, state)
+                && op_is_cta_small_or_imm(2, state)))
+          {
+            dst_taint |= CTA_SMALL;
+          }
+        }
+      }
+
+      // Any write that does NOT provably produce a CTA-small value sets NON_CTA_SMALL so OR-joins
+      // and predicated writes conservatively poison CTA_SMALL.
+      if (dst_taint & CTA_SMALL) == 0 {
+        dst_taint |= NON_CTA_SMALL;
+      }
+
+      let unpred = inst.predicate.is_none();
+      inst.for_each_dst_reg(|r| {
+        if let Some(id) = lookup(r, sc) {
+          if unpred {
+            state[id] = dst_taint;
+          } else {
+            state[id] |= dst_taint;
+          }
+        }
+      });
+    };
+
+    let mut reg_out = vec![0u8; nb * num_regs];
+    let mut cur = vec![0u8; num_regs];
+    let mut changed = true;
+    let mut iters = 0usize;
+    let max_iters = nb.saturating_mul(2).max(32);
+    while changed && iters < max_iters {
+      changed = false;
+      iters += 1;
+      for &bid in &kernel.rpo {
+        cur.fill(0);
+        for &p in &kernel.blocks[bid].preds {
+          let prow = p * num_regs;
+          for r in 0..num_regs {
+            cur[r] |= reg_out[prow + r];
+          }
+        }
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          step_inst(idx, &mut cur);
+        }
+        let row = bid * num_regs;
+        for r in 0..num_regs {
+          if cur[r] != reg_out[row + r] {
+            reg_out[row + r] = cur[r];
+            changed = true;
+          }
+        }
+      }
+    }
+
+    let mut byte_hits: Vec<usize> = Vec::new();
+    let mut elem_hits: Vec<usize> = Vec::new();
+    for &bid in &kernel.rpo {
+      cur.fill(0);
+      for &p in &kernel.blocks[bid].preds {
+        let prow = p * num_regs;
+        for r in 0..num_regs {
+          cur[r] |= reg_out[prow + r];
+        }
+      }
+      for idx in kernel.blocks[bid].inst_range.clone() {
+        let inst = &kernel.instructions[idx];
+        let sc = kernel.inst_scopes[idx];
+        if let Some((addr_op, _)) = gmem_addr_operand(inst) {
+          let mut am = 0u8;
+          addr_op.for_each_reg(|r| {
+            if let Some(id) = lookup(r, sc) {
+              am |= cur[id];
+            }
+          });
+          if (am & WIDE_BYTE) != 0 {
+            byte_hits.push(idx);
+          } else if (am & WIDE_ELEM) != 0 {
+            elem_hits.push(idx);
+          }
+        }
+        step_inst(idx, &mut cur);
+      }
+    }
+
+    if let Some(&first_idx) = byte_hits.first() {
+      let inst = &kernel.instructions[first_idx];
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line: inst.line,
+        loop_depth: inst.loop_depth,
+        instruction: inst.format_short(),
+        count: byte_hits.len(),
+        why_slow: "Global pointer offset computes dynamic row*stride AND byte scaling in 32-bit (mul.lo/mad.lo + shl.b32) before widening to 64-bit, silently wrapping modulo 4 GB on large tensors.".into(),
+        mgpu_fix: "Compute 2D/3D global byte offsets in 64-bit using `mul.wide.u32` + `add.u64` + `shl.b64` instead of widening a 32-bit `mul.lo`/`mad.lo`.".into(),
+      }];
+    }
+    if let Some(&first_idx) = elem_hits.first() {
+      let inst = &kernel.instructions[first_idx];
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: inst.line,
+        loop_depth: inst.loop_depth,
+        instruction: inst.format_short(),
+        count: elem_hits.len(),
+        why_slow: "Global pointer offset multiplies two dynamic 32-bit registers with mul.lo/mad.lo before widening to 64-bit, which silently wraps modulo 2^32 elements on very large tensors.".into(),
+        mgpu_fix: "Use `mul.wide.u32 %rd_off, %row, %stride` + `add.u64` + `shl.b64` to keep the full 64-bit index.".into(),
+      }];
     }
     Vec::new()
   }
