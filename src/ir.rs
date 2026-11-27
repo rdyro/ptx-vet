@@ -1062,6 +1062,23 @@ impl<'a> RegDeclTable<'a> {
   }
 }
 
+/// Pre-interned scoped register index shared across correctness rules and the 32-lane warp simulator.
+#[derive(Debug, Clone, Default)]
+pub struct ScopedRegIndex<'a> {
+  pub map: FastHashMap<(usize, &'a str), u32>,
+  pub num_regs: usize,
+}
+
+impl<'a> ScopedRegIndex<'a> {
+  #[inline]
+  pub fn lookup(&self, r: &str, scope_id: usize) -> Option<usize> {
+    if r == "_" || crate::cfg::is_ptx_special_reg(r) {
+      return None;
+    }
+    self.map.get(&(scope_id, crate::cfg::strip_vec_lane(r))).map(|&id| id as usize)
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct KernelIr<'a> {
   pub name: &'a str,
@@ -1077,6 +1094,7 @@ pub struct KernelIr<'a> {
   pub inst_scopes: Vec<usize>,
   pub scope_parents: Vec<Option<usize>>,
   pub reg_decls: RegDeclTable<'a>,
+  pub scoped_regs: ScopedRegIndex<'a>,
   pub entry_defined_regs: Vec<&'a str>,
   pub blocks: Vec<BasicBlock<'a>>,
   pub loops: Vec<NaturalLoop>,

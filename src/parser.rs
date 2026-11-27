@@ -1,4 +1,4 @@
-use crate::cfg::{build_cfg_and_loops, compute_max_live_32bit_regs};
+use crate::cfg::{build_cfg_and_loops, build_scoped_reg_index, compute_max_live_32bit_regs};
 use crate::ir::{
   parse_ptx_int, Arch, DataType, FastHashMap, Instruction, KernelCaps, KernelDirectives, KernelIr,
   LocalDecl, Operand, Predicate, PtxModule, RegDeclTable, RegSummary, SharedDecl, StateSpace,
@@ -506,6 +506,13 @@ impl<'a, 't> Parser<'a, 't> {
 
     let (instructions, inst_scopes, blocks, loops, rpo) =
       build_cfg_and_loops(items, &scope_parents, &branch_targets);
+    let scoped_regs = build_scoped_reg_index(
+      &instructions,
+      &inst_scopes,
+      &scope_parents,
+      &reg_decls,
+      &entry_defined_regs,
+    );
     let max_live_32bit_regs = compute_max_live_32bit_regs(
       &instructions,
       &inst_scopes,
@@ -561,6 +568,7 @@ impl<'a, 't> Parser<'a, 't> {
       inst_scopes,
       scope_parents,
       reg_decls,
+      scoped_regs,
       entry_defined_regs,
       blocks,
       loops,

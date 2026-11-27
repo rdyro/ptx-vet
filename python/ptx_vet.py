@@ -111,6 +111,7 @@ def vet_ptx(
   enable: str | Sequence[str] = (),
   only: str | Sequence[str] = (),
   check_funcs: bool = False,
+  ptxas: bool = False,
   deny_warnings: bool = False,
   raise_on_reject: bool = True,
   build_if_missing: bool = False,
@@ -132,6 +133,8 @@ def vet_ptx(
     cmd += ["--only", ",".join(only_t)]
   if check_funcs:
     cmd.append("--check-funcs")
+  if ptxas:
+    cmd.append("--ptxas")
   if deny_warnings:
     cmd.append("--deny-warnings")
   cmd.append("-")
@@ -153,11 +156,16 @@ def vet_file(path: str | os.PathLike[str], **kwargs: Any) -> dict[str, Any]:
 
 
 def warp_report(
-  ptx: str, *, check_funcs: bool = False, build_if_missing: bool = True, _binary: pathlib.Path | None = None
+  ptx: str,
+  *,
+  warp: int = 0,
+  check_funcs: bool = False,
+  build_if_missing: bool = True,
+  _binary: pathlib.Path | None = None,
 ) -> list[dict[str, Any]]:
   """Run 32-lane SMEM bank-conflict and alignment simulation on a PTX module."""
   binary = _binary if _binary is not None else find_binary(build_if_missing=build_if_missing)
-  cmd = [str(binary), "--warp-report", "--json"]
+  cmd = [str(binary), "--warp-report", "--warp", str(warp), "--json"]
   if check_funcs:
     cmd.append("--check-funcs")
   cmd.append("-")
@@ -171,7 +179,12 @@ def warp_report(
 
 
 def diff_layout(
-  orig_ptx: str, edited_ptx: str, *, build_if_missing: bool = True, _binary: pathlib.Path | None = None
+  orig_ptx: str,
+  edited_ptx: str,
+  *,
+  warp: int = 0,
+  build_if_missing: bool = True,
+  _binary: pathlib.Path | None = None,
 ) -> dict[str, Any]:
   """Compare 32-lane MMA input and SMEM store layouts between original and edited PTX."""
   binary = _binary if _binary is not None else find_binary(build_if_missing=build_if_missing)
@@ -179,7 +192,7 @@ def diff_layout(
     tmp.write(edited_ptx)
     tmp.flush()
     proc = subprocess.run(
-      [str(binary), "--diff-layout", tmp.name, "--json", "-"],
+      [str(binary), "--diff-layout", tmp.name, "--warp", str(warp), "--json", "-"],
       input=orig_ptx,
       text=True,
       encoding="utf-8",
@@ -235,6 +248,7 @@ def vet_mgpu_kernel(
   enable: str | Sequence[str] = (),
   only: str | Sequence[str] = (),
   check_funcs: bool = False,
+  ptxas: bool = False,
   deny_warnings: bool = False,
   raise_on_reject: bool = True,
   build_if_missing: bool = False,
@@ -255,6 +269,7 @@ def vet_mgpu_kernel(
       enable=enable,
       only=only,
       check_funcs=check_funcs,
+      ptxas=ptxas,
       deny_warnings=deny_warnings,
       raise_on_reject=False,
       _binary=binary,

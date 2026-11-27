@@ -1,4 +1,5 @@
 use crate::ir::PtxModule;
+use crate::ptxas::PtxasKernelStats;
 use crate::rules::{Finding, Severity};
 
 #[derive(Debug, Clone)]
@@ -16,6 +17,7 @@ pub struct KernelSummary {
   pub has_tensor_core: bool,
   pub has_tma: bool,
   pub has_cp_async: bool,
+  pub ptxas: Option<PtxasKernelStats>,
 }
 
 #[derive(Debug, Clone)]
@@ -53,9 +55,18 @@ impl VetReport {
         has_tensor_core: k.caps.has_any_tensor_core(),
         has_tma: k.caps.has_tma,
         has_cp_async: k.caps.has_cp_async,
+        ptxas: None,
       })
       .collect();
     Self { target, gpu_gen, ptx_version: module.version, checked_kernels, kernels, findings }
+  }
+
+  pub fn attach_ptxas(&mut self, stats: Vec<PtxasKernelStats>) {
+    for st in stats {
+      if let Some(k) = self.kernels.iter_mut().find(|k| k.name == st.name) {
+        k.ptxas = Some(st);
+      }
+    }
   }
 
   pub fn reject_count(&self) -> usize {
@@ -90,8 +101,14 @@ impl VetReport {
 
     for k in &self.kernels {
       let tag = if k.is_entry { "entry" } else { "func" };
+      let ptxas_suffix = k.ptxas.as_ref().map_or_else(String::new, |p| {
+        format!(
+          " | ptxas: {}r, {}B/{}B spill, {}B smem, {}% occ",
+          p.registers, p.spill_stores, p.spill_loads, p.smem_bytes, p.occupancy_pct
+        )
+      });
       out.push_str(&format!(
-        "  {dim}[{tag}] {} | {} insts, {} BBs, {} loop(s) (max depth {}), {} live/{} vregs, {}B smem, {}B local | tc={} tma={} cp_async={}{reset}\n",
+        "  {dim}[{tag}] {} | {} insts, {} BBs, {} loop(s) (max depth {}), {} live/{} vregs, {}B smem, {}B local | tc={} tma={} cp_async={}{ptxas_suffix}{reset}\n",
         k.name,
         k.instructions,
         k.basic_blocks,
@@ -163,8 +180,9 @@ impl VetReport {
       if i > 0 {
         s.push(',');
       }
+      let ptxas_json = k.ptxas.as_ref().map_or_else(|| "null".to_string(), PtxasKernelStats::to_json);
       s.push_str(&format!(
-        "{{\"name\":{},\"is_entry\":{},\"instructions\":{},\"basic_blocks\":{},\"loops\":{},\"max_loop_depth\":{},\"virtual_32bit_regs\":{},\"max_live_32bit_regs\":{},\"shared_bytes\":{},\"local_bytes\":{},\"has_tensor_core\":{},\"has_tma\":{},\"has_cp_async\":{}}}",
+        "{{\"name\":{},\"is_entry\":{},\"instructions\":{},\"basic_blocks\":{},\"loops\":{},\"max_loop_depth\":{},\"virtual_32bit_regs\":{},\"max_live_32bit_regs\":{},\"shared_bytes\":{},\"local_bytes\":{},\"has_tensor_core\":{},\"has_tma\":{},\"has_cp_async\":{},\"ptxas\":{ptxas_json}}}",
         json_escape(&k.name),
         k.is_entry,
         k.instructions,

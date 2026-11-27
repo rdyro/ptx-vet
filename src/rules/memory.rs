@@ -220,17 +220,22 @@ impl Rule for NarrowGmemInLoopRule {
       }
       let is_outer = has_nested_compute_loop(kernel, lp);
       let mut scalar: Vec<&Instruction<'_>> = Vec::new();
+      let mut lp_has_wide = false;
+      let mut lp_inst_count = 0usize;
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
         }
-        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
-          if matches!(inst.opcode, "ld" | "st")
-            && inst.state_space == StateSpace::Global
-            && inst.transfer_bits() <= 32
-            && !is_excluded(inst)
-          {
-            scalar.push(inst);
+        let range = kernel.blocks[bid].inst_range.clone();
+        lp_inst_count += range.len();
+        for inst in &kernel.instructions[range] {
+          if matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Global && !is_excluded(inst) {
+            let bits = inst.transfer_bits();
+            if bits >= 128 {
+              lp_has_wide = true;
+            } else if bits <= 32 {
+              scalar.push(inst);
+            }
           }
         }
       }
@@ -241,6 +246,10 @@ impl Rule for NarrowGmemInLoopRule {
         if scalar.len() >= 4 && best_warn.is_none() {
           best_warn = Some((scalar[0], scalar.len()));
         }
+        continue;
+      }
+      // Dedicated small scalar remainder tail loop (e.g. N % 16) paired with a wide vectorized main loop.
+      if has_vec128_gmem_loop && !lp_has_wide && scalar.len() <= 3 && lp_inst_count <= 24 {
         continue;
       }
       if has_vec128_gmem_loop && scalar.len() <= 2 {

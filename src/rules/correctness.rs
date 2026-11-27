@@ -1,4 +1,4 @@
-use crate::cfg::{has_vec_lane_suffix, intern_scoped_regs, is_ptx_special_reg, strip_vec_lane};
+use crate::cfg::{has_vec_lane_suffix, is_ptx_special_reg};
 use crate::ir::{FastHashMap, Instruction, KernelIr, Operand, StateSpace};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
@@ -295,15 +295,15 @@ fn check_uninit_reads<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Option<Findin
   if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
     return None;
   }
-  let (scoped_cache, num_regs) = intern_scoped_regs(kernel);
+  let num_regs = kernel.scoped_regs.num_regs;
   if num_regs == 0 {
     return None;
   }
   let lookup = |r: &str, sc: usize| -> Option<u32> {
-    if !r.starts_with('%') || r == "_" || is_ptx_special_reg(r) {
+    if !r.starts_with('%') {
       return None;
     }
-    scoped_cache.get(&(sc, strip_vec_lane(r))).copied()
+    kernel.scoped_regs.lookup(r, sc).map(|id| id as u32)
   };
 
   let n_inst = kernel.instructions.len();
@@ -526,16 +526,11 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
     return Vec::new();
   }
 
-  let (scoped_cache, num_regs) = intern_scoped_regs(kernel);
+  let num_regs = kernel.scoped_regs.num_regs;
   if num_regs == 0 {
     return Vec::new();
   }
-  let lookup = |r: &str, sc: usize| -> Option<u32> {
-    if is_ptx_special_reg(r) || r == "_" {
-      return None;
-    }
-    scoped_cache.get(&(sc, strip_vec_lane(r))).copied()
-  };
+  let lookup = |r: &str, sc: usize| -> Option<u32> { kernel.scoped_regs.lookup(r, sc).map(|id| id as u32) };
 
   // Pre-build flat CSR def/use arrays + per-instruction flags (zero heap allocs inside fixpoint!).
   let n_inst = kernel.instructions.len();

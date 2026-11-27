@@ -1,0 +1,107 @@
+---
+name: ptx-vet
+description: Fast static PTX performance, correctness, 32-lane SMEM bank-conflict, layout-equivalence, and ptxas ground-truth verification workflow for raw PTX and Mosaic GPU (Pallas) kernels. Activate when writing, editing, auditing, or optimizing PTX or GPU kernels across Ampere, Ada, Hopper, Blackwell (B200/RTX 50), and Rubin architectures.
+---
+
+# ptx-vet Workflow Skill
+
+Use `ptx-vet` as your sub-millisecond inner feedback loop whenever authoring, refactoring, or hand-editing PTX kernels (or auditing emitted Mosaic GPU / Pallas PTX).
+
+Binary location (built with `cargo build --release` in `/home/rdyro/Dropbox/projects/ptx-vet`):
+`/home/rdyro/.cache/cargo-target/ptx-vet/release/ptx-vet`
+
+Python bridge:
+`/home/rdyro/Dropbox/projects/ptx-vet/python/ptx_vet.py`
+
+## 1. The Fast Edit-Verify-Benchmark Loop
+
+Run these checks in order after every PTX edit before spending GPU benchmark time:
+
+1. **Static verification (sub-millisecond, catches correctness + perf cliffs)**:
+   ```bash
+   ptx-vet kernel.ptx
+   ```
+   - Exit `0`: clean (or warnings only).
+   - Exit `1`: rejected (fix all `REJECT` findings before benchmarking).
+   - Exit `2`: syntax/parse error or bad CLI flag.
+   - Vet an entire directory in parallel: `ptx-vet -j 8 kernels/*.ptx`.
+
+2. **32-lane SMEM bank-conflict & alignment simulation (`--warp-report`)**:
+   ```bash
+   ptx-vet --warp-report --warp 0 kernel.ptx
+   ```
+   - Inspects every `ld.shared`, `st.shared`, `ldmatrix`, and `stmatrix` in the warp.
+   - Reports exact wavefront counts (`1-way` = conflict-free, `8-way` = 8x SMEM stall!) and misaligned lanes.
+   - For warp-specialized kernels (where warps 0..3 are TMA producers and warps 4+ are MMA consumers), pass `--warp 4`.
+
+3. **Layout-equivalence proof across edits (`--diff-layout`)**:
+   ```bash
+   ptx-vet --diff-layout edited.ptx --warp 0 orig.ptx
+   ```
+   - Tracks tagged SMEM byte offsets into every `mma` operand (`A`/`B` across all 32 lanes) and tagged MMA accumulator bytes into every SMEM epilogue store (`st.shared` / `stmatrix`).
+   - Use this whenever rewriting SMEM swizzles, switching `ld.shared` to `ldmatrix`, or switching `st.shared` to `stmatrix`: exit `0` (`LAYOUT MATCH`) proves 32-lane byte-level equivalence before compiling or running on GPU.
+
+4. **Physical register, spill, and SM occupancy ground truth (`--ptxas`)**:
+   ```bash
+   ptx-vet --ptxas kernel.ptx
+   ```
+   - Shells out to `ptxas -v -O3 -arch=<target>` (respects `PTXAS` env var).
+   - Prints exact `ptxas: <N>r, <S>B/<L>B spill, <M>B smem, <O>% occ` in the kernel header.
+   - Rejects with `ptxas-physical-spill` if `spill_stores > 0 || spill_loads > 0` (catches `ptxas` CSE register spills that virtual PTX liveness alone cannot see).
+   - Use `--allow ptxas-physical-spill` only when intentionally inspecting stats while debugging a spilling kernel.
+
+5. **Real GPU correctness oracle + microbenchmark**:
+   - Validate numerical output against a high-precision reference (e.g. FP32 PyTorch oracle) across multiple shapes, edge sizes, and non-uniform inputs.
+   - Measure steady-state GPU latency with CUDA events (`L2-cold` and `L2-hot` as appropriate) and compare against hardware ceilings (DRAM bandwidth or Tensor Core TFLOP/s).
+
+## 2. Choosing Profiles and Flags
+
+- `--profile default` (default): `core` + `ml` rules for ML / Tensor Core / Mosaic GPU kernels.
+- `--profile memory`: memory, pipeline, spill, and occupancy checks for bandwidth-bound elementwise/norm/reduction kernels.
+- `--profile scientific`: `core` rules only (allows intentional FP64, exact IEEE `div.rn`/`sqrt.rn`, and scalar FMA solvers while still rejecting spills, bank conflicts, int div/rem, and sync hazards).
+- `--profile strict`: adds Hopper+/Blackwell architecture enforcement (`legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`).
+- `--arch <target>`: override SM target (`a100`, `sm_80`, `ada`, `h100`, `sm_90a`, `b200`, `sm_100a`, `rtx50`, `sm_120a`, `rubin`, `sm_130a`).
+- `--allow <ids>`, `--enable <ids>`, `--only <ids>`: fine-grained rule control.
+- `--rules <file.toml>`: load custom declarative IR rules and `[config]` overrides without recompiling Rust.
+- `--json`: machine-readable output for all modes (`vet`, `--list-rules`, `--warp-report`, `--diff-layout`, and multi-file sweeps).
+
+## 3. High-Leverage Rule Triage Guide
+
+When `ptx-vet` rejects a kernel, fix the root cause in this priority order:
+
+1. **Correctness & Safety (never suppress)**:
+   - `reg-def-use-safety`: undeclared or uninitialized register read on some CFG path.
+   - `divergent-sync-hazard`: `bar.sync` / `mbarrier` reachable under lane-divergent branch (`%tid` / `%laneid`).
+   - `tma-store-ordering-hazard`: missing `fence.proxy.async.shared::cta` before `cp.async.bulk.tensor` SMEM->GMEM.
+   - `smem-static-oob`: constant SMEM access past declared `.shared` buffer bounds.
+   - `wgmma-sync-hazard` / `tcgen05-sync-hazard`: missing `fence` / `commit_group` / `wait_group` / `mbarrier` sync around async MMA.
+
+2. **Physical Spills & Register Cliffs (`local-mem-spill`, `register-pressure-cliff`, `ptxas-physical-spill`)**:
+   - Check `--ptxas` first to see exact physical registers vs `.maxnreg` and spill bytes.
+   - Common fixes: reduce unroll factor, shrink accumulator tile, rematerialize cheap address offsets instead of hoisting across K-loops (prevents `ptxas` CSE blowup), or relax overly tight `.maxnreg`.
+
+3. **SMEM Bank Conflicts (`smem-bank-conflict-sim`)**:
+   - Run `ptx-vet --warp-report kernel.ptx` to find the exact `L<line>` with `2..32-way` conflicts.
+   - Apply XOR swizzling (`col_swiz = col ^ (row & mask)`) to both SMEM producer stores (`cp.async` / `st.shared`) and SMEM consumer loads (`ldmatrix` / `ld.shared`), or pad SMEM row stride by 16B.
+   - Verify with `--warp-report` (`8-way -> 1-way`) AND `--diff-layout` (when comparing two layouts reading the same logical SMEM tile) before running on GPU.
+
+4. **Async Staging & Pipelining (`manual-gmem-to-smem-staging`, `unpipelined-async-wait`, `unpipelined-tma-loop`, `cp-async-l1-pollution`)**:
+   - Replace synchronous `ld.global` + `st.shared` staging with `cp.async.cg.shared.global` (16B, bypasses L1) or TMA `cp.async.bulk.tensor`.
+   - Use multi-stage ring buffers (`N >= 2` stages): prefetch `N-1` stages in prologue, then in the K-loop issue `cp.async` for stage `k + N - 1`, `cp.async.commit_group`, `cp.async.wait_group N-2`, `bar.sync 0`, compute stage `k`.
+
+5. **Memory Width & ALU Hygiene (`narrow-gmem-in-loop`, `narrow-smem-store`, `int-div-rem-in-loop`, `accidental-fp64`)**:
+   - Vectorize global memory loops to 128-bit (`v4.b32`) or 256-bit (`v8.b32` on `sm_100+`/`sm_120a`); keep any scalar remainder in a small dedicated tail loop.
+   - Hoist integer division/modulo out of inner loops or replace with shifts/magic-number multiplies.
+   - Use `mul.wide.u32` / `mad.wide.u32` instead of `cvt.u64` chains where possible, and keep float math in FP32/BF16/FP16 rather than FP64.
+
+## 4. Python Integration
+
+```python
+from python.ptx_vet import vet_ptx, warp_report, diff_layout, vet_mgpu_kernel
+
+rep = vet_ptx(ptx_src, arch="sm_120a", ptxas=True, raise_on_reject=False)
+ptxas_stats = rep["kernels"][0]["ptxas"]  # registers, spill_stores, spill_loads, smem_bytes, occupancy_pct
+sim = warp_report(ptx_src, warp=0)
+diff = diff_layout(orig_ptx, edited_ptx, warp=0)
+assert diff["matched"], diff["mismatches"]
+```

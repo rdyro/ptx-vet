@@ -429,10 +429,15 @@ pub(crate) fn has_vec_lane_suffix(name: &str) -> bool {
 /// Flat-bitset CFG liveness analysis estimating peak simultaneous live 32-bit registers.
 /// Uses contiguous `nb * words` bitsets, CSR per-instruction def/use tables, and O(1) incremental
 /// live-slot counting for high CPU throughput on multi-thousand-register kernels.
-/// Shared scoped-register interner used across correctness rules and the 32-lane warp simulator.
-/// Maps every `(use_scope, canonical_reg)` appearing in `kernel` to a dense `0..num_regs` ID
-/// keyed by its resolved `(decl_scope, canonical_reg)`.
-pub fn intern_scoped_regs<'a>(kernel: &'a crate::ir::KernelIr<'a>) -> (FastHashMap<(usize, &'a str), u32>, usize) {
+/// Build a shared scoped-register index once per kernel for reuse across correctness rules
+/// and the 32-lane warp simulator (eliminating redundant HashMap builds per rule).
+pub fn build_scoped_reg_index<'a>(
+  instructions: &[Instruction<'a>],
+  inst_scopes: &[usize],
+  scope_parents: &[Option<usize>],
+  reg_decls: &RegDeclTable<'a>,
+  entry_defined_regs: &[&'a str],
+) -> crate::ir::ScopedRegIndex<'a> {
   let mut decl_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
   let mut use_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
   let mut intern = |r: &'a str, sc: usize| {
@@ -443,21 +448,20 @@ pub fn intern_scoped_regs<'a>(kernel: &'a crate::ir::KernelIr<'a>) -> (FastHashM
     if use_map.contains_key(&(sc, canon)) {
       return;
     }
-    let decl_sc = kernel.reg_decls.resolve(&kernel.scope_parents, sc, canon).map_or(0, |(s, _, _)| s);
+    let decl_sc = reg_decls.resolve(scope_parents, sc, canon).map_or(0, |(s, _, _)| s);
     let next = decl_map.len() as u32;
     let id = *decl_map.entry((decl_sc, canon)).or_insert(next);
     use_map.insert((sc, canon), id);
   };
-  for &r in &kernel.entry_defined_regs {
+  for &r in entry_defined_regs {
     intern(r, 0);
   }
-  for (idx, inst) in kernel.instructions.iter().enumerate() {
-    let sc = kernel.inst_scopes[idx];
+  for (idx, inst) in instructions.iter().enumerate() {
+    let sc = inst_scopes[idx];
     inst.for_each_dst_reg(|r| intern(r, sc));
     inst.for_each_src_reg(|r| intern(r, sc));
   }
-  let n = decl_map.len();
-  (use_map, n)
+  crate::ir::ScopedRegIndex { map: use_map, num_regs: decl_map.len() }
 }
 
 pub(crate) fn compute_max_live_32bit_regs<'a>(

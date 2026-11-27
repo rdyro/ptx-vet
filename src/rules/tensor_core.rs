@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
-use crate::ir::{BasicBlock, DataType, GpuGen, Instruction, KernelIr, StateSpace};
+use crate::ir::{BasicBlock, DataType, GpuGen, Instruction, KernelIr, Operand, StateSpace};
 use crate::rules::pipeline::{has_nested_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop};
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
@@ -393,6 +393,13 @@ impl Rule for F32FmaLoopMissedTcRule {
             {
               min_elem_bits = min_elem_bits.min(16);
             }
+          } else if (inst.opcode == "shl" && inst.operands.get(2).and_then(Operand::as_i64) == Some(16))
+            || (inst.opcode == "and"
+              && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|m| (m as u32) == 0xFFFF_0000))
+            || inst.opcode == "prmt"
+          {
+            // Bit-unpacked packed BF16x2 (`shl 16` / `and 0xffff0000` / `prmt`) represents 16-bit elements.
+            min_elem_bits = min_elem_bits.min(16);
           }
         }
       }

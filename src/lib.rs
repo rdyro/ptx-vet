@@ -2,6 +2,7 @@ pub mod cfg;
 pub mod ir;
 pub mod lexer;
 pub mod parser;
+pub mod ptxas;
 pub mod report;
 pub mod rules;
 pub mod warp_sim;
@@ -24,6 +25,7 @@ pub struct VetOptions {
   pub severity_overrides: BTreeMap<String, Severity>,
   pub custom_rules: Vec<CustomRuleSpec>,
   pub check_device_funcs: bool,
+  pub run_ptxas: bool,
 }
 
 impl VetOptions {
@@ -114,6 +116,58 @@ pub fn vet_ptx_with_rules(
     }
   }
 
+  let ptxas_stats = if opts.run_ptxas {
+    let kernel_threads: Vec<(String, u32)> = module
+      .kernels
+      .iter()
+      .map(|k| (k.name.to_string(), k.directives.threads_per_cta().unwrap_or(256)))
+      .collect();
+    let stats = ptxas::run_ptxas_check(src, arch, &kernel_threads)
+      .map_err(|message| ParseError { line: 0, message })?;
+    let ptxas_rule_enabled = !opts.allow_rules.contains("ptxas-physical-spill")
+      && (opts.only_rules.is_empty() || opts.only_rules.contains("ptxas-physical-spill"));
+    if ptxas_rule_enabled {
+      for st in &stats {
+        if st.spill_stores > 0 || st.spill_loads > 0 {
+          let line = module
+            .kernels
+            .iter()
+            .find(|k| k.name == st.name)
+            .map_or(1, |k| k.line);
+          let sev = opts
+            .severity_overrides
+            .get("ptxas-physical-spill")
+            .copied()
+            .unwrap_or(Severity::Reject);
+          findings.push(Finding {
+            rule_id: "ptxas-physical-spill".into(),
+            severity: sev,
+            kernel: st.name.clone(),
+            line,
+            loop_depth: 0,
+            instruction: format!(
+              "ptxas -v -arch={} ({} regs, {}B spill stores, {}B spill loads, {}% occ)",
+              arch.label(),
+              st.registers,
+              st.spill_stores,
+              st.spill_loads,
+              st.occupancy_pct
+            ),
+            count: 1,
+            why_slow: format!(
+              "`ptxas` emitted real local-memory register spills ({}B stores, {}B loads) at {} physical registers ({}% SM occupancy), turning register traffic into L1/L2 local memory traffic.",
+              st.spill_stores, st.spill_loads, st.registers, st.occupancy_pct
+            ),
+            mgpu_fix: "Reduce live values across unrolled loads/accumulators, raise or remove `.maxnreg`, split live ranges, or reduce tile size so `ptxas -v` reports 0B spill stores and 0B spill loads.".into(),
+          });
+        }
+      }
+    }
+    Some(stats)
+  } else {
+    None
+  };
+
   findings.sort_by(|a, b| {
     b.severity
       .cmp(&a.severity)
@@ -128,13 +182,17 @@ pub fn vet_ptx_with_rules(
     .or_else(|| module.target.map(ToString::to_string))
     .unwrap_or_else(|| arch.label());
 
-  Ok(VetReport::from_module(
+  let mut report = VetReport::from_module(
     &module,
     target_label,
     arch.gen().as_str().to_string(),
     checked_kernels,
     findings,
-  ))
+  );
+  if let Some(stats) = ptxas_stats {
+    report.attach_ptxas(stats);
+  }
+  Ok(report)
 }
 
 pub struct RuleMeta {

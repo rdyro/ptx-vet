@@ -20,7 +20,11 @@ impl Rule for SmemBankConflictSimRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    let report = analyze_warp_smem(kernel, 0);
+    let mut report = analyze_warp_smem(kernel, 0);
+    // In warp-specialized kernels (warp 0 = TMA producer, warps >= 4 = MMA consumers), probe consumer warp 4.
+    if report.simulated_smem_ops == 0 && kernel.directives.threads_per_cta().unwrap_or(0) >= 160 {
+      report = analyze_warp_smem(kernel, 4);
+    }
     if report.simulated_smem_ops == 0 {
       return Vec::new();
     }
