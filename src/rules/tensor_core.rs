@@ -62,7 +62,7 @@ impl Rule for ScalarSmemForMmaRule {
         }
       }
       let hits = if uses_fast_feed {
-        if lp_sub32.len() >= 4 {
+        if lp_sub32.len() >= 6 {
           Some(lp_sub32)
         } else if lp_narrow.len() >= 6 {
           Some(lp_narrow)
@@ -567,29 +567,48 @@ impl Rule for Tcgen05SyncHazardRule {
         .iter()
         .any(|i| i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait")));
 
-      // Verify via CFG reachability that an uncommitted MMA cannot reach kernel exit.
-      let mma_reaches_exit_uncommitted = reaches_exit_without(
+      // Verify via CFG reachability that every tcgen05/tcgen06 MMA can reach a subsequent commit
+      // (using existential reachability rather than must-pass because `tcgen05.commit` is routinely
+      // guarded by an `elect.sync` leader-thread branch, which leaves a non-leader bypass edge).
+      let every_mma_has_commit = every_gen_can_reach(
         kernel,
         |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("mma"),
         |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("commit"),
       );
 
-      // In warp-specialized kernels (`setmaxnreg`), MMA and epilogue warps hold the mbarrier address
-      // in distinct SSA registers, so enforce exact barrier-name match only when non-warp-specialized
-      // or when using static symbol names.
+      // Syntactic barrier comparison is only valid when commit and try_wait share the same address
+      // form (both static symbols, or both 32-bit %r* regs without address-space conversion / warp
+      // specialization). Real NVPTX Blackwell kernels routinely pass 64-bit [%rd*] or static
+      // [__dynamic_shmem__0+N] to tcgen05.commit while passing 32-bit [%r*] to mbarrier.try_wait.
+      let has_addr_conv = kernel.instructions.iter().any(|i| {
+        i.opcode == "cvta" || (matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("alloc"))
+      });
+      let is_static_sym = |b: &str| !b.contains('%');
+      let is_r32_reg = |b: &str| {
+        b.strip_prefix('[')
+          .and_then(|s| s.strip_suffix(']'))
+          .is_some_and(|inner| {
+            let reg = inner.split(['+', '-']).next().unwrap_or(inner);
+            reg.starts_with("%r") && !reg.starts_with("%rd")
+          })
+      };
       let bar_matched = commits.iter().any(|c| match c.barrier_operand_key() {
         Some(b) => {
-          let is_static_sym = !b.contains('%');
-          if kernel.caps.has_setmaxnreg && !is_static_sym {
-            true
+          if wait_bars.is_empty() || wait_bars.contains(&b) {
+            return true;
+          }
+          if is_static_sym(&b) {
+            wait_bars.iter().any(|w| !is_static_sym(w))
+          } else if is_r32_reg(&b) && !kernel.caps.has_setmaxnreg && !has_addr_conv {
+            wait_bars.iter().any(|w| !is_r32_reg(w))
           } else {
-            wait_bars.is_empty() || wait_bars.contains(&b)
+            true
           }
         }
         None => true,
       });
 
-      if mma_reaches_exit_uncommitted || commits.is_empty() || !has_any_wait || !bar_matched {
+      if !every_mma_has_commit || commits.is_empty() || !has_any_wait || !bar_matched {
         return vec![Finding {
           rule_id: self.id().into(),
           severity: Severity::Reject,
@@ -607,18 +626,30 @@ impl Rule for Tcgen05SyncHazardRule {
       }
     }
 
-    // 2. Check TMEM loads (`tcgen05.ld` / `tcgen06.ld`) are followed by exact `wait::ld`.
+    // 2. Check TMEM loads (`tcgen05.ld` / `tcgen06.ld`) have `wait::ld` synchronization.
+    //    Per PTX ISA / `plgpu.async_load_tmem`, a final epilogue `tcgen05.ld` whose destination
+    //    registers are consumed before exit (without releasing TMEM for overwrite) is valid;
+    //    reject if no `wait::ld` exists anywhere or if an unawaited load reaches `fence::before_thread_sync`.
     let tmem_lds: Vec<&Instruction<'_>> = kernel
       .instructions
       .iter()
       .filter(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("ld"))
       .collect();
     if let Some(first_ld) = tmem_lds.first() {
-      let ld_missing_wait = reaches_exit_without(
-        kernel,
-        |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("ld"),
-        |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_exact_mod("wait::ld"),
-      );
+      let has_wait_ld = kernel
+        .instructions
+        .iter()
+        .any(|i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_exact_mod("wait::ld"));
+      let ld_missing_wait = !has_wait_ld
+        || reaches_inst_without(
+          kernel,
+          |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_mod("ld"),
+          |i| {
+            matches!(i.opcode, "tcgen05" | "tcgen06")
+              && (i.has_exact_mod("wait::ld") || i.has_exact_mod("wait::st"))
+          },
+          |i| matches!(i.opcode, "tcgen05" | "tcgen06") && i.has_exact_mod("fence::before_thread_sync"),
+        );
       if ld_missing_wait {
         return vec![Finding {
           rule_id: self.id().into(),
@@ -628,8 +659,8 @@ impl Rule for Tcgen05SyncHazardRule {
           loop_depth: first_ld.loop_depth,
           instruction: first_ld.format_short(),
           count: tmem_lds.len(),
-          why_slow: "tcgen05.ld / tcgen06.ld reaches exit without a subsequent tcgen05.wait::ld; reading destination registers before wait::ld is an async TMEM hazard.".into(),
-          mgpu_fix: "Call plgpu.wait_load_tmem() after plgpu.async_load_tmem() before consuming TMEM register fragments.".into(),
+          why_slow: "tcgen05.ld / tcgen06.ld lacks tcgen05.wait::ld before releasing TMEM (or anywhere in kernel); concurrent TMEM reuse will race with in-flight loads.".into(),
+          mgpu_fix: "Call plgpu.wait_load_tmem() after plgpu.async_load_tmem() before signaling TMEM reuse or overwriting TMEM.".into(),
         }];
       }
     }
@@ -664,9 +695,56 @@ impl Rule for Tcgen05SyncHazardRule {
   }
 }
 
-/// Forward CFG reachability: true if some `gen_fn` instruction can reach a kernel exit block
-/// without passing through a `kill_fn` instruction along that path.
-fn reaches_exit_without<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K) -> bool
+/// Backward CFG reachability: true if every `gen_fn` instruction can reach some `target_fn`
+/// instruction (either later in the same block or in a reachable successor block).
+fn every_gen_can_reach<'a, G, T>(kernel: &KernelIr<'a>, gen_fn: G, target_fn: T) -> bool
+where
+  G: Fn(&Instruction<'a>) -> bool,
+  T: Fn(&Instruction<'a>) -> bool,
+{
+  let nb = kernel.blocks.len();
+  let mut has_target = vec![false; nb];
+  for b in &kernel.blocks {
+    has_target[b.id] = kernel.instructions[b.inst_range.clone()].iter().any(&target_fn);
+  }
+  // Backward BFS: blocks from which some `target_fn` is reachable in a successor block.
+  let mut can_reach_after = vec![false; nb];
+  let mut q = VecDeque::new();
+  for b in &kernel.blocks {
+    if has_target[b.id] {
+      for &p in &b.preds {
+        if !can_reach_after[p] {
+          can_reach_after[p] = true;
+          q.push_back(p);
+        }
+      }
+    }
+  }
+  while let Some(u) = q.pop_front() {
+    for &p in &kernel.blocks[u].preds {
+      if !can_reach_after[p] {
+        can_reach_after[p] = true;
+        q.push_back(p);
+      }
+    }
+  }
+
+  for b in &kernel.blocks {
+    let mut seen_target_after = can_reach_after[b.id];
+    for inst in kernel.instructions[b.inst_range.clone()].iter().rev() {
+      if target_fn(inst) {
+        seen_target_after = true;
+      } else if gen_fn(inst) && !seen_target_after {
+        return false;
+      }
+    }
+  }
+  true
+}
+
+/// Forward CFG may-dataflow: returns `pending_out[bid]` = whether a `gen_fn` instruction can reach
+/// the end of block `bid` without passing through `kill_fn`.
+fn forward_pending_out<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: &G, kill_fn: &K) -> Vec<bool>
 where
   G: Fn(&Instruction<'a>) -> bool,
   K: Fn(&Instruction<'a>) -> bool,
@@ -694,6 +772,41 @@ where
       }
     }
   }
+  pending_out
+}
+
+/// True if some `gen_fn` instruction can reach a `sink_fn` instruction without passing through `kill_fn`.
+fn reaches_inst_without<'a, G, K, S>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K, sink_fn: S) -> bool
+where
+  G: Fn(&Instruction<'a>) -> bool,
+  K: Fn(&Instruction<'a>) -> bool,
+  S: Fn(&Instruction<'a>) -> bool,
+{
+  let pending_out = forward_pending_out(kernel, &gen_fn, &kill_fn);
+  for b in &kernel.blocks {
+    let mut pend = b.preds.iter().any(|&p| pending_out[p]);
+    for inst in &kernel.instructions[b.inst_range.clone()] {
+      if pend && sink_fn(inst) {
+        return true;
+      }
+      if gen_fn(inst) {
+        pend = true;
+      } else if kill_fn(inst) {
+        pend = false;
+      }
+    }
+  }
+  false
+}
+
+/// Forward CFG reachability: true if some `gen_fn` instruction can reach a kernel exit block
+/// without passing through a `kill_fn` instruction along that path.
+fn reaches_exit_without<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K) -> bool
+where
+  G: Fn(&Instruction<'a>) -> bool,
+  K: Fn(&Instruction<'a>) -> bool,
+{
+  let pending_out = forward_pending_out(kernel, &gen_fn, &kill_fn);
   kernel.blocks.iter().any(|b| {
     let is_exit = b.succs.is_empty()
       || b

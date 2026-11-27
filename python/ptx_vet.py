@@ -10,7 +10,8 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from typing import Any, Callable, Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _DUMP_LOCK = threading.Lock()

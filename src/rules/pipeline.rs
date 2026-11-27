@@ -492,6 +492,7 @@ impl Rule for ExcessiveBarSyncRule {
       }
     };
 
+    let mut prologue_dup_bar: Option<&Instruction<'_>> = None;
     for block in &kernel.blocks {
       let mut prev_bar: Option<(String, Option<(&str, bool)>)> = None;
       for inst in &kernel.instructions[block.inst_range.clone()] {
@@ -504,17 +505,22 @@ impl Rule for ExcessiveBarSyncRule {
           let cur_pred = inst.predicate.as_ref().map(|p| (p.reg, p.negated));
           if let Some((ref pid, ppred)) = prev_bar {
             if pid == &cur_id && ppred == cur_pred {
-              return vec![Finding {
-                rule_id: self.id().into(),
-                severity: Severity::Reject,
-                kernel: kernel.name.to_string(),
-                line: inst.line,
-                loop_depth: inst.loop_depth,
-                instruction: inst.format_short(),
-                count: 2,
-                why_slow: "Back-to-back CTA bar.sync with no intervening memory, shared, or async operation wastes an entire CTA synchronization round-trip.".into(),
-                mgpu_fix: "Remove duplicate Pallas barriers or pass unsafe_no_auto_barriers=True when managing explicit plgpu.Barrier synchronization.".into(),
-              }];
+              if inst.loop_depth >= 1 {
+                return vec![Finding {
+                  rule_id: self.id().into(),
+                  severity: Severity::Reject,
+                  kernel: kernel.name.to_string(),
+                  line: inst.line,
+                  loop_depth: inst.loop_depth,
+                  instruction: inst.format_short(),
+                  count: 2,
+                  why_slow: "Back-to-back CTA bar.sync inside a loop with no intervening memory, shared, or async operation wastes an entire CTA synchronization round-trip every iteration.".into(),
+                  mgpu_fix: "Remove duplicate Pallas barriers or pass unsafe_no_auto_barriers=True when managing explicit plgpu.Barrier synchronization.".into(),
+                }];
+              }
+              if prologue_dup_bar.is_none() {
+                prologue_dup_bar = Some(inst);
+              }
             }
           }
           prev_bar = Some((cur_id, cur_pred));
@@ -635,6 +641,19 @@ impl Rule for ExcessiveBarSyncRule {
           mgpu_fix: "Double-buffer SMEM (max_concurrent_steps >= 2) to eliminate one barrier per iteration and overlap loads with compute.".into(),
         }];
       }
+    }
+    if let Some(inst) = prologue_dup_bar {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: inst.line,
+        loop_depth: inst.loop_depth,
+        instruction: inst.format_short(),
+        count: 2,
+        why_slow: "Back-to-back CTA bar.sync outside loops (prologue/epilogue) adds a redundant synchronization round-trip at launch/exit.".into(),
+        mgpu_fix: "Remove duplicate Pallas barriers or ignore if emitted once by Mosaic GPU runtime prologue initialization.".into(),
+      }];
     }
     Vec::new()
   }

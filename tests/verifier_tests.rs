@@ -1371,3 +1371,101 @@ $L__b:
 "#;
   assert!(has_rule(named_bars, "excessive-bar-sync"));
 }
+
+#[test]
+fn tokamax_calibrations_setmaxnreg_256_elect_tcgen05_commit_and_prologue_dup_bar() {
+  // 1. setmaxnreg.inc 256 is valid in PTX ISA (multiple of 8 in 24..=256), while 264 or 16 is rejected.
+  let valid_256 = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry ok_setreg(.param .u64 p) .reqntid 256, 1, 1 {
+  setmaxnreg.inc.sync.aligned.u32 256;
+  ret;
+}
+"#;
+  assert!(
+    vet_ptx(valid_256, &VetOptions::default()).unwrap().findings.is_empty(),
+    "setmaxnreg.inc 256 must be accepted"
+  );
+
+  // 2. Blackwell tcgen05.mma followed by elect.sync-branched tcgen05.commit on 64-bit [%rd]
+  //    and mbarrier.try_wait on 32-bit [%r] must pass cleanly.
+  let elect_commit = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry elect_tcgen05(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<12>;
+  .reg .b64 %rd<6>;
+  tcgen05.mma.cta_group::1.kind::f16 [%r2], %rd1, %rd2, %r3, %p1;
+  @!%p2 bra $L__skip_commit;
+  tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%rd4];
+$L__skip_commit:
+$L__w:
+  mbarrier.try_wait.parity.shared.b64 %p0, [%r7], %r8, %r9;
+  @!%p0 bra $L__w;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r10}, [%r2];
+  tcgen05.wait::ld.sync.aligned;
+  ret;
+}
+"#;
+  let rep_elect = vet_ptx(elect_commit, &VetOptions::default()).unwrap();
+  assert!(
+    rep_elect.findings.is_empty(),
+    "elect.sync-branched tcgen05.commit should pass cleanly: {:?}",
+    rep_elect.findings
+  );
+
+  // 3. Back-to-back bar.sync 0 at depth 0 (prologue) warns instead of hard-rejecting.
+  let prologue_dup = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry pro_bar(.param .u64 p) .maxntid 128, 1, 1 {
+  bar.sync 0;
+  bar.sync 0;
+  ret;
+}
+"#;
+  let rep_bar = vet_ptx(prologue_dup, &VetOptions::default()).unwrap();
+  assert_eq!(rep_bar.findings.len(), 1);
+  assert_eq!(rep_bar.findings[0].rule_id, "excessive-bar-sync");
+  assert_eq!(rep_bar.findings[0].severity, Severity::Warn);
+
+  // 4. Final epilogue tcgen05.ld without wait::ld is valid when kernel uses wait::ld before release fences,
+  //    whereas an unawaited tcgen05.ld flowing directly into tcgen05.fence::before_thread_sync is rejected.
+  let epi_tmem_ld = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry epi_ld(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .b32 %r<12>;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r2];
+  tcgen05.wait::ld.sync.aligned;
+  tcgen05.fence::before_thread_sync;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r8, %r9, %r10, %r11}, [%r2];
+  ret;
+}
+"#;
+  assert!(
+    vet_ptx(epi_tmem_ld, &VetOptions::default()).unwrap().findings.is_empty(),
+    "epilogue tcgen05.ld after waited loop ld should pass cleanly"
+  );
+
+  let bad_release_ld = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry bad_rel_ld(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .b32 %r<12>;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r2];
+  tcgen05.wait::ld.sync.aligned;
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r8, %r9, %r10, %r11}, [%r2];
+  tcgen05.fence::before_thread_sync;
+  ret;
+}
+"#;
+  assert!(has_rule(bad_release_ld, "tcgen05-sync-hazard"));
+}

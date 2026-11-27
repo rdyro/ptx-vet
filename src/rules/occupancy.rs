@@ -81,11 +81,11 @@ impl Rule for RegisterPressureCliffRule {
       }
     }
 
-    // Validate `setmaxnreg.inc` immediate limits (PTX requires multiple of 8 and <= 255).
+    // Validate `setmaxnreg.inc` immediate limits (PTX ISA requires a multiple of 8 in 24..=256).
     for inst in &kernel.instructions {
       if inst.opcode == "setmaxnreg" && inst.has_mod("inc") {
         if let Some(n) = inst.operands.first().and_then(|o| o.as_i64()) {
-          if !(1..=255).contains(&n) || n % 8 != 0 {
+          if !(24..=256).contains(&n) || n % 8 != 0 {
             return vec![Finding {
               rule_id: self.id().into(),
               severity: Severity::Reject,
@@ -95,10 +95,10 @@ impl Rule for RegisterPressureCliffRule {
               instruction: inst.format_short(),
               count: 1,
               why_slow: format!(
-                "setmaxnreg.inc {} violates PTX hardware bounds (must be a multiple of 8 in 24..=255).",
+                "setmaxnreg.inc {} violates PTX hardware bounds (must be a multiple of 8 in 24..=256).",
                 n
               ),
-              mgpu_fix: "Pass a valid multiple-of-8 register budget <= 255 to plgpu.set_max_registers.".into(),
+              mgpu_fix: "Pass a valid multiple-of-8 register budget in 24..=256 to plgpu.set_max_registers.".into(),
             }];
           }
         }
@@ -106,6 +106,51 @@ impl Rule for RegisterPressureCliffRule {
     }
 
     let live = kernel.max_live_32bit_regs;
+    // Tensor Core / TMA kernels carry ~60-100 uniform descriptors, tensor maps, and loop strides
+    // that ptxas absorbs into the 64-entry Uniform Register File (UR0..UR63); require >= 360 live
+    // before hard-rejecting those, while non-TC/non-TMA kernels hard-reject at >= 256.
+    let has_heavy_uniform_state = kernel.caps.has_any_tensor_core() || kernel.caps.has_tma;
+    let reject_live = if has_heavy_uniform_state { 360 } else { 256 };
+    if live >= reject_live && (!kernel.caps.has_setmaxnreg || live >= 360) {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line: kernel.line,
+        loop_depth: 0,
+        instruction: format!(
+          "peak_live_regs={} (virtual_32bit_regs={})",
+          live,
+          kernel.regs.virtual_32bit_slots()
+        ),
+        count: 1,
+        why_slow: format!(
+          "Peak simultaneous live register pressure ({} 32-bit regs) exceeds the 255 physical registers/thread SM ceiling (even after UR0..UR63 uniform allocation), virtually guaranteeing local-memory spills in ptxas.",
+          live
+        ),
+        mgpu_fix: "Shrink per-thread register tile or accumulator shape, stage operands through SMEM/TMEM, or verify spill count with MOSAIC_GPU_DUMP_PTXAS=1.".into(),
+      }];
+    }
+    if live >= 256 && !kernel.caps.has_setmaxnreg {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: kernel.line,
+        loop_depth: 0,
+        instruction: format!(
+          "peak_live_regs={} (virtual_32bit_regs={})",
+          live,
+          kernel.regs.virtual_32bit_slots()
+        ),
+        count: 1,
+        why_slow: format!(
+          "Peak simultaneous live register pressure ({} 32-bit regs) is near the 255 physical registers/thread ceiling; ptxas may avoid spills via UR0..UR63 uniform regs or rematerialization, but headroom is tight.",
+          live
+        ),
+        mgpu_fix: "Verify with MOSAIC_GPU_DUMP_PTXAS=1 and shrink register tiles if ptxas reports spills.".into(),
+      }];
+    }
     if let Some(threads) = kernel.directives.threads_per_cta() {
       let est_cta_regs = u64::from(threads).saturating_mul(u64::from(live));
       if kernel.directives.maxnreg.is_none() && est_cta_regs > 65_536 && !kernel.caps.has_setmaxnreg {
@@ -124,26 +169,6 @@ impl Rule for RegisterPressureCliffRule {
           mgpu_fix: "Use warp-specialized setmaxnreg redistribution, reduce tile accumulators, or shrink CTA thread count.".into(),
         }];
       }
-    }
-    if live >= 256 && !kernel.caps.has_setmaxnreg {
-      return vec![Finding {
-        rule_id: self.id().into(),
-        severity: Severity::Reject,
-        kernel: kernel.name.to_string(),
-        line: kernel.line,
-        loop_depth: 0,
-        instruction: format!(
-          "peak_live_regs={} (virtual_32bit_regs={})",
-          live,
-          kernel.regs.virtual_32bit_slots()
-        ),
-        count: 1,
-        why_slow: format!(
-          "Peak simultaneous live register pressure ({} 32-bit regs) exceeds the 255 physical registers/thread SM ceiling, virtually guaranteeing local-memory spills in ptxas.",
-          live
-        ),
-        mgpu_fix: "Shrink per-thread register tile or accumulator shape, stage operands through SMEM/TMEM, or verify spill count with MOSAIC_GPU_DUMP_PTXAS=1.".into(),
-      }];
     }
     if live >= 192 && !kernel.caps.has_setmaxnreg && !kernel.caps.has_any_tensor_core() {
       return vec![Finding {

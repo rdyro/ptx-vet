@@ -349,7 +349,10 @@ def main() -> int:
 
   def dyn_mod(xg, dg, og):
     d = dg[0]
-    step = lambda i, a: a + xg[pl.ds(((i * 3) % d) * 64, 64), :]
+
+    def step(i, a):
+      return a + xg[pl.ds(((i * 3) % d) * 64, 64), :]
+
     og[...] = lax.fori_loop(0, 16, step, jnp.zeros((64, 64), jnp.float32))
 
   def manual_stage(xg, og, smem):
@@ -361,7 +364,9 @@ def main() -> int:
     og[...] = lax.fori_loop(0, 8, body, jnp.zeros((64, 64), jnp.float32))
 
   def narrow_bf16(xg, og):
-    step = lambda i, a: a + xg[pl.ds(i * 64, 64), :].astype(jnp.float32)
+    def step(i, a):
+      return a + xg[pl.ds(i * 64, 64), :].astype(jnp.float32)
+
     og[...] = lax.fori_loop(0, 8, step, jnp.zeros((64, 64), jnp.float32))
 
   def atomic_epi(xg, og):
@@ -629,7 +634,7 @@ def main() -> int:
     )
     results.append(
       check_case(
-        "PASS 13: intentional float64 (scientific)",
+        "PASS 14: intentional float64 (scientific)",
         f64_fn,
         (x64_f64, x64_f64),
         expect_rejected=False,
