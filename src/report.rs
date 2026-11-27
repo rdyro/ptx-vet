@@ -102,9 +102,10 @@ impl VetReport {
     for k in &self.kernels {
       let tag = if k.is_entry { "entry" } else { "func" };
       let ptxas_suffix = k.ptxas.as_ref().map_or_else(String::new, |p| {
+        let cta_unit = if p.active_ctas_per_sm == 1 { "CTA" } else { "CTAs" };
         format!(
-          " | ptxas: {}r, {}B/{}B spill, {}B smem, {}% occ",
-          p.registers, p.spill_stores, p.spill_loads, p.smem_bytes, p.occupancy_pct
+          " | ptxas: {}r, {}B/{}B spill, {}B smem, {} {cta_unit}/SM ({}% occ)",
+          p.registers, p.spill_stores, p.spill_loads, p.smem_bytes, p.active_ctas_per_sm, p.occupancy_pct
         )
       });
       out.push_str(&format!(

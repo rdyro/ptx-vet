@@ -154,17 +154,18 @@ pub fn vet_ptx_with_rules(
             line,
             loop_depth: 0,
             instruction: format!(
-              "ptxas -v -arch={} ({} regs, {}B spill stores, {}B spill loads, {}% occ)",
+              "ptxas -v -arch={} ({} regs, {}B spill stores, {}B spill loads, {} CTA/SM, {}% occ)",
               arch.label(),
               st.registers,
               st.spill_stores,
               st.spill_loads,
+              st.active_ctas_per_sm,
               st.occupancy_pct
             ),
             count: 1,
             why_slow: format!(
-              "`ptxas` emitted real local-memory register spills ({}B stores, {}B loads) at {} physical registers ({}% SM occupancy), turning register traffic into L1/L2 local memory traffic.",
-              st.spill_stores, st.spill_loads, st.registers, st.occupancy_pct
+              "`ptxas` emitted real local-memory register spills ({}B stores, {}B loads) at {} physical registers ({} CTA/SM, {}% SM occupancy), turning register traffic into L1/L2 local memory traffic.",
+              st.spill_stores, st.spill_loads, st.registers, st.active_ctas_per_sm, st.occupancy_pct
             ),
             mgpu_fix: "Reduce live values across unrolled loads/accumulators, raise or remove `.maxnreg`, split live ranges, or reduce tile size so `ptxas -v` reports 0B spill stores and 0B spill loads.".into(),
           });

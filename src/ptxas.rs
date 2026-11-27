@@ -25,19 +25,21 @@ pub struct PtxasKernelStats {
   pub spill_loads: u32,
   pub smem_bytes: u64,
   pub cmem_bytes: u64,
+  pub active_ctas_per_sm: u32,
   pub occupancy_pct: u32,
 }
 
 impl PtxasKernelStats {
   pub fn to_json(&self) -> String {
     format!(
-      "{{\"name\":{},\"registers\":{},\"spill_stores\":{},\"spill_loads\":{},\"smem_bytes\":{},\"cmem_bytes\":{},\"occupancy_pct\":{}}}",
+      "{{\"name\":{},\"registers\":{},\"spill_stores\":{},\"spill_loads\":{},\"smem_bytes\":{},\"cmem_bytes\":{},\"active_ctas_per_sm\":{},\"occupancy_pct\":{}}}",
       json_escape(&self.name),
       self.registers,
       self.spill_stores,
       self.spill_loads,
       self.smem_bytes,
       self.cmem_bytes,
+      self.active_ctas_per_sm,
       self.occupancy_pct
     )
   }
@@ -71,9 +73,10 @@ fn find_ptxas() -> PathBuf {
   PathBuf::from("ptxas")
 }
 
-/// Hardware-accurate SM occupancy percentage modeling 4-SMSP register partitioning (16,384 regs/SMSP,
-/// 8-reg/thread warp allocation granularity), per-arch max threads/CTAs, and SMEM allocation granularity.
-pub fn estimate_occupancy_pct(arch: Arch, regs_per_thread: u32, threads_per_cta: u32, smem_bytes: u64) -> u32 {
+/// Hardware-accurate SM occupancy returning `(active_ctas_per_sm, occupancy_pct)`, modeling
+/// 4-SMSP register partitioning (16,384 regs/SMSP, 8-reg/thread warp allocation granularity),
+/// per-arch max threads/CTAs, and SMEM allocation granularity.
+pub fn estimate_occupancy(arch: Arch, regs_per_thread: u32, threads_per_cta: u32, smem_bytes: u64) -> (u32, u32) {
   let max_threads_per_sm: u32 = match arch.gen() {
     GpuGen::Turing => 1024,
     GpuGen::Ampere if arch.sm != 80 => 1536,
@@ -113,7 +116,13 @@ pub fn estimate_occupancy_pct(arch: Arch, regs_per_thread: u32, threads_per_cta:
 
   let active_ctas = by_regs.min(by_threads).min(by_smem).min(max_ctas_per_sm);
   let active_warps = active_ctas.saturating_mul(warps_per_cta).min(max_warps_per_sm);
-  ((active_warps * 100) / max_warps_per_sm.max(1)).min(100)
+  let occ_pct = ((active_warps * 100) / max_warps_per_sm.max(1)).min(100);
+  (active_ctas, occ_pct)
+}
+
+/// Hardware-accurate SM occupancy percentage.
+pub fn estimate_occupancy_pct(arch: Arch, regs_per_thread: u32, threads_per_cta: u32, smem_bytes: u64) -> u32 {
+  estimate_occupancy(arch, regs_per_thread, threads_per_cta, smem_bytes).1
 }
 
 /// Parse `ptxas -v` stderr lines into per-entry `PtxasKernelStats`.
@@ -127,7 +136,9 @@ pub fn parse_ptxas_stderr(stderr: &str, arch: Arch, kernel_threads: &[(String, u
         .iter()
         .find(|(n, _)| n == &st.name)
         .map_or(256, |&(_, t)| t);
-      st.occupancy_pct = estimate_occupancy_pct(arch, st.registers, threads, st.smem_bytes);
+      let (ctas, occ) = estimate_occupancy(arch, st.registers, threads, st.smem_bytes);
+      st.active_ctas_per_sm = ctas;
+      st.occupancy_pct = occ;
       out.push(st);
     }
   };
@@ -143,6 +154,7 @@ pub fn parse_ptxas_stderr(stderr: &str, arch: Arch, kernel_threads: &[(String, u
           spill_loads: 0,
           smem_bytes: 0,
           cmem_bytes: 0,
+          active_ctas_per_sm: 0,
           occupancy_pct: 0,
         });
       }

@@ -2018,3 +2018,316 @@ impl Rule for U32GmemOffsetOverflowRule {
     Vec::new()
   }
 }
+
+/// Validates PTX named CTA barrier IDs (`0..=15`) and thread arrival counts (non-zero multiples of 32, <= CTA threads).
+pub struct NamedBarrierInvalidRule;
+
+impl Rule for NamedBarrierInvalidRule {
+  fn id(&self) -> &str {
+    "named-barrier-invalid"
+  }
+  fn summary(&self) -> &str {
+    "Rejects invalid named bar.sync/bar.arrive barrier IDs (>= 16) or thread counts (0, non-multiple of 32, or > CTA threads)"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    let cta_threads = kernel.directives.threads_per_cta().map(i64::from);
+    for inst in &kernel.instructions {
+      if !matches!(inst.opcode, "bar" | "barrier")
+        || inst.has_exact_mod("warp")
+        || inst.has_exact_mod("cta")
+        || (!inst.has_mod("sync") && !inst.has_mod("arrive"))
+      {
+        continue;
+      }
+      if let Some(id) = inst.operands.first().and_then(Operand::as_i64) {
+        if !(0..=15).contains(&id) {
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            instruction: inst.format_short(),
+            count: 1,
+            why_slow: format!(
+              "Named barrier ID {} is out of the PTX ISA 0..=15 range (only 16 CTA barriers exist per SM CTA).",
+              id
+            ),
+            mgpu_fix: "Use a valid named barrier ID in 0..=15.".into(),
+          }];
+        }
+      }
+      if let Some(cnt) = inst.operands.get(1).and_then(Operand::as_i64) {
+        if cnt <= 0 || cnt % 32 != 0 {
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            instruction: inst.format_short(),
+            count: 1,
+            why_slow: format!(
+              "Named barrier thread count {} must be a positive multiple of 32 (warp size); invalid counts trigger illegal instruction or deadlock.",
+              cnt
+            ),
+            mgpu_fix: "Pass a warp-aligned thread count (e.g. 32, 64, 128, 256) matching the participating warps.".into(),
+          }];
+        }
+        if let Some(cta) = cta_threads {
+          if cnt > cta {
+            return vec![Finding {
+              rule_id: self.id().into(),
+              severity: Severity::Reject,
+              kernel: kernel.name.to_string(),
+              line: inst.line,
+              loop_depth: inst.loop_depth,
+              instruction: inst.format_short(),
+              count: 1,
+              why_slow: format!(
+                "Named barrier waits for {} threads, exceeding declared CTA size ({} threads) and causing guaranteed GPU deadlock.",
+                cnt, cta
+              ),
+              mgpu_fix: format!("Reduce the barrier arrival count to <= {} (or increase .reqntid/.maxntid).", cta),
+            }];
+          }
+        }
+      }
+    }
+    Vec::new()
+  }
+}
+
+/// Detects loop-live-in memory address registers clobbered inside a loop by unrelated non-pointer arithmetic.
+pub struct LoopPtrRegClobberRule;
+
+impl Rule for LoopPtrRegClobberRule {
+  fn id(&self) -> &str {
+    "loop-ptr-reg-clobber"
+  }
+  fn summary(&self) -> &str {
+    "Rejects overwriting a loop-live-in memory pointer register with unrelated bit/FP arithmetic that reaches the loop backedge"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if kernel.loops.is_empty() || kernel.scoped_regs.num_regs == 0 {
+      return Vec::new();
+    }
+    let lookup = |r: &str, sc: usize| -> Option<usize> {
+      if !r.starts_with('%') || r == "_" || is_ptx_special_reg(r) {
+        return None;
+      }
+      kernel.scoped_regs.lookup(r, sc)
+    };
+    let is_non_ptr_clobber_op = |inst: &Instruction<'_>| -> bool {
+      matches!(
+        inst.opcode,
+        "and"
+          | "or"
+          | "shl"
+          | "shr"
+          | "mul"
+          | "fma"
+          | "prmt"
+          | "lop3"
+          | "cvt"
+          | "shfl"
+          | "ldmatrix"
+          | "rcp"
+          | "sin"
+          | "cos"
+          | "ex2"
+          | "sqrt"
+          | "min"
+          | "max"
+          | "abs"
+          | "neg"
+      )
+    };
+
+    for lp in &kernel.loops {
+      if crate::rules::pipeline::is_mbarrier_spin_loop(kernel, lp) {
+        continue;
+      }
+      // 1. Collect registers written inside `lp.body` by a non-pointer op that does NOT reference itself.
+      let mut cand_clobbers: Vec<(usize, usize, &str)> = Vec::new(); // (reg_id, inst_idx, reg_name)
+      for &bid in &lp.body {
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          let inst = &kernel.instructions[idx];
+          if !is_non_ptr_clobber_op(inst) {
+            continue;
+          }
+          let sc = kernel.inst_scopes[idx];
+          inst.for_each_dst_reg(|d| {
+            let Some(did) = lookup(d, sc) else {
+              return;
+            };
+            let mut self_ref = false;
+            inst.for_each_src_reg(|s| {
+              if lookup(s, sc) == Some(did) {
+                self_ref = true;
+              }
+            });
+            if !self_ref {
+              cand_clobbers.push((did, idx, d));
+            }
+          });
+        }
+      }
+      if cand_clobbers.is_empty() {
+        continue;
+      }
+
+      // 2. For each candidate clobber, verify:
+      //    (a) `reg_id` is used as a memory address base along a path from `lp.header` BEFORE any
+      //        unconditional def of `reg_id` in `lp.body` (i.e. truly live-in to the loop as a pointer), AND
+      //    (b) the clobbering write at `clobber_idx` can reach a loop backedge into `lp.header`
+      //        without `reg_id` being unconditionally redefined along the way.
+      for (reg_id, clobber_idx, reg_name) in cand_clobbers {
+        // Check (a): DFS/BFS from `lp.header` within `lp.body`, stopping a branch on unconditional def of `reg_id`.
+        let mut live_in_mem_use = false;
+        let mut visited = std::collections::BTreeSet::new();
+        let mut q = std::collections::VecDeque::new();
+        visited.insert(lp.header);
+        q.push_back(lp.header);
+        'bfs_use: while let Some(bid) = q.pop_front() {
+          let mut killed = false;
+          for idx in kernel.blocks[bid].inst_range.clone() {
+            let inst = &kernel.instructions[idx];
+            let sc = kernel.inst_scopes[idx];
+            if matches!(inst.opcode, "ld" | "st" | "ldmatrix" | "stmatrix" | "cp" | "atom" | "red") {
+              for op in &inst.operands {
+                if let Operand::Mem { regs, .. } = op {
+                  if regs.iter().any(|&r| lookup(r, sc) == Some(reg_id)) {
+                    live_in_mem_use = true;
+                    break 'bfs_use;
+                  }
+                }
+              }
+            }
+            if inst.predicate.is_none() {
+              let mut writes_reg = false;
+              inst.for_each_dst_reg(|d| {
+                if lookup(d, sc) == Some(reg_id) {
+                  writes_reg = true;
+                }
+              });
+              if writes_reg {
+                killed = true;
+                break;
+              }
+            }
+          }
+          if !killed {
+            for &s in &kernel.blocks[bid].succs {
+              if s != lp.header && lp.body.contains(&s) && visited.insert(s) {
+                q.push_back(s);
+              }
+            }
+          }
+        }
+        if !live_in_mem_use {
+          continue;
+        }
+
+        // Check (b): from `clobber_idx + 1`, can the clobbered value reach a backedge to `lp.header`
+        // without an unconditional overwrite of `reg_id`?
+        let cb = kernel.instructions[clobber_idx].block_id;
+        let mut killed_in_cb = false;
+        for idx in (clobber_idx + 1)..kernel.blocks[cb].inst_range.end {
+          let inst = &kernel.instructions[idx];
+          if inst.predicate.is_none() {
+            let sc = kernel.inst_scopes[idx];
+            let mut writes_reg = false;
+            inst.for_each_dst_reg(|d| {
+              if lookup(d, sc) == Some(reg_id) {
+                writes_reg = true;
+              }
+            });
+            if writes_reg {
+              killed_in_cb = true;
+              break;
+            }
+          }
+        }
+        if killed_in_cb {
+          continue;
+        }
+        let mut reaches_backedge = false;
+        let mut vis2 = std::collections::BTreeSet::new();
+        let mut q2 = std::collections::VecDeque::new();
+        for &s in &kernel.blocks[cb].succs {
+          if s == lp.header {
+            reaches_backedge = true;
+            break;
+          }
+          if lp.body.contains(&s) && vis2.insert(s) {
+            q2.push_back(s);
+          }
+        }
+        'bfs_latch: while !reaches_backedge {
+          let Some(bid) = q2.pop_front() else {
+            break;
+          };
+          let mut killed = false;
+          for idx in kernel.blocks[bid].inst_range.clone() {
+            let inst = &kernel.instructions[idx];
+            if inst.predicate.is_none() {
+              let sc = kernel.inst_scopes[idx];
+              let mut writes_reg = false;
+              inst.for_each_dst_reg(|d| {
+                if lookup(d, sc) == Some(reg_id) {
+                  writes_reg = true;
+                }
+              });
+              if writes_reg {
+                killed = true;
+                break;
+              }
+            }
+          }
+          if !killed {
+            for &s in &kernel.blocks[bid].succs {
+              if s == lp.header {
+                reaches_backedge = true;
+                break 'bfs_latch;
+              }
+              if lp.body.contains(&s) && vis2.insert(s) {
+                q2.push_back(s);
+              }
+            }
+          }
+        }
+
+        if reaches_backedge {
+          let inst = &kernel.instructions[clobber_idx];
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            instruction: inst.format_short(),
+            count: 1,
+            why_slow: format!(
+              "Register '{}' is live-in to the loop as a memory pointer but is overwritten by unrelated '{}' and reaches the loop backedge un-restored (next iteration will dereference a corrupted address).",
+              reg_name, inst.raw_opcode
+            ),
+            mgpu_fix: format!(
+              "Use a separate scratch register instead of clobbering loop pointer '{}'.",
+              reg_name
+            ),
+          }];
+        }
+      }
+    }
+    Vec::new()
+  }
+}

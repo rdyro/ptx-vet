@@ -274,21 +274,31 @@ fn is_two_stage_pingpong_cp_async(
     return false;
   }
 
-  // Check if any loop cp.async / commit_group reaches `w_idx` within the same iteration across
-  // intervening MMA or >= 8 FP compute instructions (not an immediate commit->wait drain).
+  // Check if any loop cp.async / commit_group reaches `w_idx` (either within the same iteration or
+  // across the loop backedge when `w_idx` sits at the top of `lp.header`) across intervening MMA
+  // or >= 8 FP compute instructions (rejecting immediate commit->wait drains even across backedges).
   for prod_idx in producer_idxs {
-    let ranges = intervening_path_ranges(kernel, &lp.body, lp.header, prod_idx, w_idx);
+    let ranges = {
+      let intra = intervening_path_ranges(kernel, &lp.body, lp.header, prod_idx, w_idx);
+      if intra.is_empty() {
+        backedge_path_ranges(kernel, &lp.body, lp.header, prod_idx, w_idx)
+      } else {
+        intra
+      }
+    };
     if ranges.is_empty() {
       continue;
     }
     let mut has_mma = false;
     let mut fp_ops = 0usize;
-    let mut saw_later_commit = false;
     for &(start, end) in &ranges {
       for k in start..end {
         let i = &kernel.instructions[k];
-        if i.is_cp_async() || (i.opcode == "cp" && i.has_mod("async") && i.has_mod("commit_group")) {
-          saw_later_commit = true;
+        if i.is_cp_async()
+          || (i.opcode == "cp"
+            && i.has_mod("async")
+            && (i.has_mod("commit_group") || i.has_mod("wait_group") || i.has_mod("wait_all")))
+        {
           has_mma = false;
           fp_ops = 0;
         } else if matches!(i.opcode, "mma" | "wgmma" | "tcgen05" | "tcgen06") {
@@ -301,11 +311,110 @@ fn is_two_stage_pingpong_cp_async(
       }
     }
     if has_mma || fp_ops >= 8 {
-      let _ = saw_later_commit;
       return true;
     }
   }
   false
+}
+
+/// Shortest path ranges from `prod_idx` to `w_idx` wrapping once across the loop backedge into `header`:
+/// `prod_idx -> ... -> latch -> header -> ... -> w_idx`.
+fn backedge_path_ranges(
+  kernel: &KernelIr<'_>,
+  loop_body: &BTreeSet<usize>,
+  header: usize,
+  prod_idx: usize,
+  w_idx: usize,
+) -> Vec<(usize, usize)> {
+  let tb = kernel.instructions[prod_idx].block_id;
+  let wb = kernel.instructions[w_idx].block_id;
+  // 1. Shortest path inside `loop_body` from `tb` to a latch block whose succs contain `header`.
+  let mut parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+  let mut q = VecDeque::new();
+  let mut latch = if kernel.blocks[tb].succs.contains(&header) { Some(tb) } else { None };
+  if latch.is_none() {
+    q.push_back(tb);
+    while let Some(u) = q.pop_front() {
+      for &s in &kernel.blocks[u].succs {
+        if s == header {
+          latch = Some(u);
+          break;
+        }
+        if loop_body.contains(&s) && s != tb && !parent.contains_key(&s) {
+          parent.insert(s, u);
+          q.push_back(s);
+        }
+      }
+      if latch.is_some() {
+        break;
+      }
+    }
+  }
+  let Some(latch_bid) = latch else {
+    return Vec::new();
+  };
+  let mut seg1 = vec![latch_bid];
+  let mut cur = latch_bid;
+  while cur != tb {
+    let Some(&p) = parent.get(&cur) else {
+      return Vec::new();
+    };
+    seg1.push(p);
+    cur = p;
+  }
+  seg1.reverse();
+
+  let mut ranges = Vec::with_capacity(seg1.len() + 2);
+  for (pos, &bid) in seg1.iter().enumerate() {
+    let r = &kernel.blocks[bid].inst_range;
+    if pos == 0 {
+      ranges.push((prod_idx + 1, r.end));
+    } else {
+      ranges.push((r.start, r.end));
+    }
+  }
+
+  // 2. Shortest path inside `loop_body` from `header` to `wb` (stopping before `w_idx`).
+  if wb == header {
+    ranges.push((kernel.blocks[header].inst_range.start, w_idx));
+    return ranges;
+  }
+  let mut parent2: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+  let mut q2 = VecDeque::new();
+  q2.push_back(header);
+  while let Some(u) = q2.pop_front() {
+    if u == wb {
+      break;
+    }
+    for &s in &kernel.blocks[u].succs {
+      if s != header && loop_body.contains(&s) && !parent2.contains_key(&s) {
+        parent2.insert(s, u);
+        q2.push_back(s);
+      }
+    }
+  }
+  if !parent2.contains_key(&wb) {
+    return Vec::new();
+  }
+  let mut seg2 = vec![wb];
+  let mut cur2 = wb;
+  while cur2 != header {
+    let Some(&p) = parent2.get(&cur2) else {
+      return Vec::new();
+    };
+    seg2.push(p);
+    cur2 = p;
+  }
+  seg2.reverse();
+  for (pos, &bid) in seg2.iter().enumerate() {
+    let r = &kernel.blocks[bid].inst_range;
+    if pos + 1 == seg2.len() {
+      ranges.push((r.start, w_idx));
+    } else {
+      ranges.push((r.start, r.end));
+    }
+  }
+  ranges
 }
 
 pub struct UnpipelinedTmaLoopRule;

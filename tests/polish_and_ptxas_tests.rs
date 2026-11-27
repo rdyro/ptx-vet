@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 use ptx_vet::ir::Arch;
-use ptx_vet::ptxas::{estimate_occupancy_pct, parse_ptxas_stderr};
+use ptx_vet::ptxas::{estimate_occupancy, estimate_occupancy_pct, parse_ptxas_stderr};
 use ptx_vet::{vet_ptx, VetOptions};
 
 fn bin() -> &'static str {
@@ -32,18 +32,24 @@ ptxas info    : Used 40 registers, used 0 barriers, 0 bytes smem, 384 bytes cmem
   assert_eq!(stats[0].smem_bytes, 16384);
   assert_eq!(stats[0].cmem_bytes, 384);
   // sm_120a: 100KB SMEM, 16384B + 1024B driver-reserved = 17408B/CTA -> 5 CTAs of 256 threads = 40/48 = 83% occ.
+  assert_eq!(stats[0].active_ctas_per_sm, 5);
   assert_eq!(stats[0].occupancy_pct, 83);
+  assert!(stats[0].to_json().contains("\"active_ctas_per_sm\":5"));
 
   assert_eq!(stats[1].name, "spill_k");
   assert_eq!(stats[1].registers, 40);
   assert_eq!(stats[1].spill_stores, 60);
   assert_eq!(stats[1].spill_loads, 60);
   assert_eq!(stats[1].smem_bytes, 0);
+  assert_eq!(stats[1].active_ctas_per_sm, 3);
   assert_eq!(stats[1].occupancy_pct, 100);
 
   let h100 = Arch::parse("sm_90a").unwrap();
   assert_eq!(estimate_occupancy_pct(h100, 64, 256, 0), 50);
   assert_eq!(estimate_occupancy_pct(h100, 128, 256, 0), 25);
+  // sm_120a: 128T @ 216r + 39296B SMEM runs 2 CTAs/SM (16% occ) vs 256T runs 1 CTA/SM (16% occ).
+  assert_eq!(estimate_occupancy(arch, 216, 128, 39296), (2, 16));
+  assert_eq!(estimate_occupancy(arch, 216, 256, 39296), (1, 16));
 }
 
 #[test]
@@ -615,5 +621,95 @@ L_tok:
     !rep.findings.iter().any(|f| f.rule_id == "f32-fma-loop-missed-tc"),
     "low-GQA FlashDecoding shfl+ex2 loop must not false-trigger missed-tc: {:?}",
     rep.findings
+  );
+}
+
+#[test]
+fn backedge_wrapped_two_stage_pingpong_passes_while_immediate_backedge_drain_rejects() {
+  // Valid 2-stage ping-pong: prologue cp.async, header wait_group 0, MMA, cp.async(next), more MMA, backedge.
+  let valid_pingpong = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry pingpong_ok(.param .u64 pg, .param .u32 pn)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[32768];
+  .reg .pred %p<2>;
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<4>;
+  .reg .b32 %a<4>, %b<2>;
+  .reg .f32 %c<4>;
+  ld.param.u64 %rd0, [pg];
+  ld.param.u32 %r0, [pn];
+  mov.u32 %r1, smem;
+  mov.u32 %r2, 0;
+  mov.f32 %c0, 0f00000000; mov.f32 %c1, 0f00000000; mov.f32 %c2, 0f00000000; mov.f32 %c3, 0f00000000;
+  cp.async.cg.shared.global [%r1], [%rd0], 16;
+  cp.async.commit_group;
+L_loop:
+  cp.async.wait_group 0;
+  bar.sync 0;
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r1];
+  ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%b0,%b1}, [%r1+256];
+  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+  cp.async.cg.shared.global [%r1+16384], [%rd0+16], 16;
+  cp.async.commit_group;
+  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+  add.u64 %rd0, %rd0, 32;
+  add.u32 %r2, %r2, 1;
+  setp.lt.u32 %p0, %r2, %r0;
+  @%p0 bra L_loop;
+  ret;
+}
+"#;
+  let rep_ok = vet_ptx(valid_pingpong, &VetOptions::default()).unwrap();
+  assert!(
+    !rep_ok.findings.iter().any(|f| f.rule_id == "unpipelined-async-wait"),
+    "backedge-wrapped 2-stage ping-pong with MMA after commit must pass: {:?}",
+    rep_ok.findings
+  );
+
+  // Invalid backedge drain: cp.async + commit_group at the very end of the loop with ZERO compute before backedge -> wait_group 0!
+  let bad_drain = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry pingpong_drain(.param .u64 pg, .param .u32 pn)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[32768];
+  .reg .pred %p<2>;
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<4>;
+  .reg .b32 %a<4>, %b<2>;
+  .reg .f32 %c<4>;
+  ld.param.u64 %rd0, [pg];
+  ld.param.u32 %r0, [pn];
+  mov.u32 %r1, smem;
+  mov.u32 %r2, 0;
+  mov.f32 %c0, 0f00000000; mov.f32 %c1, 0f00000000; mov.f32 %c2, 0f00000000; mov.f32 %c3, 0f00000000;
+  cp.async.cg.shared.global [%r1], [%rd0], 16;
+  cp.async.commit_group;
+L_loop:
+  cp.async.wait_group 0;
+  bar.sync 0;
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r1];
+  ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%b0,%b1}, [%r1+256];
+  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+  cp.async.cg.shared.global [%r1+16384], [%rd0+16], 16;
+  cp.async.commit_group;
+  add.u64 %rd0, %rd0, 32;
+  add.u32 %r2, %r2, 1;
+  setp.lt.u32 %p0, %r2, %r0;
+  @%p0 bra L_loop;
+  ret;
+}
+"#;
+  let rep_bad = vet_ptx(bad_drain, &VetOptions::default()).unwrap();
+  assert!(
+    rep_bad.findings.iter().any(|f| f.rule_id == "unpipelined-async-wait"),
+    "immediate commit->backedge->wait_group 0 drain must still reject: {:?}",
+    rep_bad.findings
   );
 }

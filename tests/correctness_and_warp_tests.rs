@@ -1503,3 +1503,92 @@ L_loop:
   assert!(!has_rule(ptx_cta_shl_small, "u32-gmem-offset-overflow", Severity::Reject));
   assert!(!has_rule(ptx_cta_shl_small, "u32-gmem-offset-overflow", Severity::Warn));
 }
+
+#[test]
+fn named_barrier_invalid_rejects_bad_id_and_counts() {
+  let mk = |bar_inst: &str| {
+    format!(
+      ".version 8.8\n.target sm_120a\n.address_size 64\n\
+       .visible .entry k_bar(.param .u32 pn)\n.reqntid 256, 1, 1\n{{\n\
+         .reg .u32 %r<4>;\n  ld.param.u32 %r0, [pn];\n  {bar_inst};\n  ret;\n}}\n"
+    )
+  };
+  assert!(has_rule(&mk("bar.sync 16, 64"), "named-barrier-invalid", Severity::Reject));
+  assert!(has_rule(&mk("bar.sync 1, 0"), "named-barrier-invalid", Severity::Reject));
+  assert!(has_rule(&mk("bar.sync 1, 48"), "named-barrier-invalid", Severity::Reject));
+  assert!(has_rule(&mk("bar.sync 1, 512"), "named-barrier-invalid", Severity::Reject));
+  assert!(has_rule(&mk("bar.arrive 17, 64"), "named-barrier-invalid", Severity::Reject));
+  assert!(!has_rule(&mk("bar.sync 1, 64"), "named-barrier-invalid", Severity::Reject));
+  assert!(!has_rule(&mk("bar.sync %r0, 64"), "named-barrier-invalid", Severity::Reject));
+  assert!(!has_rule(&mk("bar.sync 0"), "named-barrier-invalid", Severity::Reject));
+  assert!(!has_rule(&mk("bar.warp.sync 0xffffffff"), "named-barrier-invalid", Severity::Reject));
+}
+
+#[test]
+fn loop_ptr_reg_clobber_catches_and_allows_legit_updates() {
+  // 1. Live-in SMEM pointer `%r54` read via `ld.shared [%r54]`, then clobbered by `and.b32 %r54, %r10, 0xffff0000` -> REJECT!
+  let bad_clobber = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_clobber(.param .u32 pn)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[1024];
+  .reg .pred %p<2>;
+  .reg .u32 %r<64>;
+  ld.param.u32 %r0, [pn];
+  mov.u32 %r54, smem;
+  mov.u32 %r1, 0;
+  mov.u32 %r10, 0x3f800000;
+L_main:
+  ld.shared.b32 %r2, [%r54];
+  and.b32 %r54, %r10, 0xffff0000;
+  add.u32 %r1, %r1, 1;
+  setp.lt.u32 %p0, %r1, %r0;
+  @%p0 bra L_main;
+  ret;
+}
+"#;
+  assert!(has_rule(bad_clobber, "loop-ptr-reg-clobber", Severity::Reject));
+
+  // 2. Self-referencing pointer advance (`add.u32 %r54, %r54, 4`) or stage flip (`xor.b32 %r54, %r54, 512`) -> PASS!
+  let legit_advance = bad_clobber.replace("and.b32 %r54, %r10, 0xffff0000;", "add.u32 %r54, %r54, 4;");
+  assert!(!has_rule(&legit_advance, "loop-ptr-reg-clobber", Severity::Reject));
+
+  let legit_xor = bad_clobber.replace("and.b32 %r54, %r10, 0xffff0000;", "xor.b32 %r54, %r54, 512;");
+  assert!(!has_rule(&legit_xor, "loop-ptr-reg-clobber", Severity::Reject));
+
+  // 3. Temporary scratch recomputed before use inside loop (not live-in!) -> PASS!
+  let legit_recompute = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_recomp(.param .u32 pn)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[1024];
+  .reg .pred %p<2>;
+  .reg .u32 %r<16>;
+  ld.param.u32 %r0, [pn];
+  mov.u32 %r2, smem;
+  mov.u32 %r1, 0;
+L_main:
+  shl.b32 %r3, %r1, 2;
+  add.u32 %r3, %r2, %r3;
+  ld.shared.b32 %r4, [%r3];
+  add.u32 %r1, %r1, 1;
+  setp.lt.u32 %p0, %r1, %r0;
+  @%p0 bra L_main;
+  ret;
+}
+"#;
+  assert!(!has_rule(legit_recompute, "loop-ptr-reg-clobber", Severity::Reject));
+
+  // 4. Clobbered then unconditionally restored before backedge -> PASS!
+  let legit_restored = bad_clobber.replace(
+    "and.b32 %r54, %r10, 0xffff0000;",
+    "and.b32 %r54, %r10, 0xffff0000;\n  mov.u32 %r54, smem;",
+  );
+  assert!(!has_rule(&legit_restored, "loop-ptr-reg-clobber", Severity::Reject));
+}
