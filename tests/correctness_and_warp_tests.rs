@@ -605,3 +605,155 @@ L_after:
   assert!(!vac.matched);
   assert_eq!(vac.mismatches[0].kind, "no_comparable_ops");
 }
+
+#[test]
+fn code_rigor_r2_regressions_loop_exit_m16n16_inplace_fp_2d_cta_and_warp_setp() {
+  // 1. Counted loop exit must NEVER be pruned: post-loop misaligned st.shared MUST be caught!
+  let ptx_loop_epi = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_loop_epi() {
+  .shared .align 128 .b8 buf[4096];
+  .reg .b64 %rd<4>;
+  .reg .b32 %r<8>;
+  .reg .pred %p<2>;
+  cvta.to.shared.u64 %rd0, buf;
+  mov.u32 %r0, %laneid;
+  shl.b32 %r1, %r0, 4;
+  cvt.u64.u32 %rd1, %r1;
+  add.u64 %rd2, %rd0, %rd1;
+  mov.u32 %r4, 0;
+L_loop:
+  add.u32 %r4, %r4, 1;
+  setp.lt.u32 %p0, %r4, 8;
+  @%p0 bra L_loop;
+  st.shared.v4.b32 [%rd2+4], {%r0, %r0, %r0, %r0};
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_loop_epi, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 2. 8-reg Blackwell m16n16.x4 ldmatrix in diff_warp_layouts must NOT panic!
+  let ptx_m16_x4 = r#"
+.version 8.6
+.target sm_100a
+.address_size 64
+.visible .entry k_m16_x4() {
+  .shared .align 128 .b8 buf[4096];
+  .reg .b32 %r<10>;
+  mov.u32 %r8, buf;
+  ldmatrix.sync.aligned.m16n16.x4.trans.shared::cta.b8 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%r8];
+  ret;
+}
+"#;
+  let _ = diff_warp_layouts(ptx_m16_x4, ptx_m16_x4, 0).unwrap();
+
+  // 3. In-place FP scaling `mul.f32 %r4, %r4, %r0` preserves acc tags through epilogue diff!
+  let ptx_inplace_scale = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_scale() {
+  .shared .align 128 .b8 out[512];
+  .reg .b64 %rd<4>;
+  .reg .b32 %r<10>;
+  mov.u32 %r0, 0;
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%r4,%r5,%r6,%r7}, {%r0,%r0,%r0,%r0}, {%r0,%r0}, {%r0,%r0,%r0,%r0};
+  mul.f32 %r4, %r4, %r0;
+  mul.f32 %r5, %r5, %r0;
+  cvt.rn.f16x2.f32 %r8, %r5, %r4;
+  cvta.to.shared.u64 %rd0, out;
+  mov.u32 %r1, %laneid;
+  shl.b32 %r2, %r1, 2;
+  cvt.u64.u32 %rd1, %r2;
+  add.u64 %rd2, %rd0, %rd1;
+  st.shared.b32 [%rd2], %r8;
+  ret;
+}
+"#;
+  let rep_sc = diff_warp_layouts(ptx_inplace_scale, ptx_inplace_scale, 0).unwrap();
+  assert!(rep_sc.matched && rep_sc.smem_bytes_compared == 128, "rep={rep_sc:?}");
+
+  // 4. Warp-boundary `setp.lt.u32 %p, %tid, 128` -> PASS; non-multiple `div %tid, 48` -> REJECT!
+  let ptx_wg_setp = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_wg() {
+  .reg .b32 %r<2>;
+  .reg .pred %p<2>;
+  mov.u32 %r0, %tid.x;
+  setp.lt.u32 %p0, %r0, 128;
+  @%p0 bra L_wg0;
+  bar.sync 1, 128;
+L_wg0:
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_wg_setp, "divergent-sync-hazard", Severity::Reject));
+
+  let ptx_div48 = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_div48() {
+  .reg .b32 %r<3>;
+  .reg .pred %p<2>;
+  mov.u32 %r0, %tid.x;
+  div.u32 %r1, %r0, 48;
+  setp.eq.u32 %p0, %r1, 0;
+  @%p0 bar.sync 0;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_div48, "divergent-sync-hazard", Severity::Reject));
+
+  // 5. 2D CTA `.reqntid 4, 32, 1`: `tid.x * 128 + tid.y * 4` is 4-way (Warn), NOT 32-way (Reject)!
+  let ptx_2d_cta = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_2d()
+.reqntid 4, 32, 1
+{
+  .shared .align 128 .b8 buf[4096];
+  .reg .b64 %rd<4>;
+  .reg .b32 %r<8>;
+  .reg .pred %p<2>;
+  cvta.to.shared.u64 %rd0, buf;
+  mov.u32 %r0, %tid.x;
+  mov.u32 %r1, %tid.y;
+  shl.b32 %r2, %r0, 7;
+  shl.b32 %r3, %r1, 2;
+  add.u32 %r4, %r2, %r3;
+  cvt.u64.u32 %rd1, %r4;
+  add.u64 %rd2, %rd0, %rd1;
+  mov.u32 %r5, 0;
+L_loop:
+  ld.shared.b32 %r6, [%rd2];
+  add.u32 %r5, %r5, 1;
+  setp.lt.u32 %p0, %r5, 4;
+  @%p0 bra L_loop;
+  ret;
+}
+"#;
+  let m2d = parse_ptx(ptx_2d_cta).unwrap();
+  assert_eq!(analyze_warp_smem(&m2d.kernels[0], 0).max_loop_bank_ways, 4);
+  assert!(!has_rule(ptx_2d_cta, "smem-bank-conflict-sim", Severity::Reject));
+  assert!(has_rule(ptx_2d_cta, "smem-bank-conflict-sim", Severity::Warn));
+
+  // 6. Mixed-precision mma.sync.m16n8k16.f16.f16.f16.f32 (D={2}, A={4}, B={2}, C={4}) -> PASS!
+  let ptx_mma_mixed = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_mma_mixed() {
+  .reg .b32 %r<10>;
+  .reg .f32 %f<4>;
+  mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f32 {%r0,%r1}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%f0,%f1,%f2,%f3};
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_mma_mixed, "reg-def-use-safety", Severity::Reject));
+}

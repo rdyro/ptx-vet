@@ -169,32 +169,57 @@ fn check_vec_arity(rule_id: &str, kernel: &KernelIr<'_>, inst: &Instruction<'_>)
     }
   }
 
-  // Check standard warp mma.sync.m16n8k16 (f16/bf16 -> f32) operand vector arities: {4}, {4}, {2}, {4}.
+  // Check standard warp mma.sync.m16n8k16 (f16/bf16 A,B -> f16/f32 D,C) operand vector arities.
   if inst.opcode == "mma"
     && inst.has_exact_mod("m16n8k16")
     && inst.operands.len() == 4
-    && (inst.has_exact_mod("f16") || inst.has_exact_mod("bf16"))
-    && inst.has_exact_mod("f32")
     && !inst.has_exact_mod("sp")
   {
-    let expected = [4usize, 4, 2, 4];
-    for (slot, &exp) in expected.iter().enumerate() {
-      if let Some(actual) = vec_operand_len(&inst.operands[slot]) {
-        if actual != exp {
-          return Some(Finding {
-            rule_id: rule_id.into(),
-            severity: Severity::Reject,
-            kernel: kernel.name.to_string(),
-            line: inst.line,
-            loop_depth: inst.loop_depth,
-            instruction: inst.format_short(),
-            count: 1,
-            why_slow: format!(
-              "mma.sync.m16n8k16 operand {} requires {} registers, got {}.",
-              slot, exp, actual
-            ),
-            mgpu_fix: "Match PTX m16n8k16 fragment vector sizes: D={4}, A={4}, B={2}, C={4}.".into(),
-          });
+    let mut dts = [None; 4];
+    let mut n_dt = 0usize;
+    for &m in &inst.modifiers {
+      if let Some(dt) = crate::ir::DataType::parse(m) {
+        if n_dt < 4 {
+          dts[n_dt] = Some(dt);
+          n_dt += 1;
+        }
+      }
+    }
+    if let [Some(d_dt), Some(a_dt), Some(b_dt), Some(c_dt)] = dts {
+      use crate::ir::DataType::{Bf16, F16, F32};
+      if matches!(a_dt, F16 | Bf16)
+        && matches!(b_dt, F16 | Bf16)
+        && matches!(d_dt, F16 | F32)
+        && matches!(c_dt, F16 | F32)
+      {
+        let expected = [
+          if d_dt == F16 { 2usize } else { 4 },
+          4,
+          2,
+          if c_dt == F16 { 2 } else { 4 },
+        ];
+        for (slot, &exp) in expected.iter().enumerate() {
+          if let Some(actual) = vec_operand_len(&inst.operands[slot]) {
+            if actual != exp {
+              return Some(Finding {
+                rule_id: rule_id.into(),
+                severity: Severity::Reject,
+                kernel: kernel.name.to_string(),
+                line: inst.line,
+                loop_depth: inst.loop_depth,
+                instruction: inst.format_short(),
+                count: 1,
+                why_slow: format!(
+                  "mma.sync.m16n8k16 operand {} requires {} registers, got {}.",
+                  slot, exp, actual
+                ),
+                mgpu_fix: format!(
+                  "Match PTX m16n8k16 fragment vector sizes: D={{{}}}, A={{4}}, B={{2}}, C={{{}}}.",
+                  expected[0], expected[3]
+                ),
+              });
+            }
+          }
         }
       }
     }
@@ -525,8 +550,43 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
     {
       flags |= 4;
     }
+    let cta_dims = kernel.directives.reqntid.or(kernel.directives.maxntid).unwrap_or([128, 1, 1]);
+    let nx = cta_dims[0].max(1);
+    let ny = cta_dims[1].max(1);
+    let tid_y_varies = nx < 32;
+    let tid_z_varies = nx.saturating_mul(ny) < 32;
+    let is_warp_boundary_setp = |i: &Instruction<'_>| -> bool {
+      if i.opcode != "setp" || i.operands.len() != 3 {
+        return false;
+      }
+      let (imm, swapped) = if let Some(c) = i.operands[2].as_i64() {
+        (c, false)
+      } else if let Some(c) = i.operands[1].as_i64() {
+        (c, true)
+      } else {
+        return false;
+      };
+      if imm < 0 {
+        return false;
+      }
+      let is_lt_ge = i.has_exact_mod("lt") || i.has_exact_mod("ge") || i.has_exact_mod("lo") || i.has_exact_mod("hs");
+      let is_le_gt = i.has_exact_mod("le") || i.has_exact_mod("gt") || i.has_exact_mod("ls") || i.has_exact_mod("hi");
+      // For `tid < c` / `tid >= c` (or swapped `c > tid` / `c <= tid`), boundary is `c % 32 == 0`.
+      // For `tid <= c` / `tid > c` (or swapped `c >= tid` / `c < tid`), boundary is `(c + 1) % 32 == 0`.
+      if (!swapped && is_lt_ge) || (swapped && is_le_gt) {
+        imm % 32 == 0
+      } else if (!swapped && is_le_gt) || (swapped && is_lt_ge) {
+        imm.checked_add(1).is_some_and(|v| v % 32 == 0)
+      } else {
+        false
+      }
+    };
     if (inst.opcode == "shr" && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|s| s >= 5))
-      || (inst.opcode == "div" && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|d| d >= 32))
+      || (inst.opcode == "div"
+        && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|d| d >= 32 && d % 32 == 0))
+      || (inst.opcode == "and"
+        && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|m| (m & 31) == 0))
+      || is_warp_boundary_setp(inst)
     {
       flags |= 8;
     }
@@ -550,7 +610,7 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
         if r == "%tid.x" {
           saw_tid_x = true;
           saw_lane_seed = true;
-        } else if r == "%laneid" {
+        } else if r == "%laneid" || (tid_y_varies && r == "%tid.y") || (tid_z_varies && r == "%tid.z") {
           saw_lane_seed = true;
         } else if let Some(id) = lookup(r, sc) {
           use_data.push(id);
