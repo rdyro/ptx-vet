@@ -1,0 +1,31 @@
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry epi_check()
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[1024];
+  .reg .b32 %r<24>;
+  .reg .f32 %c<16>;
+  mov.u32 %r0, %laneid;
+  mov.u32 %r1, smem;
+  // Seed 2 adjacent 16x8 MMA accumulator tiles (total 16x16 FP16 = 512B in SMEM)
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%c0,%c1,%c2,%c3};
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7}, {%r2,%r3,%r4,%r5}, {%r8,%r9}, {%c4,%c5,%c6,%c7};
+  cvt.rn.f16x2.f32 %r10, %c1, %c0;
+  cvt.rn.f16x2.f32 %r11, %c3, %c2;
+  cvt.rn.f16x2.f32 %r12, %c5, %c4;
+  cvt.rn.f16x2.f32 %r13, %c7, %c6;
+  // Reference scalar st.shared.b32 writing 16x16 FP16 tile (row stride = 32B)
+  shr.u32 %r14, %r0, 2;       // group = lane / 4 (0..7)
+  and.b32 %r15, %r0, 3;       // col_pair = lane % 4 (0..3)
+  shl.b32 %r16, %r14, 5;      // group * 32
+  shl.b32 %r17, %r15, 2;      // col_pair * 4
+  add.u32 %r18, %r1, %r16;
+  add.u32 %r18, %r18, %r17;
+  st.shared.b32 [%r18], %r10;
+  st.shared.b32 [%r18+256], %r11;
+  st.shared.b32 [%r18+16], %r12;
+  st.shared.b32 [%r18+272], %r13;
+  ret;
+}

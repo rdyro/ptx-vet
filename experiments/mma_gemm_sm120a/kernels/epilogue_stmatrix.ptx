@@ -1,0 +1,28 @@
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry epi_check()
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[1024];
+  .reg .b32 %r<24>;
+  .reg .f32 %c<16>;
+  mov.u32 %r0, %laneid;
+  mov.u32 %r1, smem;
+  // Seed 2 adjacent 16x8 MMA accumulator tiles (total 16x16 FP16 = 512B in SMEM)
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3}, {%r2,%r3,%r4,%r5}, {%r6,%r7}, {%c0,%c1,%c2,%c3};
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7}, {%r2,%r3,%r4,%r5}, {%r8,%r9}, {%c4,%c5,%c6,%c7};
+  cvt.rn.f16x2.f32 %r10, %c1, %c0;
+  cvt.rn.f16x2.f32 %r11, %c3, %c2;
+  cvt.rn.f16x2.f32 %r12, %c5, %c4;
+  cvt.rn.f16x2.f32 %r13, %c7, %c6;
+  // Optimized stmatrix.sync.aligned.m8n8.x4.shared.b16 writing identical 16x16 FP16 tile
+  and.b32 %r14, %r0, 15;      // row 0..15
+  shr.u32 %r15, %r0, 4;       // half 0 or 1 (col offset +0 or +16)
+  shl.b32 %r16, %r14, 5;      // row * 32
+  shl.b32 %r17, %r15, 4;      // half * 16
+  add.u32 %r18, %r1, %r16;
+  add.u32 %r18, %r18, %r17;
+  stmatrix.sync.aligned.m8n8.x4.shared.b16 [%r18], {%r10,%r11,%r12,%r13};
+  ret;
+}
