@@ -280,10 +280,11 @@ impl<'a, 't> Parser<'a, 't> {
           let decl_line = tok.line;
           let is_extern = saw_extern;
           saw_extern = false;
-          let (name, bytes, is_sized_array) = self.parse_mem_decl();
-          global_shared_bytes = global_shared_bytes.saturating_add(bytes);
-          if !is_extern && is_sized_array && bytes > 0 {
-            global_shared_decls.push(SharedDecl { name, bytes, line: decl_line });
+          for (name, bytes, is_sized_array) in self.parse_mem_decl() {
+            global_shared_bytes = global_shared_bytes.saturating_add(bytes);
+            if !is_extern && is_sized_array && bytes > 0 {
+              global_shared_decls.push(SharedDecl { name, bytes, line: decl_line });
+            }
           }
         }
         TokenKind::Ident(s)
@@ -310,7 +311,10 @@ impl<'a, 't> Parser<'a, 't> {
 
     if !global_shared_decls.is_empty() {
       for k in &mut kernels {
-        k.shared_decls.extend(global_shared_decls.iter().cloned());
+        // Place globals before kernel-local declarations so local `.shared` symbols shadow globals.
+        let mut merged = global_shared_decls.clone();
+        merged.append(&mut k.shared_decls);
+        k.shared_decls = merged;
       }
     }
     let arch = parsed_arch.unwrap_or_default();
@@ -440,17 +444,19 @@ impl<'a, 't> Parser<'a, 't> {
         TokenKind::Ident(s) if directive_head(s) == Some("local") => {
           saw_extern = false;
           let decl_line = tok.line;
-          let (decl_name, bytes, _) = self.parse_mem_decl();
-          local_decls.push(LocalDecl { name: decl_name, bytes, line: decl_line });
+          for (decl_name, bytes, _) in self.parse_mem_decl() {
+            local_decls.push(LocalDecl { name: decl_name, bytes, line: decl_line });
+          }
         }
         TokenKind::Ident(s) if directive_head(s) == Some("shared") => {
           let decl_line = tok.line;
           let is_extern = saw_extern;
           saw_extern = false;
-          let (decl_name, bytes, is_sized_array) = self.parse_mem_decl();
-          shared_bytes = shared_bytes.saturating_add(bytes);
-          if !is_extern && is_sized_array && bytes > 0 {
-            shared_decls.push(SharedDecl { name: decl_name, bytes, line: decl_line });
+          for (decl_name, bytes, is_sized_array) in self.parse_mem_decl() {
+            shared_bytes = shared_bytes.saturating_add(bytes);
+            if !is_extern && is_sized_array && bytes > 0 {
+              shared_decls.push(SharedDecl { name: decl_name, bytes, line: decl_line });
+            }
           }
         }
         TokenKind::Ident(".loc") => {
@@ -731,14 +737,13 @@ impl<'a, 't> Parser<'a, 't> {
     }
   }
 
-  fn parse_mem_decl(&mut self) -> (&'a str, u64, bool) {
+  fn parse_mem_decl(&mut self) -> Vec<(&'a str, u64, bool)> {
     let mut elem_bytes = 1u64;
     let mut vec_width = 1u64;
-    let mut first_name: Option<&'a str> = None;
-    let mut total_bytes = 0u64;
+    let mut cur_name: Option<&'a str> = None;
     let mut cur_elems = 1u64;
-    let mut have_var = false;
     let mut is_sized_array = false;
+    let mut out = Vec::new();
 
     let apply_mem_dot = |s: &str, elem: &mut u64, vw: &mut u64| -> bool {
       let mut saw_align = false;
@@ -767,11 +772,17 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
-    let flush_var = |total: &mut u64, have: &mut bool, cur: &mut u64, elem: u64, vec_w: u64| {
-      if *have {
-        *total = total.saturating_add(elem.saturating_mul(vec_w).saturating_mul(*cur));
+    let flush_var = |out: &mut Vec<(&'a str, u64, bool)>,
+                     name: &mut Option<&'a str>,
+                     cur: &mut u64,
+                     sized: &mut bool,
+                     elem: u64,
+                     vec_w: u64| {
+      if let Some(n) = name.take() {
+        let bytes = elem.saturating_mul(vec_w).saturating_mul(*cur);
+        out.push((n, bytes, *sized));
         *cur = 1;
-        *have = false;
+        *sized = false;
       }
     };
 
@@ -783,7 +794,7 @@ impl<'a, 't> Parser<'a, 't> {
         }
         TokenKind::RBrace => break,
         TokenKind::Comma => {
-          flush_var(&mut total_bytes, &mut have_var, &mut cur_elems, elem_bytes, vec_width);
+          flush_var(&mut out, &mut cur_name, &mut cur_elems, &mut is_sized_array, elem_bytes, vec_width);
           self.bump();
         }
         TokenKind::Ident(s) if s.starts_with('.') => {
@@ -795,10 +806,9 @@ impl<'a, 't> Parser<'a, 't> {
           }
         }
         TokenKind::Ident(s) => {
-          if first_name.is_none() {
-            first_name = Some(s);
+          if cur_name.is_none() {
+            cur_name = Some(s);
           }
-          have_var = true;
           self.bump();
         }
         TokenKind::LBracket => {
@@ -832,8 +842,11 @@ impl<'a, 't> Parser<'a, 't> {
         }
       }
     }
-    flush_var(&mut total_bytes, &mut have_var, &mut cur_elems, elem_bytes, vec_width);
-    (first_name.unwrap_or("<anon>"), total_bytes, is_sized_array)
+    flush_var(&mut out, &mut cur_name, &mut cur_elems, &mut is_sized_array, elem_bytes, vec_width);
+    if out.is_empty() {
+      out.push(("<anon>", 0, false));
+    }
+    out
   }
 
   fn parse_instruction(
@@ -964,9 +977,10 @@ impl<'a, 't> Parser<'a, 't> {
         self.bump();
         let mut base = None;
         let mut regs = Vec::new();
-        let mut offset: Option<i64> = None;
         let mut raw = String::from("[");
-        let mut sign = 1i64;
+        let mut off_tokens: Vec<TokenKind<'a>> = Vec::new();
+        let mut seen_base_token = false;
+        let mut off_invalid = false;
         let mut brace_depth = 0u32;
         while let Some(t) = self.bump() {
           match t.kind {
@@ -981,39 +995,87 @@ impl<'a, 't> Parser<'a, 't> {
                 }
                 regs.push(s);
               }
+              if brace_depth == 0 {
+                if !seen_base_token {
+                  seen_base_token = true;
+                } else {
+                  off_invalid = true;
+                }
+              }
               raw.push_str(s);
             }
             TokenKind::Plus => {
-              if brace_depth == 0 {
-                sign = 1;
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Plus);
               }
               raw.push('+');
             }
             TokenKind::Minus => {
-              if brace_depth == 0 {
-                sign = -1;
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Minus);
               }
               raw.push('-');
             }
             TokenKind::Number(n) => {
-              if brace_depth == 0 {
-                if let Some(v) = parse_ptx_int(n) {
-                  let delta = v.saturating_mul(sign);
-                  offset = Some(offset.unwrap_or(0).saturating_add(delta));
-                }
-                sign = 1;
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Number(n));
               }
               raw.push_str(n);
             }
-            TokenKind::Star => raw.push('*'),
-            TokenKind::Slash => raw.push('/'),
-            TokenKind::LShift => raw.push_str("<<"),
-            TokenKind::RShift => raw.push_str(">>"),
-            TokenKind::Amp => raw.push('&'),
-            TokenKind::Caret => raw.push('^'),
-            TokenKind::Pipe => raw.push('|'),
-            TokenKind::Tilde => raw.push('~'),
-            TokenKind::Comma => raw.push_str(", "),
+            TokenKind::Star => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Star);
+              }
+              raw.push('*');
+            }
+            TokenKind::Slash => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Slash);
+              }
+              raw.push('/');
+            }
+            TokenKind::LShift => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::LShift);
+              }
+              raw.push_str("<<");
+            }
+            TokenKind::RShift => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::RShift);
+              }
+              raw.push_str(">>");
+            }
+            TokenKind::Amp => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Amp);
+              }
+              raw.push('&');
+            }
+            TokenKind::Caret => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Caret);
+              }
+              raw.push('^');
+            }
+            TokenKind::Pipe => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Pipe);
+              }
+              raw.push('|');
+            }
+            TokenKind::Tilde => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::Tilde);
+              }
+              raw.push('~');
+            }
+            TokenKind::Comma => {
+              if brace_depth == 0 {
+                off_invalid = true;
+              }
+              raw.push_str(", ");
+            }
             TokenKind::LBrace => {
               brace_depth += 1;
               raw.push('{');
@@ -1022,11 +1084,26 @@ impl<'a, 't> Parser<'a, 't> {
               brace_depth = brace_depth.saturating_sub(1);
               raw.push('}');
             }
-            TokenKind::LParen => raw.push('('),
-            TokenKind::RParen => raw.push(')'),
+            TokenKind::LParen => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::LParen);
+              }
+              raw.push('(');
+            }
+            TokenKind::RParen => {
+              if brace_depth == 0 && !off_invalid {
+                off_tokens.push(TokenKind::RParen);
+              }
+              raw.push(')');
+            }
             _ => {}
           }
         }
+        let offset = if !off_invalid && !off_tokens.is_empty() {
+          eval_const_i64_expr(&off_tokens)
+        } else {
+          None
+        };
         Some(Operand::Mem { base, regs, offset, raw })
       }
       TokenKind::Minus | TokenKind::Tilde | TokenKind::Number(_) => self.parse_const_operand(),

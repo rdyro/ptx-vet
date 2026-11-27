@@ -1,4 +1,4 @@
-use crate::cfg::{has_vec_lane_suffix, is_ptx_special_reg, strip_vec_lane};
+use crate::cfg::{has_vec_lane_suffix, intern_scoped_regs, is_ptx_special_reg, strip_vec_lane};
 use crate::ir::{FastHashMap, Instruction, KernelIr, Operand, StateSpace};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
@@ -23,20 +23,22 @@ impl Rule for RegDefUseSafetyRule {
     for (idx, inst) in kernel.instructions.iter().enumerate() {
       let sc = kernel.inst_scopes[idx];
       if has_decls {
-        if let Some(p) = &inst.predicate {
-          if let Some(f) = check_reg_declared(self.id(), kernel, inst, sc, p.reg) {
-            return vec![f];
+        let mut undecl: Option<Finding> = None;
+        inst.for_each_dst_reg(|r| {
+          if undecl.is_none() {
+            undecl = check_reg_declared(self.id(), kernel, inst, sc, r);
           }
+        });
+        if let Some(f) = undecl {
+          return vec![f];
         }
-        for r in inst.dst_regs() {
-          if let Some(f) = check_reg_declared(self.id(), kernel, inst, sc, r) {
-            return vec![f];
+        inst.for_each_src_reg(|r| {
+          if undecl.is_none() {
+            undecl = check_reg_declared(self.id(), kernel, inst, sc, r);
           }
-        }
-        for r in inst.src_regs() {
-          if let Some(f) = check_reg_declared(self.id(), kernel, inst, sc, r) {
-            return vec![f];
-          }
+        });
+        if let Some(f) = undecl {
+          return vec![f];
         }
       }
       if let Some(f) = check_vec_arity(self.id(), kernel, inst) {
@@ -124,9 +126,16 @@ fn check_vec_arity(rule_id: &str, kernel: &KernelIr<'_>, inst: &Instruction<'_>)
     }
   }
 
-  // Check ldmatrix / stmatrix .x1/.x2/.x4 register vector arity.
+  // Check ldmatrix / stmatrix .m8n8/.m16n16 .x1/.x2/.x4 register vector arity.
   if matches!(inst.opcode, "ldmatrix" | "stmatrix") {
-    let expected = if inst.has_exact_mod("x4") {
+    let per_mat = if inst.has_exact_mod("m8n8") {
+      Some(1usize)
+    } else if inst.has_exact_mod("m16n16") {
+      Some(2usize)
+    } else {
+      None
+    };
+    let mult = if inst.has_exact_mod("x4") {
       Some(4usize)
     } else if inst.has_exact_mod("x2") {
       Some(2usize)
@@ -135,7 +144,8 @@ fn check_vec_arity(rule_id: &str, kernel: &KernelIr<'_>, inst: &Instruction<'_>)
     } else {
       None
     };
-    if let Some(exp) = expected {
+    if let (Some(pm), Some(m)) = (per_mat, mult) {
+      let exp = pm * m;
       let data_idx = usize::from(inst.opcode == "stmatrix");
       if let Some(op) = inst.operands.get(data_idx) {
         let actual = vec_operand_len(op).unwrap_or(1);
@@ -149,8 +159,8 @@ fn check_vec_arity(rule_id: &str, kernel: &KernelIr<'_>, inst: &Instruction<'_>)
             instruction: inst.format_short(),
             count: 1,
             why_slow: format!(
-              "{} requires {} 32-bit destination/source registers for .x{}, got {}.",
-              inst.raw_opcode, exp, exp, actual
+              "{} requires {} 32-bit destination/source registers, got {}.",
+              inst.raw_opcode, exp, actual
             ),
             mgpu_fix: format!("Provide exactly {} registers in `{{...}}` for {}.", exp, inst.raw_opcode),
           });
@@ -260,44 +270,10 @@ fn check_uninit_reads<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Option<Findin
   if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
     return None;
   }
-  let mut reg_to_id: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-  let mut scoped_cache: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-  let mut intern = |r: &'a str, sc: usize| -> Option<u32> {
-    if !r.starts_with('%') || r == "_" || is_ptx_special_reg(r) {
-      return None;
-    }
-    let canon = strip_vec_lane(r);
-    if let Some(&id) = scoped_cache.get(&(sc, canon)) {
-      return Some(id);
-    }
-    let (decl_scope, _, _) = kernel.reg_decls.resolve(&kernel.scope_parents, sc, canon)?;
-    let next_id = reg_to_id.len() as u32;
-    let id = *reg_to_id.entry((decl_scope, canon)).or_insert(next_id);
-    scoped_cache.insert((sc, canon), id);
-    Some(id)
-  };
-
-  let entry_ids: Vec<u32> = kernel.entry_defined_regs.iter().filter_map(|&r| intern(r, 0)).collect();
-  let n_inst = kernel.instructions.len();
-  let mut def_offs = Vec::with_capacity(n_inst + 1);
-  let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
-  def_offs.push(0u32);
-  for (idx, inst) in kernel.instructions.iter().enumerate() {
-    let sc = kernel.inst_scopes[idx];
-    for r in inst.dst_regs() {
-      if let Some(id) = intern(r, sc) {
-        def_data.push(id);
-      }
-    }
-    def_offs.push(def_data.len() as u32);
-    if let Some(p) = &inst.predicate {
-      let _ = intern(p.reg, sc);
-    }
-    for r in inst.src_regs() {
-      let _ = intern(r, sc);
-    }
+  let (scoped_cache, num_regs) = intern_scoped_regs(kernel);
+  if num_regs == 0 {
+    return None;
   }
-
   let lookup = |r: &str, sc: usize| -> Option<u32> {
     if !r.starts_with('%') || r == "_" || is_ptx_special_reg(r) {
       return None;
@@ -305,15 +281,27 @@ fn check_uninit_reads<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Option<Findin
     scoped_cache.get(&(sc, strip_vec_lane(r))).copied()
   };
 
-  let num_regs = reg_to_id.len();
-  if num_regs == 0 {
-    return None;
+  let n_inst = kernel.instructions.len();
+  let mut def_offs = Vec::with_capacity(n_inst + 1);
+  let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
+  def_offs.push(0u32);
+  for (idx, inst) in kernel.instructions.iter().enumerate() {
+    let sc = kernel.inst_scopes[idx];
+    inst.for_each_dst_reg(|r| {
+      if let Some(id) = lookup(r, sc) {
+        def_data.push(id);
+      }
+    });
+    def_offs.push(def_data.len() as u32);
   }
+
   let words = num_regs.div_ceil(64);
   let nb = kernel.blocks.len();
   let mut entry_seed = vec![0u64; words];
-  for id in entry_ids {
-    entry_seed[(id as usize) / 64] |= 1u64 << ((id as usize) % 64);
+  for &r in &kernel.entry_defined_regs {
+    if let Some(id) = lookup(r, 0) {
+      entry_seed[(id as usize) / 64] |= 1u64 << ((id as usize) % 64);
+    }
   }
   let mut blk_gen = vec![0u64; nb * words];
   for (bid, b) in kernel.blocks.iter().enumerate() {
@@ -326,6 +314,7 @@ fn check_uninit_reads<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Option<Findin
   }
   let mut reach_in = vec![0u64; nb * words];
   let mut reach_out = vec![0u64; nb * words];
+  let mut tmp = vec![0u64; words];
   let max_iters = nb.saturating_mul(2).max(128);
   let mut changed = true;
   let mut iters = 0usize;
@@ -334,11 +323,19 @@ fn check_uninit_reads<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Option<Findin
     iters += 1;
     for &bid in &kernel.rpo {
       let row = bid * words;
-      for w in 0..words {
-        let mut in_w = if bid == 0 { entry_seed[w] } else { 0u64 };
-        for &p in &kernel.blocks[bid].preds {
-          in_w |= reach_out[p * words + w];
+      if bid == 0 {
+        tmp.copy_from_slice(&entry_seed);
+      } else {
+        tmp.fill(0);
+      }
+      for &p in &kernel.blocks[bid].preds {
+        let prow = p * words;
+        for w in 0..words {
+          tmp[w] |= reach_out[prow + w];
         }
+      }
+      for w in 0..words {
+        let in_w = tmp[w];
         let out_w = in_w | blk_gen[row + w];
         if in_w != reach_in[row + w] || out_w != reach_out[row + w] {
           reach_in[row + w] = in_w;
@@ -356,18 +353,18 @@ fn check_uninit_reads<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Option<Findin
     for idx in kernel.blocks[bid].inst_range.clone() {
       let inst = &kernel.instructions[idx];
       let sc = kernel.inst_scopes[idx];
-      if let Some(p) = &inst.predicate {
-        if let Some(id) = lookup(p.reg, sc) {
-          if (cur[(id as usize) / 64] & (1u64 << ((id as usize) % 64))) == 0 {
-            return Some(uninit_finding(rule_id, kernel, inst, p.reg));
-          }
-        }
-      }
       // LLVM routinely emits `mov.b32 %r, {%rs_def, %rs_undef}` to widen a 16-bit value with
       // poison upper bits; allow an undefined lane inside a `mov` pack vector if another lane is defined.
       let is_mov_pack = inst.opcode == "mov"
         && matches!(inst.operands.get(1), Some(Operand::Vec(v)) if v.len() >= 2);
       if is_mov_pack {
+        if let Some(p) = &inst.predicate {
+          if let Some(id) = lookup(p.reg, sc) {
+            if (cur[(id as usize) / 64] & (1u64 << ((id as usize) % 64))) == 0 {
+              return Some(uninit_finding(rule_id, kernel, inst, p.reg));
+            }
+          }
+        }
         if let Some(Operand::Vec(v)) = inst.operands.get(1) {
           let any_def = v.iter().any(|&r| {
             lookup(r, sc).is_none_or(|id| (cur[(id as usize) / 64] & (1u64 << ((id as usize) % 64))) != 0)
@@ -377,12 +374,49 @@ fn check_uninit_reads<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Option<Findin
           }
         }
       } else {
-        for r in inst.src_regs() {
-          if let Some(id) = lookup(r, sc) {
-            if (cur[(id as usize) / 64] & (1u64 << ((id as usize) % 64))) == 0 {
-              return Some(uninit_finding(rule_id, kernel, inst, r));
+        // For `wgmma.mma_async` with a dynamic register `scale-d` (e.g. `selp` on first iter),
+        // `d` may be conditionally zeroed; only check `d` when `scale-d` is a non-zero immediate.
+        let skip_wgmma_d = inst.opcode == "wgmma"
+          && inst.has_mod("mma_async")
+          && {
+            let sd_idx = if inst.has_exact_mod("sp") { 5 } else { 3 };
+            inst.operands.get(sd_idx).is_some_and(|o| o.as_i64().is_none())
+          };
+        let mut bad_reg: Option<&str> = None;
+        if skip_wgmma_d {
+          if let Some(p) = &inst.predicate {
+            if let Some(id) = lookup(p.reg, sc) {
+              if (cur[(id as usize) / 64] & (1u64 << ((id as usize) % 64))) == 0 {
+                bad_reg = Some(p.reg);
+              }
             }
           }
+          if bad_reg.is_none() {
+            for op in inst.operands.iter().skip(1) {
+              op.for_each_reg(|r| {
+                if bad_reg.is_none() {
+                  if let Some(id) = lookup(r, sc) {
+                    if (cur[(id as usize) / 64] & (1u64 << ((id as usize) % 64))) == 0 {
+                      bad_reg = Some(r);
+                    }
+                  }
+                }
+              });
+            }
+          }
+        } else {
+          inst.for_each_src_reg(|r| {
+            if bad_reg.is_none() {
+              if let Some(id) = lookup(r, sc) {
+                if (cur[(id as usize) / 64] & (1u64 << ((id as usize) % 64))) == 0 {
+                  bad_reg = Some(r);
+                }
+              }
+            }
+          });
+        }
+        if let Some(r) = bad_reg {
+          return Some(uninit_finding(rule_id, kernel, inst, r));
         }
       }
       for &d in &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize] {
@@ -440,151 +474,306 @@ fn is_collective_sync_inst(inst: &Instruction<'_>) -> bool {
 }
 
 fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding> {
-    if kernel.blocks.is_empty()
-      || kernel.instructions.is_empty()
-      || !kernel.instructions.iter().any(|i| i.predicate.is_some() && is_collective_sync_inst(i))
+  if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
+    return Vec::new();
+  }
+  let has_pred_sync = kernel.instructions.iter().any(|i| i.predicate.is_some() && is_collective_sync_inst(i));
+  let has_any_sync = has_pred_sync || kernel.instructions.iter().any(is_collective_sync_inst);
+  let has_cond_bra = kernel.instructions.iter().any(|i| i.opcode == "bra" && i.predicate.is_some());
+  if !has_any_sync || (!has_pred_sync && !has_cond_bra) {
+    return Vec::new();
+  }
+
+  let (scoped_cache, num_regs) = intern_scoped_regs(kernel);
+  if num_regs == 0 {
+    return Vec::new();
+  }
+  let lookup = |r: &str, sc: usize| -> Option<u32> {
+    if is_ptx_special_reg(r) || r == "_" {
+      return None;
+    }
+    scoped_cache.get(&(sc, strip_vec_lane(r))).copied()
+  };
+
+  // Pre-build flat CSR def/use arrays + per-instruction flags (zero heap allocs inside fixpoint!).
+  let n_inst = kernel.instructions.len();
+  let mut def_offs = Vec::with_capacity(n_inst + 1);
+  let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
+  let mut use_offs = Vec::with_capacity(n_inst + 1);
+  let mut use_data: Vec<u32> = Vec::with_capacity(n_inst * 3);
+  let mut inst_flags = vec![0u8; n_inst];
+  // Flag bits: 1=seeds_div, 2=seeds_tid_x, 4=makes_uniform, 8=shift_to_warp, 16=is_mov_copy, 32=has_pred
+  let mut pred_id = vec![u32::MAX; n_inst];
+  def_offs.push(0u32);
+  use_offs.push(0u32);
+  for (idx, inst) in kernel.instructions.iter().enumerate() {
+    let sc = kernel.inst_scopes[idx];
+    let mut flags = 0u8;
+    if let Some(p) = &inst.predicate {
+      flags |= 32;
+      if let Some(id) = lookup(p.reg, sc) {
+        pred_id[idx] = id;
+      }
+    }
+    if matches!(inst.opcode, "elect" | "atom") {
+      flags |= 1;
+    }
+    if matches!(inst.opcode, "vote" | "redux")
+      || (inst.opcode == "shfl"
+        && inst.has_exact_mod("idx")
+        && inst.operands.get(2).and_then(Operand::as_i64).is_some())
     {
-      return Vec::new();
+      flags |= 4;
     }
-    // Intern all non-special regs (including predicates) into dense u32 IDs with O(1) scoped cache.
-    let mut reg_to_id: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-    let mut scoped_cache: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-    let mut intern = |r: &'a str, sc: usize| -> Option<u32> {
-      if is_ptx_special_reg(r) || r == "_" {
-        return None;
-      }
-      let canon = strip_vec_lane(r);
-      if let Some(&id) = scoped_cache.get(&(sc, canon)) {
-        return Some(id);
-      }
-      let decl_sc = kernel.reg_decls.resolve(&kernel.scope_parents, sc, canon).map_or(0, |(s, _, _)| s);
-      let next = reg_to_id.len() as u32;
-      let id = *reg_to_id.entry((decl_sc, canon)).or_insert(next);
-      scoped_cache.insert((sc, canon), id);
-      Some(id)
-    };
-
-    for (idx, inst) in kernel.instructions.iter().enumerate() {
-      let sc = kernel.inst_scopes[idx];
-      if let Some(p) = &inst.predicate {
-        let _ = intern(p.reg, sc);
-      }
-      for r in inst.dst_regs() {
-        let _ = intern(r, sc);
-      }
-      for r in inst.src_regs() {
-        let _ = intern(r, sc);
-      }
+    if (inst.opcode == "shr" && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|s| s >= 5))
+      || (inst.opcode == "div" && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|d| d >= 32))
+    {
+      flags |= 8;
     }
-    let num_regs = reg_to_id.len();
-    if num_regs == 0 {
-      return Vec::new();
+    if matches!(inst.opcode, "mov" | "cvt") && inst.operands.len() == 2 {
+      flags |= 16;
     }
-    let words = num_regs.div_ceil(64);
-    let nb = kernel.blocks.len();
-    let mut div_out = vec![0u64; nb * words];
-    let mut cur = vec![0u64; words];
-
-    let step_div = |inst: &Instruction<'_>, sc: usize, bits: &mut [u64]| {
-      let lookup = |r: &str| -> Option<usize> {
-        if is_ptx_special_reg(r) || r == "_" {
-          return None;
-        }
-        scoped_cache.get(&(sc, strip_vec_lane(r))).map(|&id| id as usize)
-      };
-      // `vote.sync`, `redux.sync`, and `shfl.sync.idx` with constant lane produce warp-uniform values.
-      let makes_uniform = matches!(inst.opcode, "vote" | "redux")
-        || (inst.opcode == "shfl"
-          && inst.has_exact_mod("idx")
-          && inst.operands.get(2).and_then(Operand::as_i64).is_some());
-      // `tid.x >> >=5` or `tid.x / >=32` produces warp-uniform warp/warpgroup IDs.
-      let shift_to_warp = (inst.opcode == "shr"
-        && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|s| s >= 5))
-        || (inst.opcode == "div"
-          && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|d| d >= 32));
-      let is_lane_seed = |r: &str| matches!(r, "%laneid" | "%tid.x");
-      let src_div = inst.opcode == "elect"
-        || (!makes_uniform
-          && !shift_to_warp
-          && inst.src_regs().into_iter().any(|r| {
-            is_lane_seed(r)
-              || lookup(r).is_some_and(|id| (bits[id / 64] & (1u64 << (id % 64))) != 0)
-          }));
-      for d in inst.dst_regs() {
-        if let Some(id) = lookup(d) {
-          let (w, bit) = (id / 64, 1u64 << (id % 64));
-          if src_div {
-            bits[w] |= bit;
-          } else if inst.predicate.is_none() {
-            bits[w] &= !bit;
-          }
-        }
+    inst.for_each_dst_reg(|r| {
+      if let Some(id) = lookup(r, sc) {
+        def_data.push(id);
       }
-    };
+    });
+    def_offs.push(def_data.len() as u32);
+    // Record non-predicate source registers separately from predicate so predicate divergence is always checked.
+    let mut saw_tid_x = false;
+    let mut saw_lane_seed = false;
+    let mut has_dst = false;
+    inst.for_each_dst_reg(|_| has_dst = true);
+    let skip_n = usize::from(has_dst && inst.opcode != "wgmma");
+    for op in inst.operands.iter().skip(skip_n) {
+      op.for_each_reg(|r| {
+        if r == "%tid.x" {
+          saw_tid_x = true;
+          saw_lane_seed = true;
+        } else if r == "%laneid" {
+          saw_lane_seed = true;
+        } else if let Some(id) = lookup(r, sc) {
+          use_data.push(id);
+        }
+      });
+    }
+    if saw_lane_seed {
+      flags |= 1;
+    }
+    if saw_tid_x && (flags & 16) != 0 {
+      flags |= 2;
+    }
+    inst_flags[idx] = flags;
+    use_offs.push(use_data.len() as u32);
+  }
 
-    let mut changed = true;
-    let mut iters = 0usize;
-    let max_iters = nb.saturating_mul(2).max(64);
-    while changed && iters < max_iters {
-      changed = false;
-      iters += 1;
-      for &bid in &kernel.rpo {
-        cur.fill(0);
-        for &p in &kernel.blocks[bid].preds {
-          for w in 0..words {
-            cur[w] |= div_out[p * words + w];
-          }
-        }
-        for idx in kernel.blocks[bid].inst_range.clone() {
-          step_div(&kernel.instructions[idx], kernel.inst_scopes[idx], &mut cur);
-        }
-        let row = bid * words;
-        for w in 0..words {
-          if cur[w] != div_out[row + w] {
-            div_out[row + w] = cur[w];
-            changed = true;
-          }
-        }
+  let words = num_regs.div_ceil(64);
+  let nb = kernel.blocks.len();
+  let mut div_out = vec![0u64; nb * words];
+  let mut tid_out = vec![0u64; nb * words];
+  let mut cur_div = vec![0u64; words];
+  let mut cur_tid = vec![0u64; words];
+
+  let step_inst_div = |idx: usize, div: &mut [u64], tid: &mut [u64]| {
+    let flags = inst_flags[idx];
+    let pid = pred_id[idx];
+    let pred_div = pid != u32::MAX && (div[(pid as usize) / 64] & (1u64 << ((pid as usize) % 64))) != 0;
+    let uses = &use_data[use_offs[idx] as usize..use_offs[idx + 1] as usize];
+    let defs = &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize];
+    let makes_uniform = (flags & 4) != 0;
+    let shift_to_warp = (flags & 8) != 0;
+    let src_is_tid = (flags & 2) != 0
+      || (uses.len() == 1 && (tid[(uses[0] as usize) / 64] & (1u64 << ((uses[0] as usize) % 64))) != 0);
+    let clears_div = makes_uniform || (shift_to_warp && src_is_tid);
+    let src_div = pred_div
+      || ((flags & 1) != 0 && !(shift_to_warp && src_is_tid))
+      || (!clears_div
+        && uses.iter().any(|&u| (div[(u as usize) / 64] & (1u64 << ((u as usize) % 64))) != 0));
+    let dst_is_tid = !pred_div && ((flags & 2) != 0 || ((flags & 16) != 0 && src_is_tid));
+    let unpred = (flags & 32) == 0;
+    for &d in defs {
+      let (w, bit) = ((d as usize) / 64, 1u64 << ((d as usize) % 64));
+      if src_div {
+        div[w] |= bit;
+      } else if unpred {
+        div[w] &= !bit;
+      }
+      if dst_is_tid {
+        tid[w] |= bit;
+      } else if unpred {
+        tid[w] &= !bit;
       }
     }
+  };
 
+  let mut changed = true;
+  let mut iters = 0usize;
+  let max_iters = nb.saturating_mul(2).max(64);
+  while changed && iters < max_iters {
+    changed = false;
+    iters += 1;
     for &bid in &kernel.rpo {
-      cur.fill(0);
+      cur_div.fill(0);
+      cur_tid.fill(0);
       for &p in &kernel.blocks[bid].preds {
+        let prow = p * words;
         for w in 0..words {
-          cur[w] |= div_out[p * words + w];
+          cur_div[w] |= div_out[prow + w];
+          cur_tid[w] |= tid_out[prow + w];
         }
       }
       for idx in kernel.blocks[bid].inst_range.clone() {
-        let inst = &kernel.instructions[idx];
-        let sc = kernel.inst_scopes[idx];
-        if is_collective_sync_inst(inst) {
-          if let Some(p) = &inst.predicate {
-            if let Some(&id) = scoped_cache.get(&(sc, strip_vec_lane(p.reg))) {
-              let id = id as usize;
-              if (cur[id / 64] & (1u64 << (id % 64))) != 0 {
-                return vec![Finding {
-                  rule_id: rule_id.into(),
-                  severity: Severity::Reject,
-                  kernel: kernel.name.to_string(),
-                  line: inst.line,
-                  loop_depth: inst.loop_depth,
-                  instruction: inst.format_short(),
-                  count: 1,
-                  why_slow: format!(
-                    "Collective sync instruction '{}' is predicated on lane-divergent predicate '{}' (derived from %laneid/%tid.x/elect.sync), risking warp/CTA deadlock or undefined behavior.",
-                    inst.raw_opcode, p.reg
-                  ),
-                  mgpu_fix: "Ensure all participating lanes execute .sync collectives uniformly (predicate only on warp/CTA-uniform conditions).".into(),
-                }];
-              }
-            }
-          }
+        step_inst_div(idx, &mut cur_div, &mut cur_tid);
+      }
+      let row = bid * words;
+      for w in 0..words {
+        if cur_div[w] != div_out[row + w] || cur_tid[w] != tid_out[row + w] {
+          div_out[row + w] = cur_div[w];
+          tid_out[row + w] = cur_tid[w];
+          changed = true;
         }
-        step_div(inst, sc, &mut cur);
       }
     }
-    Vec::new()
+  }
+
+  // 1. Check directly predicated collective syncs (`@%p_div bar.sync / ldmatrix.sync / ...`).
+  let mut div_branch_blocks: Vec<(usize, &str)> = Vec::new();
+  for &bid in &kernel.rpo {
+    cur_div.fill(0);
+    cur_tid.fill(0);
+    for &p in &kernel.blocks[bid].preds {
+      let prow = p * words;
+      for w in 0..words {
+        cur_div[w] |= div_out[prow + w];
+        cur_tid[w] |= tid_out[prow + w];
+      }
+    }
+    let range = kernel.blocks[bid].inst_range.clone();
+    let last_idx = range.end.checked_sub(1);
+    for idx in range {
+      let inst = &kernel.instructions[idx];
+      let pid = pred_id[idx];
+      let p_is_div = pid != u32::MAX && (cur_div[(pid as usize) / 64] & (1u64 << ((pid as usize) % 64))) != 0;
+      if p_is_div && is_collective_sync_inst(inst) {
+        let preg = inst.predicate.as_ref().map_or("%p", |p| p.reg);
+        return vec![Finding {
+          rule_id: rule_id.into(),
+          severity: Severity::Reject,
+          kernel: kernel.name.to_string(),
+          line: inst.line,
+          loop_depth: inst.loop_depth,
+          instruction: inst.format_short(),
+          count: 1,
+          why_slow: format!(
+            "Collective sync instruction '{}' is predicated on lane-divergent predicate '{}' (derived from %laneid/%tid.x/elect.sync), risking warp/CTA deadlock or undefined behavior.",
+            inst.raw_opcode, preg
+          ),
+          mgpu_fix: "Ensure all participating lanes execute .sync collectives uniformly (predicate only on warp/CTA-uniform conditions).".into(),
+        }];
+      }
+      if Some(idx) == last_idx
+        && inst.opcode == "bra"
+        && !inst.has_exact_mod("uni")
+        && p_is_div
+        && kernel.blocks[bid].succs.len() >= 2
+      {
+        div_branch_blocks.push((bid, inst.predicate.as_ref().map_or("%p", |p| p.reg)));
+      }
+      step_inst_div(idx, &mut cur_div, &mut cur_tid);
+    }
+  }
+
+  // 2. Check collective syncs control-dependent on a lane-divergent branch (`@%p_div bra`).
+  // A sync block `c` is control-dependent on divergent branch `b` iff `c` does NOT post-dominate `b`
+  // and is reachable from a proper subset of `b`'s successors without leaving `b`'s reconvergence region.
+  if !div_branch_blocks.is_empty() && nb <= 512 {
+    let bwords = nb.div_ceil(64);
+    let mut pdom = vec![!0u64; nb * bwords];
+    let tail_mask = if nb.is_multiple_of(64) { !0u64 } else { (1u64 << (nb % 64)) - 1 };
+    for b in 0..nb {
+      pdom[b * bwords + bwords - 1] = tail_mask;
+      if kernel.blocks[b].succs.is_empty() {
+        for w in 0..bwords {
+          pdom[b * bwords + w] = 0;
+        }
+        pdom[b * bwords + b / 64] = 1u64 << (b % 64);
+      }
+    }
+    let mut pchanged = true;
+    let mut piters = 0usize;
+    let mut acc = vec![0u64; bwords];
+    while pchanged && piters < nb.saturating_mul(2).max(64) {
+      pchanged = false;
+      piters += 1;
+      for &bid in kernel.rpo.iter().rev() {
+        let succs = &kernel.blocks[bid].succs;
+        if succs.is_empty() {
+          continue;
+        }
+        let s0 = succs[0] * bwords;
+        acc.copy_from_slice(&pdom[s0..s0 + bwords]);
+        for &s in &succs[1..] {
+          let srow = s * bwords;
+          for w in 0..bwords {
+            acc[w] &= pdom[srow + w];
+          }
+        }
+        acc[bid / 64] |= 1u64 << (bid % 64);
+        let row = bid * bwords;
+        for w in 0..bwords {
+          if acc[w] != pdom[row + w] {
+            pdom[row + w] = acc[w];
+            pchanged = true;
+          }
+        }
+      }
+    }
+
+    // For each divergent branch `b`, walk from each successor stopping at any post-dominator of `b`.
+    let mut visited = vec![false; nb];
+    let mut stack = Vec::new();
+    for (b, preg) in div_branch_blocks {
+      let brow = b * bwords;
+      visited.fill(false);
+      stack.clear();
+      for &s in &kernel.blocks[b].succs {
+        if (pdom[brow + s / 64] & (1u64 << (s % 64))) == 0 && !visited[s] {
+          visited[s] = true;
+          stack.push(s);
+        }
+      }
+      while let Some(c) = stack.pop() {
+        for idx in kernel.blocks[c].inst_range.clone() {
+          let inst = &kernel.instructions[idx];
+          // Flag CTA/warp barrier syncs strictly inside a divergent branch region.
+          if matches!(inst.opcode, "bar" | "barrier") && inst.has_mod("sync") {
+            return vec![Finding {
+              rule_id: rule_id.into(),
+              severity: Severity::Reject,
+              kernel: kernel.name.to_string(),
+              line: inst.line,
+              loop_depth: inst.loop_depth,
+              instruction: inst.format_short(),
+              count: 1,
+              why_slow: format!(
+                "Collective barrier '{}' executes inside a lane-divergent branch (predicated on '{}'), risking warp/CTA deadlock.",
+                inst.raw_opcode, preg
+              ),
+              mgpu_fix: "Hoist bar.sync out of the lane-divergent branch so all participating lanes reach the barrier.".into(),
+            }];
+          }
+        }
+        for &ns in &kernel.blocks[c].succs {
+          if (pdom[brow + ns / 64] & (1u64 << (ns % 64))) == 0 && !visited[ns] {
+            visited[ns] = true;
+            stack.push(ns);
+          }
+        }
+      }
+    }
+  }
+
+  Vec::new()
 }
 
 /// Rejects TMA SMEM->GMEM stores (`cp.async.bulk.tensor.*.global.shared*`) reached from `st.shared`/`stmatrix`
@@ -614,10 +803,14 @@ impl Rule for TmaStoreOrderingHazardRule {
     }
     let nb = kernel.blocks.len();
     let is_smem_write = |i: &Instruction<'_>| {
-      (i.opcode == "st" && i.state_space == StateSpace::Shared) || i.opcode == "stmatrix"
+      (matches!(i.opcode, "st" | "atom" | "red") && i.state_space == StateSpace::Shared) || i.opcode == "stmatrix"
     };
     let is_async_fence = |i: &Instruction<'_>| {
-      i.opcode == "fence" && i.has_mod("proxy") && i.has_mod("async")
+      i.predicate.is_none()
+        && i.opcode == "fence"
+        && i.has_mod("proxy")
+        && i.has_mod("async")
+        && !i.has_mod("global")
     };
 
     let mut dirty_out = vec![false; nb];
@@ -627,7 +820,8 @@ impl Rule for TmaStoreOrderingHazardRule {
     while changed && iters < max_iters {
       changed = false;
       iters += 1;
-      for b in &kernel.blocks {
+      for &bid in &kernel.rpo {
+        let b = &kernel.blocks[bid];
         let mut dirty = b.preds.iter().any(|&p| dirty_out[p]);
         for inst in &kernel.instructions[b.inst_range.clone()] {
           if is_smem_write(inst) {
@@ -636,14 +830,15 @@ impl Rule for TmaStoreOrderingHazardRule {
             dirty = false;
           }
         }
-        if dirty != dirty_out[b.id] {
-          dirty_out[b.id] = dirty;
+        if dirty != dirty_out[bid] {
+          dirty_out[bid] = dirty;
           changed = true;
         }
       }
     }
 
-    for b in &kernel.blocks {
+    for &bid in &kernel.rpo {
+      let b = &kernel.blocks[bid];
       let mut dirty = b.preds.iter().any(|&p| dirty_out[p]);
       for inst in &kernel.instructions[b.inst_range.clone()] {
         if dirty && inst.is_tma_smem_to_gmem() {

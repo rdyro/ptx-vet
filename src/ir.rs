@@ -263,13 +263,57 @@ pub enum DataType {
 }
 
 impl DataType {
+  #[inline]
+  pub const fn is_float(self) -> bool {
+    matches!(
+      self,
+      Self::F16
+        | Self::F16x2
+        | Self::Bf16
+        | Self::Bf16x2
+        | Self::F32
+        | Self::F32x2
+        | Self::F64
+        | Self::Tf32
+        | Self::E2m1
+        | Self::E2m1x2
+        | Self::E2m1x4
+        | Self::E2m3
+        | Self::E2m3x2
+        | Self::E2m3x4
+        | Self::E3m2
+        | Self::E3m2x2
+        | Self::E3m2x4
+        | Self::E4m3
+        | Self::E4m3x2
+        | Self::E4m3x4
+        | Self::E5m2
+        | Self::E5m2x2
+        | Self::E5m2x4
+        | Self::Ue8m0
+        | Self::Ue8m0x2
+        | Self::Ue4m3
+        | Self::S2f6x2
+    )
+  }
+
+  #[inline]
   pub fn parse(s: &str) -> Option<Self> {
     let trimmed = s.trim();
-    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+      return None;
+    }
+    let mut buf = [0u8; 24];
+    let bytes = trimmed.as_bytes();
+    for (dst, &b) in buf.iter_mut().zip(bytes.iter()) {
+      *dst = b.to_ascii_lowercase();
+    }
+    // SAFETY: ASCII lowercase preserves UTF-8 validity.
+    let lower = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
     let base = if let Some(rest) = lower.strip_prefix("kind::") {
       rest
     } else {
-      lower.split("::").next().unwrap_or(&lower)
+      lower.split("::").next().unwrap_or(lower)
     };
     match base {
       "pred" => Some(Self::Pred),
@@ -465,20 +509,50 @@ pub enum Operand<'a> {
 }
 
 impl<'a> Operand<'a> {
-  pub fn regs(&self) -> Vec<&'a str> {
+  #[inline]
+  pub fn for_each_reg(&self, mut f: impl FnMut(&'a str)) {
     match self {
-      Operand::Reg(r) if *r != "_" => vec![*r],
-      Operand::RegPair(a, b) => [*a, *b].into_iter().filter(|r| *r != "_").collect(),
-      Operand::Vec(v) | Operand::ParamList(v) => v.iter().copied().filter(|r| *r != "_").collect(),
-      Operand::VecPair(v, p) => v
-        .iter()
-        .copied()
-        .chain(std::iter::once(*p))
-        .filter(|r| *r != "_")
-        .collect(),
-      Operand::Mem { regs, .. } => regs.iter().copied().filter(|r| *r != "_").collect(),
-      _ => Vec::new(),
+      Operand::Reg(r) if *r != "_" => f(r),
+      Operand::RegPair(a, b) => {
+        if *a != "_" {
+          f(a);
+        }
+        if *b != "_" {
+          f(b);
+        }
+      }
+      Operand::Vec(v) | Operand::ParamList(v) => {
+        for &r in v {
+          if r != "_" {
+            f(r);
+          }
+        }
+      }
+      Operand::VecPair(v, p) => {
+        for &r in v {
+          if r != "_" {
+            f(r);
+          }
+        }
+        if *p != "_" {
+          f(p);
+        }
+      }
+      Operand::Mem { regs, .. } => {
+        for &r in regs {
+          if r != "_" {
+            f(r);
+          }
+        }
+      }
+      _ => {}
     }
+  }
+
+  pub fn regs(&self) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    self.for_each_reg(|r| out.push(r));
+    out
   }
 
   pub fn as_i64(&self) -> Option<i64> {
@@ -719,85 +793,98 @@ impl<'a> Instruction<'a> {
     None
   }
 
-  pub fn dst_regs(&self) -> Vec<&'a str> {
+  #[inline]
+  pub fn for_each_dst_reg(&self, mut f: impl FnMut(&'a str)) {
     if self.opcode == "call" {
-      return match self.operands.first() {
-        Some(Operand::ParamList(_)) => self.operands[0].regs(),
-        _ => Vec::new(),
-      };
+      if let Some(op @ Operand::ParamList(_)) = self.operands.first() {
+        op.for_each_reg(f);
+      }
+      return;
     }
     if self.opcode == "wgmma" {
-      return if self.has_mod("mma_async") {
-        self.operands.first().map_or_else(Vec::new, Operand::regs)
-      } else {
-        Vec::new()
-      };
+      if self.has_mod("mma_async") {
+        if let Some(op) = self.operands.first() {
+          op.for_each_reg(f);
+        }
+      }
+      return;
     }
     if matches!(self.opcode, "tcgen05" | "tcgen06") {
       if self.has_mod("ld") {
-        let mut regs = self.operands.first().map_or_else(Vec::new, Operand::regs);
+        if let Some(op0) = self.operands.first() {
+          op0.for_each_reg(&mut f);
+        }
         // `tcgen05.ld.red` writes a second destination reduction register in operand 1.
         if self.has_mod("red") {
           if let Some(op1) = self.operands.get(1) {
             if !matches!(op1, Operand::Mem { .. }) {
-              regs.extend(op1.regs());
+              op1.for_each_reg(&mut f);
             }
           }
         }
-        return regs;
       }
-      return Vec::new();
+      return;
     }
     if matches!(self.opcode, "bar" | "barrier") && self.has_mod("red") {
-      return self.operands.first().map_or_else(Vec::new, Operand::regs);
+      if let Some(op) = self.operands.first() {
+        op.for_each_reg(f);
+      }
+      return;
     }
     if matches!(
       self.opcode,
       "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "membar" | "ret" | "exit" | "trap" | "cp" | "red" | "nanosleep" | "setmaxnreg" | "prefetch" | "prefetchu"
     ) {
-      return Vec::new();
+      return;
     }
-    match self.operands.first() {
-      Some(Operand::Mem { .. }) | None => Vec::new(),
-      Some(op) => op.regs(),
+    if let Some(op) = self.operands.first() {
+      if !matches!(op, Operand::Mem { .. }) {
+        op.for_each_reg(f);
+      }
     }
   }
 
-  pub fn src_regs(&self) -> Vec<&'a str> {
+  pub fn dst_regs(&self) -> Vec<&'a str> {
     let mut out = Vec::new();
+    self.for_each_dst_reg(|r| out.push(r));
+    out
+  }
+
+  #[inline]
+  pub fn for_each_src_reg(&self, mut f: impl FnMut(&'a str)) {
     if let Some(p) = &self.predicate {
       if p.reg != "_" {
-        out.push(p.reg);
+        f(p.reg);
       }
     }
     if self.opcode == "bra" {
-      return out;
+      return;
     }
     if self.opcode == "brx" {
       if let Some(idx_op) = self.operands.first() {
-        out.extend(idx_op.regs());
+        idx_op.for_each_reg(f);
       }
-      return out;
+      return;
     }
     if self.opcode == "call" {
       let start = usize::from(matches!(self.operands.first(), Some(Operand::ParamList(_))));
       for op in self.operands.iter().skip(start) {
-        out.extend(op.regs());
+        op.for_each_reg(&mut f);
       }
-      return out;
+      return;
     }
     if self.opcode == "wgmma" && self.has_mod("mma_async") {
       // Sparse `wgmma.mma_async.sp` places `scale-d` at operand 5; dense at operand 3.
       let scale_d_idx = if self.has_exact_mod("sp") { 5 } else { 3 };
       if self.operands.get(scale_d_idx).and_then(Operand::as_i64) != Some(0) {
         if let Some(op0) = self.operands.first() {
-          out.extend(op0.regs());
+          op0.for_each_reg(&mut f);
         }
       }
       for op in self.operands.iter().skip(1) {
-        out.extend(op.regs());
+        op.for_each_reg(&mut f);
       }
-      return out;
+      return;
     }
     if matches!(self.opcode, "tcgen05" | "tcgen06") && self.has_mod("ld") {
       let skip = if self.has_mod("red")
@@ -808,9 +895,9 @@ impl<'a> Instruction<'a> {
         1
       };
       for op in self.operands.iter().skip(skip) {
-        out.extend(op.regs());
+        op.for_each_reg(&mut f);
       }
-      return out;
+      return;
     }
     let first_is_dst = if matches!(self.opcode, "tcgen05" | "tcgen06" | "wgmma") {
       false
@@ -824,8 +911,13 @@ impl<'a> Instruction<'a> {
     };
     let start = usize::from(first_is_dst);
     for op in self.operands.iter().skip(start) {
-      out.extend(op.regs());
+      op.for_each_reg(&mut f);
     }
+  }
+
+  pub fn src_regs(&self) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    self.for_each_src_reg(|r| out.push(r));
     out
   }
 

@@ -2,12 +2,12 @@
 //! tagged-byte original-vs-edited PTX layout-equivalence differ.
 //!
 //! Designed for maximum CPU throughput: zero heap allocations in the 32-lane hot path,
-//! dense `u32` register indexing, 32-bit predicate masks, and 32-byte aligned `[u64; 32]`
-//! lane vectors that auto-vectorize cleanly under LLVM.
+//! dense `u32` register indexing, 32-bit predicate masks, CFG-aware branch propagation,
+//! and 32-byte aligned `[u64; 32]` lane vectors that auto-vectorize cleanly under LLVM.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cfg::strip_vec_lane;
+use crate::cfg::{intern_scoped_regs, is_ptx_special_reg, strip_vec_lane};
 use crate::ir::{DataType, FastHashMap, Instruction, KernelIr, Operand, StateSpace};
 use crate::parser::parse_ptx;
 use crate::report::json_escape;
@@ -62,7 +62,7 @@ enum ValKind {
   BasePtr(u16),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RegSlot {
   kind: ValKind,
   lanes: Lanes,
@@ -75,12 +75,24 @@ impl Default for RegSlot {
   }
 }
 
+/// Compact 16-byte register state stored in `WarpState`; lane-varying 256B vectors live in an
+/// append-only `lane_pool` on `WarpSim` so CFG branch clones never memcpy 256B lane arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RegVal {
+  #[default]
+  Unknown,
+  Uniform(u64),
+  UniformBase(u16, u64),
+  LaneVec(u32),
+  LaneBase(u16, u32),
+}
+
 #[derive(Debug, Clone)]
 pub struct SmemAccessInfo {
+  pub inst_idx: usize,
   pub line: usize,
   pub loop_depth: u32,
   pub opcode: String,
-  pub instruction: String,
   pub bytes_per_lane: u32,
   pub active_lanes: u32,
   pub bank_ways: u32,
@@ -116,9 +128,8 @@ pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32)
   let mut worst = 1u32;
   let mut phase_start = 0usize;
   while phase_start < 32 {
-    // Up to 32 lanes * 4 words = 128 distinct (bank, word) pairs per phase; use tiny stack arrays!
     let mut bank_counts = [0u8; 32];
-    let mut seen_words = [[0u64; 16]; 32];
+    let mut seen_words = [[0u64; 32]; 32];
     for (lane, &addr) in offsets[phase_start..phase_start + phase_lanes].iter().enumerate() {
       if (active_mask & (1u32 << (phase_start + lane))) == 0 {
         continue;
@@ -130,8 +141,9 @@ pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32)
         let bank = (w & 31) as usize;
         let cnt = bank_counts[bank] as usize;
         let mut dup = false;
+        let lim = cnt.min(32);
         let mut k = 0;
-        while k < cnt {
+        while k < lim {
           if seen_words[bank][k] == w {
             dup = true;
             break;
@@ -139,7 +151,7 @@ pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32)
           k += 1;
         }
         if !dup {
-          if cnt < 16 {
+          if cnt < 32 {
             seen_words[bank][cnt] = w;
           }
           let new_cnt = cnt + 1;
@@ -159,21 +171,28 @@ pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32)
 /// Compute exact bank-conflict wavefront count for `ldmatrix` / `stmatrix` (`.m8n8.x{1,2,4}.b16`).
 /// Each active lane in an 8-lane matrix group addresses a 16-byte (4-word) row.
 #[inline]
-pub fn compute_matrix_bank_ways(offsets: &[u64; 32], num_matrices: usize) -> u32 {
+pub fn compute_matrix_bank_ways(offsets: &[u64; 32], active_mask: u32, num_matrices: usize) -> u32 {
+  if active_mask == 0 {
+    return 1;
+  }
   let mut worst = 1u32;
   for m in 0..num_matrices.min(4) {
     let base_lane = m * 8;
     let mut bank_counts = [0u8; 32];
-    let mut seen_words = [[0u64; 16]; 32];
-    for &addr in &offsets[base_lane..base_lane + 8] {
+    let mut seen_words = [[0u64; 32]; 32];
+    for (row, &addr) in offsets[base_lane..base_lane + 8].iter().enumerate() {
+      if (active_mask & (1u32 << (base_lane + row))) == 0 {
+        continue;
+      }
       let w0 = addr >> 2;
       for dw in 0..4u64 {
         let w = w0 + dw;
         let bank = (w & 31) as usize;
         let cnt = bank_counts[bank] as usize;
         let mut dup = false;
+        let lim = cnt.min(32);
         let mut k = 0;
-        while k < cnt {
+        while k < lim {
           if seen_words[bank][k] == w {
             dup = true;
             break;
@@ -181,7 +200,7 @@ pub fn compute_matrix_bank_ways(offsets: &[u64; 32], num_matrices: usize) -> u32
           k += 1;
         }
         if !dup {
-          if cnt < 16 {
+          if cnt < 32 {
             seen_words[bank][cnt] = w;
           }
           let new_cnt = cnt + 1;
@@ -196,19 +215,79 @@ pub fn compute_matrix_bank_ways(offsets: &[u64; 32], num_matrices: usize) -> u32
   worst
 }
 
-/// Dense register-interned 32-lane evaluator state (single FxHash lookup, zero reg_decls scans in hot loop).
+#[inline]
+fn canonical_sym_base(sym: &str) -> u16 {
+  let mut h: u64 = 0x517cc1b727220a95;
+  for &b in sym.as_bytes() {
+    h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+  }
+  let lo = ((h ^ (h >> 32)) & 0x7FFF) as u16;
+  0x8000u16 | lo.max(1)
+}
+
+#[derive(Clone)]
+struct WarpState {
+  reg_vals: Vec<RegVal>,
+  pred_known: Vec<bool>,
+  pred_mask: Vec<u32>,
+  reg_tags: Vec<RegTags>,
+}
+
+impl WarpState {
+  fn new(n: usize, track_tags: bool) -> Self {
+    Self {
+      reg_vals: vec![RegVal::Unknown; n],
+      pred_known: vec![false; n],
+      pred_mask: vec![0xFFFF_FFFFu32; n],
+      reg_tags: if track_tags { vec![[[0u64; 8]; 32]; n] } else { Vec::new() },
+    }
+  }
+
+  fn merge_from(&mut self, other: &Self, pool: &[Lanes]) {
+    for (a, &b) in self.reg_vals.iter_mut().zip(other.reg_vals.iter()) {
+      if *a == b {
+        continue;
+      }
+      let same = match (*a, b) {
+        (RegVal::LaneVec(ia), RegVal::LaneVec(ib)) => pool[ia as usize] == pool[ib as usize],
+        (RegVal::LaneBase(ba, ia), RegVal::LaneBase(bb, ib)) => {
+          ba == bb && pool[ia as usize] == pool[ib as usize]
+        }
+        _ => false,
+      };
+      if !same {
+        *a = RegVal::Unknown;
+      }
+    }
+    for ((ak, am), (&bk, &bm)) in self
+      .pred_known
+      .iter_mut()
+      .zip(self.pred_mask.iter_mut())
+      .zip(other.pred_known.iter().zip(other.pred_mask.iter()))
+    {
+      if !*ak || !bk || *am != bm {
+        *ak = false;
+      }
+    }
+    for (at, bt) in self.reg_tags.iter_mut().zip(other.reg_tags.iter()) {
+      for (al, bl) in at.iter_mut().zip(bt.iter()) {
+        if *al != *bl {
+          *al = [0u64; 8];
+        }
+      }
+    }
+  }
+}
+
+/// Dense register-interned 32-lane evaluator state (single FxHash lookup, 16B RegVal in L1 cache).
 struct WarpSim<'a> {
   warp_id: u64,
   cta_threads: u64,
   reg_map: FastHashMap<(usize, &'a str), u32>,
-  reg_slots: Vec<RegSlot>,
-  pred_known: Vec<bool>,
-  pred_mask: Vec<u32>,
-  sym_bases: FastHashMap<String, u16>,
-  next_base: u16,
-  /// Optional byte-origin tags (allocated ONLY for `--diff-layout`, empty during normal vetting!).
+  lane_pool: Vec<Lanes>,
+  state: WarpState,
+  next_anon_base: u16,
   track_tags: bool,
-  reg_tags: Vec<RegTags>,
 }
 
 const TAG_SMEM_BIT: u64 = 1u64 << 63;
@@ -226,92 +305,114 @@ fn make_acc_tag(lane: usize, acc_id: u32, byte: usize) -> u64 {
 
 impl<'a> WarpSim<'a> {
   fn new(kernel: &'a KernelIr<'a>, warp_id: u32, track_tags: bool) -> Self {
-    let mut decl_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-    let mut reg_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-    let mut intern = |r: &'a str, sc: usize| {
-      if r == "_" || crate::cfg::is_ptx_special_reg(r) {
-        return;
-      }
-      let canon = strip_vec_lane(r);
-      if reg_map.contains_key(&(sc, canon)) {
-        return;
-      }
-      let decl_sc = kernel.reg_decls.resolve(&kernel.scope_parents, sc, canon).map_or(0, |(s, _, _)| s);
-      let next = decl_map.len() as u32;
-      let id = *decl_map.entry((decl_sc, canon)).or_insert(next);
-      reg_map.insert((sc, canon), id);
-    };
-    for (idx, inst) in kernel.instructions.iter().enumerate() {
-      let sc = kernel.inst_scopes[idx];
-      if let Some(p) = &inst.predicate {
-        intern(p.reg, sc);
-      }
-      for r in inst.dst_regs() {
-        intern(r, sc);
-      }
-      for r in inst.src_regs() {
-        intern(r, sc);
-      }
-    }
-    let n = decl_map.len();
+    let (reg_map, n) = intern_scoped_regs(kernel);
     let cta_threads = u64::from(kernel.directives.threads_per_cta().unwrap_or(128));
     Self {
       warp_id: u64::from(warp_id),
       cta_threads,
       reg_map,
-      reg_slots: vec![RegSlot::default(); n],
-      pred_known: vec![false; n],
-      pred_mask: vec![0xFFFF_FFFFu32; n],
-      sym_bases: FastHashMap::default(),
-      next_base: 1,
+      lane_pool: Vec::with_capacity(64),
+      state: WarpState::new(n, track_tags),
+      next_anon_base: 1,
       track_tags,
-      reg_tags: if track_tags { vec![[[0u64; 8]; 32]; n] } else { Vec::new() },
+    }
+  }
+
+  #[inline]
+  fn expand_val(&self, v: RegVal) -> RegSlot {
+    match v {
+      RegVal::Unknown => RegSlot::default(),
+      RegVal::Uniform(x) => RegSlot { kind: ValKind::Concrete, lanes: Lanes::splat(x) },
+      RegVal::UniformBase(b, x) => RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(x) },
+      RegVal::LaneVec(idx) => RegSlot { kind: ValKind::Concrete, lanes: self.lane_pool[idx as usize] },
+      RegVal::LaneBase(b, idx) => RegSlot { kind: ValKind::BasePtr(b), lanes: self.lane_pool[idx as usize] },
+    }
+  }
+
+  #[inline]
+  fn intern_slot(&mut self, s: RegSlot) -> RegVal {
+    match s.kind {
+      ValKind::Unknown => RegVal::Unknown,
+      ValKind::Concrete => {
+        let v0 = s.lanes.0[0];
+        if s.lanes.0[1..].iter().all(|&x| x == v0) {
+          RegVal::Uniform(v0)
+        } else {
+          let idx = self.lane_pool.len() as u32;
+          self.lane_pool.push(s.lanes);
+          RegVal::LaneVec(idx)
+        }
+      }
+      ValKind::BasePtr(b) => {
+        let v0 = s.lanes.0[0];
+        if s.lanes.0[1..].iter().all(|&x| x == v0) {
+          RegVal::UniformBase(b, v0)
+        } else {
+          let idx = self.lane_pool.len() as u32;
+          self.lane_pool.push(s.lanes);
+          RegVal::LaneBase(b, idx)
+        }
+      }
     }
   }
 
   #[inline]
   fn lookup(&self, r: &str, sc: usize) -> Option<usize> {
-    if r == "_" || crate::cfg::is_ptx_special_reg(r) {
+    if r == "_" || is_ptx_special_reg(r) {
       return None;
     }
     self.reg_map.get(&(sc, strip_vec_lane(r))).map(|&id| id as usize)
   }
 
   #[inline]
-  fn base_for_sym(&mut self, sym: &str) -> u16 {
-    if let Some(&b) = self.sym_bases.get(sym) {
-      return b;
+  fn alloc_anon_base(&mut self) -> u16 {
+    let b = self.next_anon_base;
+    self.next_anon_base = if b >= 0x7FFE { 1 } else { b + 1 };
+    b
+  }
+
+  fn eval_sym_expr(&self, expr: &str) -> RegSlot {
+    let s = expr.trim();
+    // Strip optional `generic(sym)` wrapper used in NVPTX symbol expressions.
+    let (inner, trailing) = if let Some(rest) = s.strip_prefix("generic(") {
+      if let Some((inside, after)) = rest.split_once(')') {
+        (inside.trim(), after.trim())
+      } else {
+        (s, "")
+      }
+    } else {
+      (s, "")
+    };
+    let (sym, off) = if !trailing.is_empty() {
+      let off = crate::ir::parse_ptx_int(trailing.trim_start_matches('+')).unwrap_or(0) as u64;
+      (inner, off)
+    } else if let Some((lhs, rhs)) = inner.split_once('+') {
+      let off = crate::ir::parse_ptx_int(rhs.trim()).unwrap_or(0) as u64;
+      (lhs.trim(), off)
+    } else if let Some((lhs, rhs)) = inner.rsplit_once('-') {
+      if !lhs.trim().is_empty() {
+        let off = crate::ir::parse_ptx_int(rhs.trim()).map_or(0, i64::wrapping_neg) as u64;
+        (lhs.trim(), off)
+      } else {
+        (inner, 0)
+      }
+    } else {
+      (inner, 0)
+    };
+    if sym.is_empty() {
+      return RegSlot::default();
     }
-    let b = self.next_base;
-    self.next_base = self.next_base.saturating_add(1);
-    self.sym_bases.insert(sym.to_string(), b);
-    b
+    RegSlot { kind: ValKind::BasePtr(canonical_sym_base(sym)), lanes: Lanes::splat(off) }
   }
 
-  #[inline]
-  fn alloc_fresh_base(&mut self) -> u16 {
-    let b = self.next_base;
-    self.next_base = self.next_base.saturating_add(1);
-    b
-  }
-
-  fn eval_operand(&mut self, op: &Operand<'a>, sc: usize) -> RegSlot {
+  fn eval_operand(&self, op: &Operand<'a>, sc: usize) -> RegSlot {
     if let Some(v) = op.as_i64() {
       return RegSlot { kind: ValKind::Concrete, lanes: Lanes::splat(v as u64) };
     }
     match op {
       Operand::Reg(r) => self.eval_reg_name(r, sc),
-      Operand::Ident(sym) => {
-        // Bare symbol (e.g. `mov.u64 %rd1, smem_buf;` or `cvta.to.shared %rd1, smem_buf;`) -> uniform BasePtr.
-        if let Some((base_sym, off_str)) = sym.split_once('+') {
-          let b = self.base_for_sym(base_sym.trim());
-          let off = crate::ir::parse_ptx_int(off_str.trim()).unwrap_or(0) as u64;
-          RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(off) }
-        } else {
-          let b = self.base_for_sym(sym);
-          RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(0) }
-        }
-      }
+      Operand::Ident(sym) => self.eval_sym_expr(sym),
+      Operand::SymExpr(expr) => self.eval_sym_expr(expr),
       _ => RegSlot::default(),
     }
   }
@@ -335,11 +436,11 @@ impl<'a> WarpSim<'a> {
         }
         RegSlot { kind: ValKind::Concrete, lanes: Lanes(a) }
       }
-      _ => self.lookup(r, sc).map_or(RegSlot::default(), |id| self.reg_slots[id]),
+      _ => self.lookup(r, sc).map_or(RegSlot::default(), |id| self.expand_val(self.state.reg_vals[id])),
     }
   }
 
-  fn eval_mem_addr(&mut self, op: &Operand<'a>, sc: usize) -> Option<(u16, Lanes)> {
+  fn eval_mem_addr(&self, op: &Operand<'a>, sc: usize) -> Option<(u16, Lanes)> {
     let Operand::Mem { base, regs, offset, raw } = op else {
       return None;
     };
@@ -366,7 +467,7 @@ impl<'a> WarpSim<'a> {
     } else if regs.is_empty() {
       let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
       let sym = inner.split(['+', '-']).next().unwrap_or("").trim();
-      let b = self.base_for_sym(sym);
+      let b = canonical_sym_base(sym);
       Some((b, Lanes::splat(delta)))
     } else {
       None
@@ -381,10 +482,26 @@ impl<'a> WarpSim<'a> {
     let Some(id) = self.lookup(p.reg, sc) else {
       return 0xFFFF_FFFFu32;
     };
-    if !self.pred_known[id] {
+    if !self.state.pred_known[id] {
       return 0xFFFF_FFFFu32;
     }
-    if p.negated { !self.pred_mask[id] } else { self.pred_mask[id] }
+    if p.negated { !self.state.pred_mask[id] } else { self.state.pred_mask[id] }
+  }
+
+  #[inline]
+  fn clear_tags_masked(&mut self, id: usize, mask: u32) {
+    if !self.track_tags {
+      return;
+    }
+    if mask == 0xFFFF_FFFFu32 {
+      self.state.reg_tags[id] = [[0u64; 8]; 32];
+    } else {
+      for (l, lane_t) in self.state.reg_tags[id].iter_mut().enumerate() {
+        if (mask & (1u32 << l)) != 0 {
+          *lane_t = [0u64; 8];
+        }
+      }
+    }
   }
 
   #[inline]
@@ -392,16 +509,30 @@ impl<'a> WarpSim<'a> {
     let Some(id) = self.lookup(r, sc) else {
       return;
     };
+    self.state.pred_known[id] = false;
+    self.clear_tags_masked(id, mask);
     if mask == 0xFFFF_FFFFu32 {
-      self.reg_slots[id] = val;
-    } else if self.reg_slots[id].kind == val.kind {
-      for l in 0..32 {
-        if (mask & (1u32 << l)) != 0 {
-          self.reg_slots[id].lanes.0[l] = val.lanes.0[l];
-        }
-      }
+      self.state.reg_vals[id] = self.intern_slot(val);
     } else if mask != 0 {
-      self.reg_slots[id] = val;
+      let cur = self.expand_val(self.state.reg_vals[id]);
+      if cur.kind == val.kind {
+        let mut merged = cur;
+        for l in 0..32 {
+          if (mask & (1u32 << l)) != 0 {
+            merged.lanes.0[l] = val.lanes.0[l];
+          }
+        }
+        self.state.reg_vals[id] = self.intern_slot(merged);
+      } else {
+        self.state.reg_vals[id] = RegVal::Unknown;
+      }
+    }
+  }
+
+  #[inline]
+  fn clear_pred(&mut self, r: &str, sc: usize) {
+    if let Some(id) = self.lookup(r, sc) {
+      self.state.pred_known[id] = false;
     }
   }
 
@@ -416,73 +547,49 @@ impl<'a> WarpSim<'a> {
         if let (Some(Operand::Reg(dst)), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
           let mut v = self.eval_operand(src, sc);
           if v.kind == ValKind::Unknown {
-            v = RegSlot { kind: ValKind::BasePtr(self.alloc_fresh_base()), lanes: Lanes::splat(0) };
+            v = RegSlot { kind: ValKind::BasePtr(self.alloc_anon_base()), lanes: Lanes::splat(0) };
           }
           self.write_reg(dst, sc, v, mask);
         }
       }
-      "cvt" => {
-        if let (Some(Operand::Reg(dst)), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-          let v = self.eval_operand(src, sc);
-          let out = if v.kind == ValKind::Concrete {
-            let bits = inst.dtype.map_or(32, DataType::bit_width);
-            let signed = matches!(inst.dtype, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
-            let mut l = v.lanes;
-            for x in &mut l.0 {
-              *x = mask_int(*x, bits, signed);
-            }
-            RegSlot { kind: ValKind::Concrete, lanes: l }
-          } else {
-            v
-          };
-          // Compute tags before write_reg in case dst aliases a source.
-          let new_tags = if self.track_tags {
-            if let (Operand::Reg(s1), Some(Operand::Reg(s2))) = (src, inst.operands.get(2)) {
-              let t1 = self.lookup(s1, sc).map(|id| self.reg_tags[id]);
-              let t2 = self.lookup(s2, sc).map(|id| self.reg_tags[id]);
-              if let (Some(t1), Some(t2)) = (t1, t2) {
-                let mut packed = [[0u64; 8]; 32];
-                for (l, dst_l) in packed.iter_mut().enumerate() {
-                  dst_l[0] = t2[l][0];
-                  dst_l[1] = t2[l][1];
-                  dst_l[2] = t1[l][0];
-                  dst_l[3] = t1[l][1];
-                }
-                Some(packed)
-              } else {
-                None
-              }
-            } else if let Operand::Reg(sr) = src {
-              self.lookup(sr, sc).map(|id| self.reg_tags[id])
-            } else {
-              None
-            }
-          } else {
-            None
-          };
-          self.write_reg(dst, sc, out, mask);
-          if let (Some(did), Some(tags)) = (self.lookup(dst, sc), new_tags) {
-            self.reg_tags[did] = tags;
-          }
-        }
-      }
+      "cvt" => self.step_cvt(inst, sc, mask),
       "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl" | "shr" | "div" | "rem" => {
         self.step_binop(inst, sc, mask);
-        if self.track_tags && matches!(inst.dtype, Some(DataType::F16 | DataType::F16x2 | DataType::Bf16 | DataType::Bf16x2 | DataType::F32 | DataType::F64)) {
-          self.propagate_acc_tag(inst, sc);
+        if self.track_tags && inst.dtype.is_some_and(DataType::is_float) {
+          self.propagate_acc_tag(inst, sc, mask);
         }
       }
       "fma" | "max" | "min" => {
-        for d in inst.dst_regs() {
-          self.write_reg(d, sc, RegSlot::default(), mask);
-        }
-        if self.track_tags && matches!(inst.dtype, Some(DataType::F16 | DataType::F16x2 | DataType::Bf16 | DataType::Bf16x2 | DataType::F32 | DataType::F64)) {
-          self.propagate_acc_tag(inst, sc);
+        // Save acc tag before clearing dst in case dst aliases a source operand.
+        let acc_sid = if self.track_tags && inst.dtype.is_some_and(DataType::is_float) {
+          self.find_acc_src_id(inst, sc)
+        } else {
+          None
+        };
+        let saved_tags = acc_sid.map(|sid| self.state.reg_tags[sid]);
+        inst.for_each_dst_reg(|d| self.write_reg(d, sc, RegSlot::default(), mask));
+        if let (Some(Operand::Reg(dst)), Some(tags)) = (inst.operands.first(), saved_tags) {
+          if let Some(did) = self.lookup(dst, sc) {
+            self.write_tags_masked(did, &tags, mask);
+          }
         }
       }
       "mad" => self.step_mad(inst, sc, mask),
       "not" => {
         if let (Some(Operand::Reg(dst)), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
+          if inst.dtype == Some(DataType::Pred) {
+            if let Operand::Reg(sr) = src {
+              if let (Some(did), Some(sid)) = (self.lookup(dst, sc), self.lookup(sr, sc)) {
+                if inst.predicate.is_none() && self.state.pred_known[sid] {
+                  self.state.pred_known[did] = true;
+                  self.state.pred_mask[did] = !self.state.pred_mask[sid];
+                  return;
+                }
+              }
+            }
+            self.write_reg(dst, sc, RegSlot::default(), mask);
+            return;
+          }
           let v = self.eval_operand(src, sc);
           if v.kind == ValKind::Concrete {
             let bits = inst.dtype.map_or(32, DataType::bit_width);
@@ -503,31 +610,130 @@ impl<'a> WarpSim<'a> {
       "shfl" => self.step_shfl(inst, sc, mask),
       "ld" => {
         if inst.state_space == StateSpace::Param {
-          // Kernel pointer parameters become uniform BasePtrs (so `param + lane_off` tracks SMEM/GMEM).
           if let Some(Operand::Reg(dst)) = inst.operands.first() {
-            let b = self.alloc_fresh_base();
+            let b = self.alloc_anon_base();
             self.write_reg(dst, sc, RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(0) }, mask);
+          } else {
+            inst.for_each_dst_reg(|d| self.write_reg(d, sc, RegSlot::default(), mask));
           }
         } else {
-          // Clear value knowledge on memory loads (tags are handled in layout-diff hook).
-          for d in inst.dst_regs() {
-            self.write_reg(d, sc, RegSlot::default(), mask);
-          }
+          inst.for_each_dst_reg(|d| self.write_reg(d, sc, RegSlot::default(), mask));
         }
       }
       "elect" => {
-        if let Some(Operand::RegPair(_, p) | Operand::Reg(p)) = inst.operands.first() {
-          if let Some(id) = self.lookup(p, sc) {
-            self.pred_known[id] = true;
-            self.pred_mask[id] = 1u32; // lane 0 elected
+        if let Some(op0) = inst.operands.first() {
+          match op0 {
+            Operand::RegPair(r0, p) => {
+              self.write_reg(r0, sc, RegSlot::default(), mask);
+              if let Some(id) = self.lookup(p, sc) {
+                if inst.predicate.is_none() {
+                  self.state.pred_known[id] = true;
+                  self.state.pred_mask[id] = 1u32;
+                } else {
+                  self.state.pred_known[id] = false;
+                }
+              }
+            }
+            Operand::Reg(p) => {
+              if let Some(id) = self.lookup(p, sc) {
+                if inst.predicate.is_none() {
+                  self.state.pred_known[id] = true;
+                  self.state.pred_mask[id] = 1u32;
+                } else {
+                  self.state.pred_known[id] = false;
+                }
+              }
+            }
+            _ => {}
           }
         }
       }
       _ => {
-        for d in inst.dst_regs() {
-          self.write_reg(d, sc, RegSlot::default(), mask);
+        inst.for_each_dst_reg(|d| self.write_reg(d, sc, RegSlot::default(), mask));
+      }
+    }
+  }
+
+  #[inline]
+  fn write_tags_masked(&mut self, did: usize, src: &RegTags, mask: u32) {
+    if mask == 0xFFFF_FFFFu32 {
+      self.state.reg_tags[did] = *src;
+    } else {
+      for (l, (dst_l, src_l)) in self.state.reg_tags[did].iter_mut().zip(src.iter()).enumerate() {
+        if (mask & (1u32 << l)) != 0 {
+          *dst_l = *src_l;
         }
       }
+    }
+  }
+
+  fn step_cvt(&mut self, inst: &Instruction<'a>, sc: usize, mask: u32) {
+    let (Some(Operand::Reg(dst)), Some(src)) = (inst.operands.first(), inst.operands.get(1)) else {
+      return;
+    };
+    // Parse destination and source dtypes from `cvt.<rnd>.<dst>.<src>` modifiers.
+    let mut dt_first: Option<DataType> = None;
+    let mut dt_last: Option<DataType> = None;
+    for &m in &inst.modifiers {
+      if let Some(dt) = DataType::parse(m) {
+        if dt_first.is_none() {
+          dt_first = Some(dt);
+        }
+        dt_last = Some(dt);
+      }
+    }
+    let dst_dt = dt_first.or(inst.dtype);
+    let src_dt = dt_last.or(dst_dt);
+    let is_fp = dst_dt.is_some_and(DataType::is_float) || src_dt.is_some_and(DataType::is_float);
+
+    let out = if is_fp {
+      RegSlot::default()
+    } else {
+      let v = self.eval_operand(src, sc);
+      if v.kind == ValKind::Concrete {
+        let src_bits = src_dt.map_or(32, DataType::bit_width);
+        let src_signed = matches!(src_dt, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
+        let dst_bits = dst_dt.map_or(32, DataType::bit_width);
+        let dst_signed = matches!(dst_dt, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
+        let lanes = Lanes::from_fn(|l| {
+          let narrowed = if src_signed { sext(v.lanes.0[l], src_bits) as u64 } else { mask_int(v.lanes.0[l], src_bits, false) };
+          mask_int(narrowed, dst_bits, dst_signed)
+        });
+        RegSlot { kind: ValKind::Concrete, lanes }
+      } else {
+        v
+      }
+    };
+
+    // Compute tags before `write_reg` (which clears dst tags) so `dst == src` aliasing is safe.
+    let new_tags = if self.track_tags {
+      if let (Operand::Reg(s1), Some(Operand::Reg(s2))) = (src, inst.operands.get(2)) {
+        if let (Some(id1), Some(id2)) = (self.lookup(s1, sc), self.lookup(s2, sc)) {
+          let mut packed = [[0u64; 8]; 32];
+          for (l, dst_l) in packed.iter_mut().enumerate() {
+            let t1 = &self.state.reg_tags[id1][l];
+            let t2 = &self.state.reg_tags[id2][l];
+            dst_l[0] = t2[0];
+            dst_l[1] = t2[1];
+            dst_l[2] = t1[0];
+            dst_l[3] = t1[1];
+          }
+          Some(packed)
+        } else {
+          None
+        }
+      } else if let Operand::Reg(sr) = src {
+        self.lookup(sr, sc).map(|sid| self.state.reg_tags[sid])
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+
+    self.write_reg(dst, sc, out, mask);
+    if let (Some(did), Some(tags)) = (self.lookup(dst, sc), new_tags) {
+      self.write_tags_masked(did, &tags, mask);
     }
   }
 
@@ -537,8 +743,20 @@ impl<'a> WarpSim<'a> {
     };
     match (op0, op1) {
       (Operand::Reg(dst), src) => {
+        if inst.dtype == Some(DataType::Pred) {
+          if let Operand::Reg(sr) = src {
+            if let (Some(did), Some(sid)) = (self.lookup(dst, sc), self.lookup(sr, sc)) {
+              if inst.predicate.is_none() && self.state.pred_known[sid] {
+                self.state.pred_known[did] = true;
+                self.state.pred_mask[did] = self.state.pred_mask[sid];
+                return;
+              }
+            }
+          }
+          self.write_reg(dst, sc, RegSlot::default(), mask);
+          return;
+        }
         match src {
-          // Pack `{lo, hi}` or `{b0, b1, b2, b3}` into one register.
           Operand::Vec(regs) if regs.len() == 2 => {
             let a = self.eval_reg_name(regs[0], sc);
             let b = self.eval_reg_name(regs[1], sc);
@@ -552,21 +770,24 @@ impl<'a> WarpSim<'a> {
             } else {
               RegSlot::default()
             };
-            self.write_reg(dst, sc, val, mask);
-            if self.track_tags && (shift == 16 || shift == 32) {
-              if let Some(did) = self.lookup(dst, sc) {
-                let ta = self.lookup(regs[0], sc).map(|id| self.reg_tags[id]);
-                let tb = self.lookup(regs[1], sc).map(|id| self.reg_tags[id]);
-                let half = shift / 8;
-                let mut packed = [[0u64; 8]; 32];
-                for (l, dst_t) in packed.iter_mut().enumerate() {
-                  for bi in 0..half {
-                    dst_t[bi] = ta.map_or(0, |t| t[l][bi]);
-                    dst_t[half + bi] = tb.map_or(0, |t| t[l][bi]);
-                  }
+            let packed = if self.track_tags && (shift == 16 || shift == 32) {
+              let id0 = self.lookup(regs[0], sc);
+              let id1 = self.lookup(regs[1], sc);
+              let half = shift / 8;
+              let mut out = [[0u64; 8]; 32];
+              for (l, dst_t) in out.iter_mut().enumerate() {
+                for bi in 0..half {
+                  dst_t[bi] = id0.map_or(0, |id| self.state.reg_tags[id][l][bi]);
+                  dst_t[half + bi] = id1.map_or(0, |id| self.state.reg_tags[id][l][bi]);
                 }
-                self.reg_tags[did] = packed;
               }
+              Some(out)
+            } else {
+              None
+            };
+            self.write_reg(dst, sc, val, mask);
+            if let (Some(did), Some(tags)) = (self.lookup(dst, sc), packed) {
+              self.write_tags_masked(did, &tags, mask);
             }
           }
           Operand::Vec(regs) if regs.len() == 4 => {
@@ -589,32 +810,57 @@ impl<'a> WarpSim<'a> {
             } else {
               RegSlot::default()
             };
-            self.write_reg(dst, sc, val, mask);
-            if self.track_tags {
-              if let Some(did) = self.lookup(dst, sc) {
-                for (bi, r) in regs.iter().enumerate() {
-                  let src_t = self.lookup(r, sc).map(|id| self.reg_tags[id]);
-                  for (l, dst_t) in self.reg_tags[did].iter_mut().enumerate() {
-                    dst_t[bi] = src_t.map_or(0, |t| t[l][0]);
-                  }
+            let packed = if self.track_tags {
+              let ids = [
+                self.lookup(regs[0], sc),
+                self.lookup(regs[1], sc),
+                self.lookup(regs[2], sc),
+                self.lookup(regs[3], sc),
+              ];
+              let mut out = [[0u64; 8]; 32];
+              for (l, dst_t) in out.iter_mut().enumerate() {
+                for (bi, id_opt) in ids.iter().enumerate() {
+                  dst_t[bi] = id_opt.map_or(0, |id| self.state.reg_tags[id][l][0]);
                 }
               }
+              Some(out)
+            } else {
+              None
+            };
+            self.write_reg(dst, sc, val, mask);
+            if let (Some(did), Some(tags)) = (self.lookup(dst, sc), packed) {
+              self.write_tags_masked(did, &tags, mask);
             }
           }
           _ => {
             let v = self.eval_operand(src, sc);
+            let src_id = if self.track_tags {
+              if let Operand::Reg(sr) = src { self.lookup(sr, sc) } else { None }
+            } else {
+              None
+            };
+            let did_opt = self.lookup(dst, sc);
+            let aliased = src_id.is_some() && src_id == did_opt;
+            if aliased {
+              // Self-move `mov %r, %r`: preserve tags without wiping or copying!
+              return;
+            }
             self.write_reg(dst, sc, v, mask);
-            if self.track_tags {
-              if let (Some(did), Operand::Reg(sr)) = (self.lookup(dst, sc), src) {
-                if let Some(sid) = self.lookup(sr, sc) {
-                  self.reg_tags[did] = self.reg_tags[sid];
+            if let (Some(did), Some(sid)) = (did_opt, src_id) {
+              if mask == 0xFFFF_FFFFu32 {
+                self.state.reg_tags[did] = self.state.reg_tags[sid];
+              } else {
+                for l in 0..32 {
+                  if (mask & (1u32 << l)) != 0 {
+                    self.state.reg_tags[did][l] = self.state.reg_tags[sid][l];
+                  }
                 }
               }
             }
           }
         }
       }
-      // Unpack `{lo, hi}` or `{b0, b1, b2, b3}` from one register.
+      // Unpack `{lo, hi}` or `{b0, b1, b2, b3}` from one register (aliasing-safe!).
       (Operand::Vec(dsts), Operand::Reg(src)) => {
         let v = self.eval_reg_name(src, sc);
         let shift = if dsts.len() == 4 {
@@ -625,6 +871,12 @@ impl<'a> WarpSim<'a> {
           16
         };
         let lane_mask = (1u64 << shift) - 1;
+        let src_tags = if self.track_tags {
+          self.lookup(src, sc).map(|sid| self.state.reg_tags[sid])
+        } else {
+          None
+        };
+        let bytes_per = (shift / 8).min(8);
         for (i, d) in dsts.iter().enumerate() {
           let dv = if v.kind == ValKind::Concrete {
             let sh = i * shift;
@@ -636,18 +888,17 @@ impl<'a> WarpSim<'a> {
             RegSlot::default()
           };
           self.write_reg(d, sc, dv, mask);
-          if self.track_tags {
-            if let (Some(did), Some(sid)) = (self.lookup(d, sc), self.lookup(src, sc)) {
-              let src_t = self.reg_tags[sid];
-              let bytes_per = (shift / 8).min(8);
-              for (dst_l, src_l) in self.reg_tags[did].iter_mut().zip(src_t.iter()) {
-                *dst_l = [0; 8];
-                for (bi, slot) in dst_l.iter_mut().enumerate().take(bytes_per) {
+          if let (Some(did), Some(src_t)) = (self.lookup(d, sc), src_tags.as_ref()) {
+            for (l, src_l) in src_t.iter().enumerate() {
+              if (mask & (1u32 << l)) != 0 {
+                let mut lane_t = [0u64; 8];
+                for (bi, slot) in lane_t.iter_mut().enumerate().take(bytes_per) {
                   let src_bi = i * bytes_per + bi;
                   if src_bi < 8 {
                     *slot = src_l[src_bi];
                   }
                 }
+                self.state.reg_tags[did][l] = lane_t;
               }
             }
           }
@@ -663,11 +914,43 @@ impl<'a> WarpSim<'a> {
     else {
       return;
     };
+    // Exact 32-lane predicate logic (`and.pred`, `or.pred`, `xor.pred`).
+    if inst.dtype == Some(DataType::Pred) && matches!(inst.opcode, "and" | "or" | "xor") {
+      if inst.predicate.is_none() {
+        if let (Operand::Reg(r1), Operand::Reg(r2)) = (op1, op2) {
+          if let (Some(did), Some(id1), Some(id2)) =
+            (self.lookup(dst, sc), self.lookup(r1, sc), self.lookup(r2, sc))
+          {
+            if self.state.pred_known[id1] && self.state.pred_known[id2] {
+              let m1 = self.state.pred_mask[id1];
+              let m2 = self.state.pred_mask[id2];
+              self.state.pred_known[did] = true;
+              self.state.pred_mask[did] = match inst.opcode {
+                "and" => m1 & m2,
+                "or" => m1 | m2,
+                _ => m1 ^ m2,
+              };
+              return;
+            }
+          }
+        }
+      }
+      self.write_reg(dst, sc, RegSlot::default(), mask);
+      return;
+    }
+
+    if inst.dtype.is_some_and(DataType::is_float) {
+      self.write_reg(dst, sc, RegSlot::default(), mask);
+      return;
+    }
+
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
     let bits = inst.dtype.map_or(32, DataType::bit_width);
     let signed = matches!(inst.dtype, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
-    let out_bits = if inst.opcode == "mul" && inst.has_exact_mod("wide") { bits * 2 } else { bits };
+    let is_wide = inst.opcode == "mul" && inst.has_exact_mod("wide");
+    let is_hi = inst.opcode == "mul" && inst.has_exact_mod("hi");
+    let out_bits = if is_wide { (bits * 2).min(64) } else { bits };
 
     let res = match (inst.opcode, a.kind, b.kind) {
       ("add", ValKind::BasePtr(base), ValKind::Concrete) => RegSlot {
@@ -689,10 +972,17 @@ impl<'a> WarpSim<'a> {
       ("xor", ValKind::BasePtr(base), ValKind::Concrete)
         if b.lanes.0.iter().all(|&v| v < 4096) =>
       {
-        // Swizzle XOR on a 128B/4KB-aligned SMEM base pointer preserves relative alignment & banks.
         RegSlot {
           kind: ValKind::BasePtr(base),
           lanes: Lanes::zip_with(a.lanes, b.lanes, |x, y| x ^ y),
+        }
+      }
+      ("xor", ValKind::Concrete, ValKind::BasePtr(base))
+        if a.lanes.0.iter().all(|&v| v < 4096) =>
+      {
+        RegSlot {
+          kind: ValKind::BasePtr(base),
+          lanes: Lanes::zip_with(b.lanes, a.lanes, |x, y| x ^ y),
         }
       }
       (op, ValKind::Concrete, ValKind::Concrete) => RegSlot {
@@ -701,27 +991,32 @@ impl<'a> WarpSim<'a> {
           let v = match op {
             "add" => x.wrapping_add(y),
             "sub" => x.wrapping_sub(y),
-            "mul" => {
-              if signed {
-                (sext(x, bits).wrapping_mul(sext(y, bits))) as u64
-              } else {
-                x.wrapping_mul(y)
-              }
-            }
+            "mul" => eval_mul(x, y, bits, signed, is_hi),
             "and" => x & y,
             "or" => x | y,
             "xor" => x ^ y,
-            "shl" => x.wrapping_shl((y & 63) as u32),
+            "shl" => {
+              let sh = y & 0xFFFF_FFFF;
+              if sh >= u64::from(bits) { 0 } else { mask_int(x, bits, false).wrapping_shl(sh as u32) }
+            }
             "shr" => {
-              let sh = (y & 63) as u32;
+              let sh = y & 0xFFFF_FFFF;
               if signed {
-                (sext(x, bits) >> sh) as u64
+                let sx = sext(x, bits);
+                if sh >= u64::from(bits) {
+                  if sx < 0 { !0u64 } else { 0u64 }
+                } else {
+                  (sx >> (sh as u32)) as u64
+                }
+              } else if sh >= u64::from(bits) {
+                0
               } else {
-                mask_int(x, bits, false) >> sh
+                mask_int(x, bits, false) >> (sh as u32)
               }
             }
             "div" => {
-              if y == 0 {
+              let denom = if signed { sext(y, bits) as u64 } else { mask_int(y, bits, false) };
+              if denom == 0 {
                 0
               } else if signed {
                 sext(x, bits).wrapping_div(sext(y, bits)) as u64
@@ -730,7 +1025,8 @@ impl<'a> WarpSim<'a> {
               }
             }
             "rem" => {
-              if y == 0 {
+              let denom = if signed { sext(y, bits) as u64 } else { mask_int(y, bits, false) };
+              if denom == 0 {
                 0
               } else if signed {
                 sext(x, bits).wrapping_rem(sext(y, bits)) as u64
@@ -757,20 +1053,31 @@ impl<'a> WarpSim<'a> {
     ) else {
       return;
     };
+    if inst.dtype.is_some_and(DataType::is_float) {
+      self.write_reg(dst, sc, RegSlot::default(), mask);
+      return;
+    }
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
     let c = self.eval_operand(op3, sc);
     let bits = inst.dtype.map_or(32, DataType::bit_width);
-    let out_bits = if inst.has_exact_mod("wide") { bits * 2 } else { bits };
+    let signed = matches!(inst.dtype, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
+    let is_wide = inst.has_exact_mod("wide");
+    let is_hi = inst.has_exact_mod("hi");
+    let out_bits = if is_wide { (bits * 2).min(64) } else { bits };
     let res = match (a.kind, b.kind, c.kind) {
       (ValKind::Concrete, ValKind::Concrete, ValKind::BasePtr(base)) => RegSlot {
         kind: ValKind::BasePtr(base),
-        lanes: Lanes::from_fn(|i| c.lanes.0[i].wrapping_add(a.lanes.0[i].wrapping_mul(b.lanes.0[i]))),
+        lanes: Lanes::from_fn(|i| {
+          let prod = eval_mul(a.lanes.0[i], b.lanes.0[i], bits, signed, is_hi);
+          c.lanes.0[i].wrapping_add(prod)
+        }),
       },
       (ValKind::Concrete, ValKind::Concrete, ValKind::Concrete) => RegSlot {
         kind: ValKind::Concrete,
         lanes: Lanes::from_fn(|i| {
-          mask_int(a.lanes.0[i].wrapping_mul(b.lanes.0[i]).wrapping_add(c.lanes.0[i]), out_bits, false)
+          let prod = eval_mul(a.lanes.0[i], b.lanes.0[i], bits, signed, is_hi);
+          mask_int(prod.wrapping_add(c.lanes.0[i]), out_bits, signed)
         }),
       },
       _ => RegSlot::default(),
@@ -789,6 +1096,7 @@ impl<'a> WarpSim<'a> {
       return;
     };
     let Some(imm) = op4.as_i64() else {
+      self.write_reg(dst, sc, RegSlot::default(), mask);
       return;
     };
     let a = self.eval_operand(op1, sc);
@@ -817,6 +1125,32 @@ impl<'a> WarpSim<'a> {
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
     let sel = self.eval_operand(op3, sc);
+    let out_tags = if self.track_tags && sel.kind == ValKind::Concrete {
+      let id_a = match op1 {
+        Operand::Reg(r) => self.lookup(r, sc),
+        _ => None,
+      };
+      let id_b = match op2 {
+        Operand::Reg(r) => self.lookup(r, sc),
+        _ => None,
+      };
+      let mut out = [[0u64; 8]; 32];
+      for (l, dst_l) in out.iter_mut().enumerate() {
+        let s = sel.lanes.0[l] as u32;
+        for (bi, slot) in dst_l.iter_mut().enumerate().take(4) {
+          let idx = ((s >> (bi * 4)) & 7) as usize;
+          *slot = if idx < 4 {
+            id_a.map_or(0, |id| self.state.reg_tags[id][l][idx])
+          } else {
+            id_b.map_or(0, |id| self.state.reg_tags[id][l][idx - 4])
+          };
+        }
+      }
+      Some(out)
+    } else {
+      None
+    };
+
     if a.kind == ValKind::Concrete && b.kind == ValKind::Concrete && sel.kind == ValKind::Concrete {
       let lanes = Lanes::from_fn(|i| {
         u64::from(eval_prmt(a.lanes.0[i] as u32, b.lanes.0[i] as u32, sel.lanes.0[i] as u32))
@@ -825,46 +1159,55 @@ impl<'a> WarpSim<'a> {
     } else {
       self.write_reg(dst, sc, RegSlot::default(), mask);
     }
-    if self.track_tags && sel.kind == ValKind::Concrete {
-      if let Some(did) = self.lookup(dst, sc) {
-        let ta = match op1 {
-          Operand::Reg(r) => self.lookup(r, sc).map(|id| self.reg_tags[id]),
-          _ => None,
-        };
-        let tb = match op2 {
-          Operand::Reg(r) => self.lookup(r, sc).map(|id| self.reg_tags[id]),
-          _ => None,
-        };
-        let mut out = [[0u64; 8]; 32];
-        for (l, dst_l) in out.iter_mut().enumerate() {
-          let s = sel.lanes.0[l] as u32;
-          for (bi, slot) in dst_l.iter_mut().enumerate().take(4) {
-            let idx = ((s >> (bi * 4)) & 7) as usize;
-            *slot = if idx < 4 {
-              ta.map_or(0, |t| t[l][idx])
-            } else {
-              tb.map_or(0, |t| t[l][idx - 4])
-            };
-          }
-        }
-        self.reg_tags[did] = out;
-      }
+    if let (Some(did), Some(tags)) = (self.lookup(dst, sc), out_tags) {
+      self.write_tags_masked(did, &tags, mask);
     }
   }
 
   fn step_setp(&mut self, inst: &Instruction<'a>, sc: usize) {
-    let (Some(Operand::Reg(dst)), Some(op1), Some(op2)) =
-      (inst.operands.first(), inst.operands.get(1), inst.operands.get(2))
-    else {
+    let (dst, secondary_pred) = match inst.operands.first() {
+      Some(Operand::Reg(d)) => (*d, None),
+      Some(Operand::RegPair(d, q)) => (*d, Some(*q)),
+      _ => return,
+    };
+    if let Some(q) = secondary_pred {
+      self.clear_pred(q, sc);
+    }
+    let Some(id) = self.lookup(dst, sc) else {
       return;
     };
-    let Some(id) = self.lookup(dst, sc) else {
+    // Bail to unknown on guarded `setp`, FP comparisons, or boolean-combined `setp.*.and/or/xor`.
+    if inst.predicate.is_some()
+      || inst.operands.len() != 3
+      || inst.dtype.is_some_and(DataType::is_float)
+    {
+      self.state.pred_known[id] = false;
+      return;
+    }
+    let (Some(op1), Some(op2)) = (inst.operands.get(1), inst.operands.get(2)) else {
+      self.state.pred_known[id] = false;
+      return;
+    };
+    let cmp = if inst.has_exact_mod("eq") {
+      0
+    } else if inst.has_exact_mod("ne") {
+      1
+    } else if inst.has_exact_mod("lt") || inst.has_exact_mod("lo") {
+      2
+    } else if inst.has_exact_mod("le") || inst.has_exact_mod("ls") {
+      3
+    } else if inst.has_exact_mod("gt") || inst.has_exact_mod("hi") {
+      4
+    } else if inst.has_exact_mod("ge") || inst.has_exact_mod("hs") {
+      5
+    } else {
+      self.state.pred_known[id] = false;
       return;
     };
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
     if a.kind != ValKind::Concrete || b.kind != ValKind::Concrete {
-      self.pred_known[id] = false;
+      self.state.pred_known[id] = false;
       return;
     }
     let bits = inst.dtype.map_or(32, DataType::bit_width);
@@ -874,46 +1217,38 @@ impl<'a> WarpSim<'a> {
       let cond = if signed {
         let x = sext(a.lanes.0[l], bits);
         let y = sext(b.lanes.0[l], bits);
-        if inst.has_exact_mod("eq") {
-          x == y
-        } else if inst.has_exact_mod("ne") {
-          x != y
-        } else if inst.has_exact_mod("lt") {
-          x < y
-        } else if inst.has_exact_mod("le") {
-          x <= y
-        } else if inst.has_exact_mod("gt") {
-          x > y
-        } else if inst.has_exact_mod("ge") {
-          x >= y
-        } else {
-          false
+        match cmp {
+          0 => x == y,
+          1 => x != y,
+          2 => x < y,
+          3 => x <= y,
+          4 => x > y,
+          _ => x >= y,
         }
       } else {
         let x = mask_int(a.lanes.0[l], bits, false);
         let y = mask_int(b.lanes.0[l], bits, false);
-        if inst.has_exact_mod("eq") {
-          x == y
-        } else if inst.has_exact_mod("ne") {
-          x != y
-        } else if inst.has_exact_mod("lt") {
-          x < y
-        } else if inst.has_exact_mod("le") {
-          x <= y
-        } else if inst.has_exact_mod("gt") {
-          x > y
-        } else if inst.has_exact_mod("ge") {
-          x >= y
-        } else {
-          false
+        match cmp {
+          0 => x == y,
+          1 => x != y,
+          2 => x < y,
+          3 => x <= y,
+          4 => x > y,
+          _ => x >= y,
         }
       };
       if cond {
         m |= 1u32 << l;
       }
     }
-    self.pred_known[id] = true;
-    self.pred_mask[id] = m;
+    self.state.pred_known[id] = true;
+    self.state.pred_mask[id] = m;
+    if let Some(q) = secondary_pred {
+      if let Some(qid) = self.lookup(q, sc) {
+        self.state.pred_known[qid] = true;
+        self.state.pred_mask[qid] = !m;
+      }
+    }
   }
 
   fn step_selp(&mut self, inst: &Instruction<'a>, sc: usize, mask: u32) {
@@ -931,81 +1266,127 @@ impl<'a> WarpSim<'a> {
       self.write_reg(dst, sc, RegSlot::default(), mask);
       return;
     };
-    if !self.pred_known[pid] || a.kind != b.kind || a.kind == ValKind::Unknown {
+    if !self.state.pred_known[pid] || a.kind != b.kind || a.kind == ValKind::Unknown {
       self.write_reg(dst, sc, RegSlot::default(), mask);
       return;
     }
-    let pm = self.pred_mask[pid];
+    let pm = self.state.pred_mask[pid];
     let lanes = Lanes::from_fn(|l| if (pm & (1u32 << l)) != 0 { a.lanes.0[l] } else { b.lanes.0[l] });
     self.write_reg(dst, sc, RegSlot { kind: a.kind, lanes }, mask);
   }
 
   fn step_shfl(&mut self, inst: &Instruction<'a>, sc: usize, mask: u32) {
-    let dst = match inst.operands.first() {
-      Some(Operand::Reg(r) | Operand::RegPair(r, _)) => *r,
+    let (dst, opt_pred) = match inst.operands.first() {
+      Some(Operand::Reg(r)) => (*r, None),
+      Some(Operand::RegPair(r, p)) => (*r, Some(*p)),
       _ => return,
     };
+    if let Some(p) = opt_pred {
+      self.clear_pred(p, sc);
+    }
     let (Some(op1), Some(op2)) = (inst.operands.get(1), inst.operands.get(2)) else {
       return;
     };
     let src = self.eval_operand(op1, sc);
     let bval = self.eval_operand(op2, sc);
-    if bval.kind != ValKind::Concrete {
+    let cval = inst.operands.get(3).map(|o| self.eval_operand(o, sc));
+    if bval.kind != ValKind::Concrete || cval.as_ref().is_some_and(|c| c.kind != ValKind::Concrete) {
       self.write_reg(dst, sc, RegSlot::default(), mask);
       return;
     }
+    let is_bfly = inst.has_exact_mod("bfly");
+    let is_idx = inst.has_exact_mod("idx");
+    let is_up = inst.has_exact_mod("up");
+    let is_down = inst.has_exact_mod("down");
     let mut src_lane = [0usize; 32];
     for (l, slot) in src_lane.iter_mut().enumerate() {
       let b = (bval.lanes.0[l] & 31) as usize;
-      *slot = if inst.has_exact_mod("bfly") {
-        l ^ b
-      } else if inst.has_exact_mod("idx") {
-        b
-      } else if inst.has_exact_mod("up") {
-        l.saturating_sub(b)
-      } else if inst.has_exact_mod("down") {
-        (l + b).min(31)
+      let c = cval.as_ref().map_or(if is_up { 0 } else { 31 }, |cv| cv.lanes.0[l] as usize);
+      let seg_mask = (c >> 8) & 31;
+      let clamp = c & 31;
+      let min_lane = l & seg_mask;
+      let max_lane = min_lane | (clamp & !seg_mask);
+      *slot = if is_bfly {
+        let j = l ^ b;
+        if j <= max_lane { j } else { l }
+      } else if is_idx {
+        let j = min_lane | (b & !seg_mask);
+        if j <= max_lane { j } else { l }
+      } else if is_up {
+        let j = l as isize - b as isize;
+        let min_bound = (min_lane | (clamp & !seg_mask)) as isize;
+        if j >= min_bound { j as usize } else { l }
+      } else if is_down {
+        let j = l + b;
+        if j <= max_lane { j } else { l }
       } else {
         l
       };
     }
+
+    let out_tags = if self.track_tags {
+      if let Operand::Reg(sr) = op1 {
+        self.lookup(sr, sc).map(|sid| {
+          let mut out = [[0u64; 8]; 32];
+          for (dst_l, &sl) in out.iter_mut().zip(src_lane.iter()) {
+            *dst_l = self.state.reg_tags[sid][sl];
+          }
+          out
+        })
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+
     if src.kind != ValKind::Unknown {
       let lanes = Lanes::from_fn(|l| src.lanes.0[src_lane[l]]);
       self.write_reg(dst, sc, RegSlot { kind: src.kind, lanes }, mask);
     } else {
       self.write_reg(dst, sc, RegSlot::default(), mask);
     }
-    if self.track_tags {
-      if let (Some(did), Operand::Reg(sr)) = (self.lookup(dst, sc), op1) {
-        if let Some(sid) = self.lookup(sr, sc) {
-          let src_t = self.reg_tags[sid];
-          let mut out = [[0u64; 8]; 32];
-          for (dst_l, &sl) in out.iter_mut().zip(src_lane.iter()) {
-            *dst_l = src_t[sl];
-          }
-          self.reg_tags[did] = out;
-        }
-      }
+    if let (Some(did), Some(tags)) = (self.lookup(dst, sc), out_tags) {
+      self.write_tags_masked(did, &tags, mask);
     }
   }
 
-  fn propagate_acc_tag(&mut self, inst: &Instruction<'a>, sc: usize) {
-    let Some(Operand::Reg(dst)) = inst.operands.first() else {
-      return;
-    };
-    let Some(did) = self.lookup(dst, sc) else {
-      return;
-    };
+  fn find_acc_src_id(&self, inst: &Instruction<'a>, sc: usize) -> Option<usize> {
     for op in inst.operands.iter().skip(1) {
       if let Operand::Reg(sr) = op {
         if let Some(sid) = self.lookup(sr, sc) {
-          if (self.reg_tags[sid][0][0] & TAG_ACC_BIT) != 0 {
-            self.reg_tags[did] = self.reg_tags[sid];
-            return;
+          if (self.state.reg_tags[sid][0][0] & TAG_ACC_BIT) != 0 {
+            return Some(sid);
           }
         }
       }
     }
+    None
+  }
+
+  fn propagate_acc_tag(&mut self, inst: &Instruction<'a>, sc: usize, mask: u32) {
+    let Some(Operand::Reg(dst)) = inst.operands.first() else {
+      return;
+    };
+    let (Some(did), Some(sid)) = (self.lookup(dst, sc), self.find_acc_src_id(inst, sc)) else {
+      return;
+    };
+    if did == sid {
+      return;
+    }
+    let tags = self.state.reg_tags[sid];
+    self.write_tags_masked(did, &tags, mask);
+  }
+}
+
+#[inline]
+fn eval_mul(x: u64, y: u64, bits: u32, signed: bool, hi: bool) -> u64 {
+  if signed {
+    let prod = i128::from(sext(x, bits)) * i128::from(sext(y, bits));
+    if hi { (prod >> bits) as u64 } else { prod as u64 }
+  } else {
+    let prod = u128::from(mask_int(x, bits, false)) * u128::from(mask_int(y, bits, false));
+    if hi { (prod >> bits) as u64 } else { prod as u64 }
   }
 }
 
@@ -1059,7 +1440,87 @@ fn eval_prmt(a: u32, b: u32, sel: u32) -> u32 {
   u32::from_le_bytes(out)
 }
 
-/// Run a fast single-pass 32-lane warp simulation over `kernel` (RPO order) to compute exact
+/// Propagate `sim.state` along forward RPO edges from block `bid`, pruning statically dead
+/// warp-specialized branch targets when the branch predicate is known uniform across all 32 lanes.
+fn propagate_to_succs<'a>(
+  kernel: &'a KernelIr<'a>,
+  rpo_pos: &[usize],
+  bid: usize,
+  sim: &mut WarpSim<'a>,
+  block_in: &mut [Option<WarpState>],
+) {
+  let b = &kernel.blocks[bid];
+  if b.succs.is_empty() {
+    return;
+  }
+  let mut taken_only: Option<&str> = None;
+  let mut skip_target: Option<&str> = None;
+  if let Some(last_idx) = b.inst_range.end.checked_sub(1).filter(|&i| i >= b.inst_range.start) {
+    let last = &kernel.instructions[last_idx];
+    if last.opcode == "bra" {
+      if let (Some(p), Some(Operand::Ident(target))) = (&last.predicate, last.operands.first()) {
+        if let Some(pid) = sim.lookup(p.reg, kernel.inst_scopes[last_idx]) {
+          if sim.state.pred_known[pid] {
+            let taken_mask = if p.negated { !sim.state.pred_mask[pid] } else { sim.state.pred_mask[pid] };
+            if taken_mask == 0 {
+              skip_target = Some(*target);
+            } else if taken_mask == 0xFFFF_FFFFu32 {
+              taken_only = Some(*target);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  let cur_pos = rpo_pos[bid];
+  let mut live_succs = [0usize; 8];
+  let mut n_live = 0usize;
+  for &s in &b.succs {
+    if rpo_pos[s] <= cur_pos {
+      continue; // Forward RPO pass: do not merge back-edges.
+    }
+    let s_lbl = kernel.blocks[s].label;
+    if let Some(tgt) = skip_target {
+      if s_lbl == Some(tgt) && b.succs.len() > 1 {
+        continue;
+      }
+    }
+    if let Some(tgt) = taken_only {
+      if s_lbl != Some(tgt) && b.succs.iter().any(|&x| kernel.blocks[x].label == Some(tgt)) {
+        continue;
+      }
+    }
+    if n_live < live_succs.len() {
+      live_succs[n_live] = s;
+      n_live += 1;
+    } else if let Some(existing) = &mut block_in[s] {
+      existing.merge_from(&sim.state, &sim.lane_pool);
+    } else {
+      block_in[s] = Some(sim.state.clone());
+    }
+  }
+  for (i, &s) in live_succs[..n_live].iter().enumerate() {
+    if let Some(existing) = &mut block_in[s] {
+      existing.merge_from(&sim.state, &sim.lane_pool);
+    } else if i + 1 == n_live {
+      // Move state into the last successor without cloning!
+      block_in[s] = Some(std::mem::replace(&mut sim.state, WarpState::new(0, false)));
+    } else {
+      block_in[s] = Some(sim.state.clone());
+    }
+  }
+}
+
+fn build_rpo_pos(kernel: &KernelIr<'_>) -> Vec<usize> {
+  let mut pos = vec![usize::MAX; kernel.blocks.len()];
+  for (i, &bid) in kernel.rpo.iter().enumerate() {
+    pos[bid] = i;
+  }
+  pos
+}
+
+/// Run a fast CFG-aware 32-lane warp simulation over `kernel` (RPO order) to compute exact
 /// SMEM bank-conflict wavefront counts and alignment for every analyzable SMEM instruction.
 pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
   let mut report = WarpAnalysis {
@@ -1076,7 +1537,16 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
   }
 
   let mut sim = WarpSim::new(kernel, warp_id, false);
+  let rpo_pos = build_rpo_pos(kernel);
+  let mut block_in: Vec<Option<WarpState>> = vec![None; kernel.blocks.len()];
+  let entry_bid = kernel.rpo[0];
+  block_in[entry_bid] = Some(std::mem::replace(&mut sim.state, WarpState::new(0, false)));
+
   for &bid in &kernel.rpo {
+    let Some(st) = block_in[bid].take() else {
+      continue;
+    };
+    sim.state = st;
     for idx in kernel.blocks[bid].inst_range.clone() {
       let inst = &kernel.instructions[idx];
       let sc = kernel.inst_scopes[idx];
@@ -1098,7 +1568,7 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
               };
               let mat_mask = if num_m == 4 { 0xFFFF_FFFFu32 } else { (1u32 << (num_m * 8)) - 1 };
               let eff = mask & mat_mask;
-              let ways = compute_matrix_bank_ways(&addrs.0, num_m);
+              let ways = compute_matrix_bank_ways(&addrs.0, eff, num_m);
               (16u32, 16u64, ways, eff)
             } else {
               let bytes = inst.transfer_bits().div_ceil(8);
@@ -1123,10 +1593,10 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
               report.misaligned_ops += 1;
             }
             report.accesses.push(SmemAccessInfo {
+              inst_idx: idx,
               line: inst.line,
               loop_depth: inst.loop_depth,
               opcode: inst.raw_opcode.to_string(),
-              instruction: inst.format_short(),
               bytes_per_lane: bytes,
               active_lanes: active_mask.count_ones(),
               bank_ways,
@@ -1139,6 +1609,7 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
       }
       sim.step_inst(inst, sc);
     }
+    propagate_to_succs(kernel, &rpo_pos, bid, &mut sim, &mut block_in);
   }
   report
 }
@@ -1149,23 +1620,36 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
 
 #[derive(Debug, Clone)]
 struct LayoutTrace {
-  /// Per-MMA `(a_tags, b_tags)`: each reg slot holds `RegTags` (4 byte-origin tags per lane).
   mma_feeds: Vec<(Vec<RegTags>, Vec<RegTags>)>,
-  /// Final SMEM byte writes keyed by `(base_id, byte_offset) -> byte_origin_tag`.
   smem_writes: BTreeMap<(u16, u64), u64>,
 }
 
 fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrace {
-  let mut sim = WarpSim::new(kernel, warp_id, true);
   let mut mma_feeds = Vec::new();
   let mut smem_writes: BTreeMap<(u16, u64), u64> = BTreeMap::new();
+  if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
+    return LayoutTrace { mma_feeds, smem_writes };
+  }
+
+  let mut sim = WarpSim::new(kernel, warp_id, true);
+  let rpo_pos = build_rpo_pos(kernel);
+  let mut block_in: Vec<Option<WarpState>> = vec![None; kernel.blocks.len()];
+  let entry_bid = kernel.rpo[0];
+  block_in[entry_bid] = Some(std::mem::replace(&mut sim.state, WarpState::new(0, false)));
   let mut next_acc_id = 1u32;
 
   for &bid in &kernel.rpo {
+    let Some(st) = block_in[bid].take() else {
+      continue;
+    };
+    sim.state = st;
     for idx in kernel.blocks[bid].inst_range.clone() {
       let inst = &kernel.instructions[idx];
       let sc = kernel.inst_scopes[idx];
       let mask = sim.active_mask_for(inst, sc);
+      if mask == 0 {
+        continue;
+      }
 
       if inst.opcode == "ld" && inst.state_space == StateSpace::Shared {
         let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem { .. }));
@@ -1173,21 +1657,21 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
         sim.step_inst(inst, sc);
         if let Some((base, addrs)) = addr_info {
           let elem_bytes = inst.dtype.map_or(4, |d| d.bit_width().div_ceil(8)) as usize;
-          let dsts = inst.dst_regs();
-          for (ri, r) in dsts.iter().enumerate() {
+          let mut ri = 0usize;
+          inst.for_each_dst_reg(|r| {
             if let Some(did) = sim.lookup(r, sc) {
-              let mut tags = [[0u64; 8]; 32];
-              for (l, dst_l) in tags.iter_mut().enumerate() {
+              for (l, dst_l) in sim.state.reg_tags[did].iter_mut().enumerate() {
                 if (mask & (1u32 << l)) != 0 {
+                  *dst_l = [0u64; 8];
                   let base_off = addrs.0[l].wrapping_add((ri * elem_bytes) as u64);
                   for (bi, slot) in dst_l.iter_mut().enumerate().take(elem_bytes.min(8)) {
                     *slot = make_smem_tag(base, base_off.wrapping_add(bi as u64));
                   }
                 }
               }
-              sim.reg_tags[did] = tags;
             }
-          }
+            ri += 1;
+          });
         }
         continue;
       }
@@ -1198,11 +1682,14 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
         sim.step_inst(inst, sc);
         if let Some((base, addrs)) = addr_info {
           let trans = inst.has_exact_mod("trans");
-          let dsts = inst.dst_regs();
-          for (m, r) in dsts.iter().enumerate() {
+          let mut m = 0usize;
+          inst.for_each_dst_reg(|r| {
             if let Some(did) = sim.lookup(r, sc) {
-              let mut tags = [[0u64; 8]; 32];
-              for (l, dst_l) in tags.iter_mut().enumerate() {
+              for (l, dst_l) in sim.state.reg_tags[did].iter_mut().enumerate() {
+                if (mask & (1u32 << l)) == 0 {
+                  continue;
+                }
+                *dst_l = [0u64; 8];
                 let (row_in_m, col_pair) = (l / 4, l % 4);
                 if !trans {
                   let row_addr = addrs.0[m * 8 + row_in_m];
@@ -1219,37 +1706,39 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
                   dst_l[3] = make_smem_tag(base, r1.wrapping_add(1));
                 }
               }
-              sim.reg_tags[did] = tags;
             }
-          }
+            m += 1;
+          });
         }
         continue;
       }
 
       if inst.opcode == "mma" && inst.operands.len() >= 4 {
         let collect_tags = |op: &Operand<'a>| -> Vec<RegTags> {
-          op.regs()
-            .into_iter()
-            .map(|r| sim.lookup(r, sc).map_or([[0u64; 8]; 32], |id| sim.reg_tags[id]))
-            .collect()
+          let mut out = Vec::new();
+          op.for_each_reg(|r| {
+            out.push(sim.lookup(r, sc).map_or([[0u64; 8]; 32], |id| sim.state.reg_tags[id]));
+          });
+          out
         };
         let a_tags = collect_tags(&inst.operands[1]);
         let b_tags = collect_tags(&inst.operands[2]);
         mma_feeds.push((a_tags, b_tags));
         sim.step_inst(inst, sc);
-        // Seed unique accumulator tags on D registers so epilogue SMEM stores can be compared!
-        for r in inst.operands[0].regs() {
+        inst.operands[0].for_each_reg(|r| {
           if let Some(did) = sim.lookup(r, sc) {
             let aid = next_acc_id;
             next_acc_id = next_acc_id.saturating_add(1);
-            for (l, dst_l) in sim.reg_tags[did].iter_mut().enumerate() {
-              *dst_l = [0; 8];
-              for (bi, slot) in dst_l.iter_mut().enumerate().take(4) {
-                *slot = make_acc_tag(l, aid, bi);
+            for (l, dst_l) in sim.state.reg_tags[did].iter_mut().enumerate() {
+              if (mask & (1u32 << l)) != 0 {
+                *dst_l = [0u64; 8];
+                for (bi, slot) in dst_l.iter_mut().enumerate().take(4) {
+                  *slot = make_acc_tag(l, aid, bi);
+                }
               }
             }
           }
-        }
+        });
         continue;
       }
 
@@ -1259,19 +1748,22 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
           (mem_op.and_then(|o| sim.eval_mem_addr(o, sc)), inst.operands.get(1))
         {
           let elem_bytes = inst.dtype.map_or(4, |d| d.bit_width().div_ceil(8)) as usize;
-          for (ri, r) in val_op.regs().into_iter().enumerate() {
-            let src_t = sim.lookup(r, sc).map_or([[0u64; 8]; 32], |id| sim.reg_tags[id]);
-            for (l, src_l) in src_t.iter().enumerate() {
-              if (mask & (1u32 << l)) != 0 {
-                let base_off = addrs.0[l].wrapping_add((ri * elem_bytes) as u64);
-                for (bi, &tag) in src_l.iter().enumerate().take(elem_bytes.min(8)) {
-                  if tag != 0 {
-                    smem_writes.insert((base, base_off.wrapping_add(bi as u64)), tag);
+          let mut ri = 0usize;
+          val_op.for_each_reg(|r| {
+            if let Some(sid) = sim.lookup(r, sc) {
+              for (l, src_l) in sim.state.reg_tags[sid].iter().enumerate() {
+                if (mask & (1u32 << l)) != 0 {
+                  let base_off = addrs.0[l].wrapping_add((ri * elem_bytes) as u64);
+                  for (bi, &tag) in src_l.iter().enumerate().take(elem_bytes.min(8)) {
+                    if tag != 0 {
+                      smem_writes.insert((base, base_off.wrapping_add(bi as u64)), tag);
+                    }
                   }
                 }
               }
             }
-          }
+            ri += 1;
+          });
         }
         sim.step_inst(inst, sc);
         continue;
@@ -1283,35 +1775,41 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
           (mem_op.and_then(|o| sim.eval_mem_addr(o, sc)), inst.operands.get(1))
         {
           let trans = inst.has_exact_mod("trans");
-          for (m, r) in val_op.regs().into_iter().enumerate() {
-            let src_t = sim.lookup(r, sc).map_or([[0u64; 8]; 32], |id| sim.reg_tags[id]);
-            for (l, src_l) in src_t.iter().enumerate() {
-              let (row_in_m, col_pair) = (l / 4, l % 4);
-              if !trans {
-                let off = addrs.0[m * 8 + row_in_m].wrapping_add((col_pair * 4) as u64);
-                for (bi, &tag) in src_l.iter().enumerate().take(4) {
-                  if tag != 0 {
-                    smem_writes.insert((base, off.wrapping_add(bi as u64)), tag);
+          let mut m = 0usize;
+          val_op.for_each_reg(|r| {
+            if let Some(sid) = sim.lookup(r, sc) {
+              for (l, src_l) in sim.state.reg_tags[sid].iter().enumerate() {
+                if (mask & (1u32 << l)) == 0 {
+                  continue;
+                }
+                let (row_in_m, col_pair) = (l / 4, l % 4);
+                if !trans {
+                  let off = addrs.0[m * 8 + row_in_m].wrapping_add((col_pair * 4) as u64);
+                  for (bi, &tag) in src_l.iter().enumerate().take(4) {
+                    if tag != 0 {
+                      smem_writes.insert((base, off.wrapping_add(bi as u64)), tag);
+                    }
                   }
-                }
-              } else {
-                let r0 = addrs.0[m * 8 + col_pair * 2].wrapping_add((row_in_m * 2) as u64);
-                let r1 = addrs.0[m * 8 + col_pair * 2 + 1].wrapping_add((row_in_m * 2) as u64);
-                if src_l[0] != 0 {
-                  smem_writes.insert((base, r0), src_l[0]);
-                }
-                if src_l[1] != 0 {
-                  smem_writes.insert((base, r0.wrapping_add(1)), src_l[1]);
-                }
-                if src_l[2] != 0 {
-                  smem_writes.insert((base, r1), src_l[2]);
-                }
-                if src_l[3] != 0 {
-                  smem_writes.insert((base, r1.wrapping_add(1)), src_l[3]);
+                } else {
+                  let r0 = addrs.0[m * 8 + col_pair * 2].wrapping_add((row_in_m * 2) as u64);
+                  let r1 = addrs.0[m * 8 + col_pair * 2 + 1].wrapping_add((row_in_m * 2) as u64);
+                  if src_l[0] != 0 {
+                    smem_writes.insert((base, r0), src_l[0]);
+                  }
+                  if src_l[1] != 0 {
+                    smem_writes.insert((base, r0.wrapping_add(1)), src_l[1]);
+                  }
+                  if src_l[2] != 0 {
+                    smem_writes.insert((base, r1), src_l[2]);
+                  }
+                  if src_l[3] != 0 {
+                    smem_writes.insert((base, r1.wrapping_add(1)), src_l[3]);
+                  }
                 }
               }
             }
-          }
+            m += 1;
+          });
         }
         sim.step_inst(inst, sc);
         continue;
@@ -1319,6 +1817,7 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
 
       sim.step_inst(inst, sc);
     }
+    propagate_to_succs(kernel, &rpo_pos, bid, &mut sim, &mut block_in);
   }
 
   LayoutTrace { mma_feeds, smem_writes }
@@ -1347,7 +1846,7 @@ fn format_tag(tag: u64) -> String {
   } else if (tag & TAG_SMEM_BIT) != 0 {
     let base = ((tag >> 32) & 0xFFFF) as u16;
     let off = tag & 0xFFFF_FFFF;
-    format!("smem(base={base}, +0x{off:x})")
+    format!("smem(base=0x{base:04x}, +0x{off:x})")
   } else if (tag & TAG_ACC_BIT) != 0 {
     let lane = (tag >> 40) & 0x3F;
     let acc = (tag >> 8) & 0xFFFF_FFFF;
@@ -1384,6 +1883,15 @@ pub fn diff_warp_layouts(orig_ptx: &str, edited_ptx: &str, warp_id: u32) -> Resu
     let (a1, b1) = &t1.mma_feeds[m];
     let (a2, b2) = &t2.mma_feeds[m];
     for (op_name, regs1, regs2) in [("A", a1, a2), ("B", b1, b2)] {
+      if regs1.len() != regs2.len() && mismatches.len() < 16 {
+        mismatches.push(LayoutDiffMismatch {
+          kind: "mma_arity".into(),
+          location: format!("mma[{m}].{op_name}"),
+          lane: 0,
+          expected: format!("{} regs", regs1.len()),
+          actual: format!("{} regs", regs2.len()),
+        });
+      }
       for r in 0..regs1.len().min(regs2.len()) {
         for l in 0..32 {
           if regs1[r][l][..4] != regs2[r][l][..4] && mismatches.len() < 16 {
@@ -1412,41 +1920,57 @@ pub fn diff_warp_layouts(orig_ptx: &str, edited_ptx: &str, warp_id: u32) -> Resu
     }
   }
 
-  // Compare SMEM store footprints (normalize base IDs by comparing offset -> tag when single store base).
-  let norm_writes = |w: &BTreeMap<(u16, u64), u64>| -> BTreeMap<u64, u64> {
+  // Preserve distinct `(base, off)` keys whenever either kernel writes to >1 SMEM buffer;
+  // normalize base ID to `0` only when both kernels write to at most 1 SMEM buffer.
+  let bases1: BTreeSet<u16> = t1.smem_writes.keys().map(|&(b, _)| b).collect();
+  let bases2: BTreeSet<u16> = t2.smem_writes.keys().map(|&(b, _)| b).collect();
+  let single_base = bases1.len() <= 1 && bases2.len() <= 1;
+  let norm_writes = |w: &BTreeMap<(u16, u64), u64>| -> BTreeMap<(u16, u64), u64> {
     let mut out = BTreeMap::new();
-    for (&(_, off), &tag) in w {
-      out.insert(off, tag);
+    for (&(b, off), &tag) in w {
+      out.insert((if single_base { 0 } else { b }, off), tag);
     }
     out
   };
   let w1 = norm_writes(&t1.smem_writes);
   let w2 = norm_writes(&t2.smem_writes);
   let mut smem_compared = 0usize;
-  for (&off, &exp_tag) in &w1 {
+  for (&(base, off), &exp_tag) in &w1 {
     smem_compared += 1;
-    let act_tag = w2.get(&off).copied().unwrap_or(0);
+    let act_tag = w2.get(&(base, off)).copied().unwrap_or(0);
     if exp_tag != act_tag && mismatches.len() < 16 {
+      let loc = if single_base { format!("smem[+0x{off:x}]") } else { format!("smem(0x{base:04x})[+0x{off:x}]") };
       mismatches.push(LayoutDiffMismatch {
         kind: "smem_store".into(),
-        location: format!("smem[+0x{off:x}]"),
+        location: loc,
         lane: ((exp_tag >> 40) & 0x3F) as usize,
         expected: format_tag(exp_tag),
         actual: format_tag(act_tag),
       });
     }
   }
-  for (&off, &act_tag) in &w2 {
-    if !w1.contains_key(&off) && mismatches.len() < 16 {
+  for (&(base, off), &act_tag) in &w2 {
+    if !w1.contains_key(&(base, off)) && mismatches.len() < 16 {
       smem_compared += 1;
+      let loc = if single_base { format!("smem[+0x{off:x}]") } else { format!("smem(0x{base:04x})[+0x{off:x}]") };
       mismatches.push(LayoutDiffMismatch {
         kind: "smem_store".into(),
-        location: format!("smem[+0x{off:x}]"),
+        location: loc,
         lane: ((act_tag >> 40) & 0x3F) as usize,
         expected: "unwritten".into(),
         actual: format_tag(act_tag),
       });
     }
+  }
+
+  if mma_compared == 0 && smem_compared == 0 && mismatches.is_empty() {
+    mismatches.push(LayoutDiffMismatch {
+      kind: "no_comparable_ops".into(),
+      location: "kernel".into(),
+      lane: 0,
+      expected: "at least 1 tracked mma op or tagged SMEM store".into(),
+      actual: "0 comparable ops (warp 0 did not reach tracked mma/SMEM stores)".into(),
+    });
   }
 
   Ok(LayoutDiffReport {

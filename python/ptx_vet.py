@@ -152,9 +152,11 @@ def vet_file(path: str | os.PathLike[str], **kwargs: Any) -> dict[str, Any]:
   return vet_ptx(pathlib.Path(path).read_text(encoding="utf-8", errors="replace"), **kwargs)
 
 
-def warp_report(ptx: str, *, check_funcs: bool = False, _binary: pathlib.Path | None = None) -> list[dict[str, Any]]:
+def warp_report(
+  ptx: str, *, check_funcs: bool = False, build_if_missing: bool = True, _binary: pathlib.Path | None = None
+) -> list[dict[str, Any]]:
   """Run 32-lane SMEM bank-conflict and alignment simulation on a PTX module."""
-  binary = _binary if _binary is not None else find_binary()
+  binary = _binary if _binary is not None else find_binary(build_if_missing=build_if_missing)
   cmd = [str(binary), "--warp-report", "--json"]
   if check_funcs:
     cmd.append("--check-funcs")
@@ -162,12 +164,17 @@ def warp_report(ptx: str, *, check_funcs: bool = False, _binary: pathlib.Path | 
   proc = subprocess.run(cmd, input=ptx, text=True, encoding="utf-8", capture_output=True)
   if proc.returncode != 0:
     raise RuntimeError(f"ptx-vet --warp-report failed (exit {proc.returncode}): {proc.stderr.strip()}")
-  return json.loads(proc.stdout)
+  try:
+    return json.loads(proc.stdout)
+  except json.JSONDecodeError as err:
+    raise RuntimeError(f"ptx-vet --warp-report produced invalid JSON: {err}; stderr={proc.stderr.strip()!r}") from err
 
 
-def diff_layout(orig_ptx: str, edited_ptx: str, *, _binary: pathlib.Path | None = None) -> dict[str, Any]:
+def diff_layout(
+  orig_ptx: str, edited_ptx: str, *, build_if_missing: bool = True, _binary: pathlib.Path | None = None
+) -> dict[str, Any]:
   """Compare 32-lane MMA input and SMEM store layouts between original and edited PTX."""
-  binary = _binary if _binary is not None else find_binary()
+  binary = _binary if _binary is not None else find_binary(build_if_missing=build_if_missing)
   with tempfile.NamedTemporaryFile("w", suffix=".ptx", encoding="utf-8") as tmp:
     tmp.write(edited_ptx)
     tmp.flush()
@@ -180,7 +187,10 @@ def diff_layout(orig_ptx: str, edited_ptx: str, *, _binary: pathlib.Path | None 
     )
   if proc.returncode not in (0, 1):
     raise RuntimeError(f"ptx-vet --diff-layout failed (exit {proc.returncode}): {proc.stderr.strip()}")
-  return json.loads(proc.stdout)
+  try:
+    return json.loads(proc.stdout)
+  except json.JSONDecodeError as err:
+    raise RuntimeError(f"ptx-vet --diff-layout produced invalid JSON: {err}; stderr={proc.stderr.strip()!r}") from err
 
 
 def dump_mgpu_ptx(fn: Callable[..., Any], /, *example_args: Any, **example_kwargs: Any) -> dict[str, str]:

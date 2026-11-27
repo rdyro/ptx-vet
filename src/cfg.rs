@@ -424,6 +424,37 @@ pub(crate) fn has_vec_lane_suffix(name: &str) -> bool {
 /// Flat-bitset CFG liveness analysis estimating peak simultaneous live 32-bit registers.
 /// Uses contiguous `nb * words` bitsets, CSR per-instruction def/use tables, and O(1) incremental
 /// live-slot counting for high CPU throughput on multi-thousand-register kernels.
+/// Shared scoped-register interner used across correctness rules and the 32-lane warp simulator.
+/// Maps every `(use_scope, canonical_reg)` appearing in `kernel` to a dense `0..num_regs` ID
+/// keyed by its resolved `(decl_scope, canonical_reg)`.
+pub fn intern_scoped_regs<'a>(kernel: &'a crate::ir::KernelIr<'a>) -> (FastHashMap<(usize, &'a str), u32>, usize) {
+  let mut decl_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
+  let mut use_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
+  let mut intern = |r: &'a str, sc: usize| {
+    if r == "_" || is_ptx_special_reg(r) {
+      return;
+    }
+    let canon = strip_vec_lane(r);
+    if use_map.contains_key(&(sc, canon)) {
+      return;
+    }
+    let decl_sc = kernel.reg_decls.resolve(&kernel.scope_parents, sc, canon).map_or(0, |(s, _, _)| s);
+    let next = decl_map.len() as u32;
+    let id = *decl_map.entry((decl_sc, canon)).or_insert(next);
+    use_map.insert((sc, canon), id);
+  };
+  for &r in &kernel.entry_defined_regs {
+    intern(r, 0);
+  }
+  for (idx, inst) in kernel.instructions.iter().enumerate() {
+    let sc = kernel.inst_scopes[idx];
+    inst.for_each_dst_reg(|r| intern(r, sc));
+    inst.for_each_src_reg(|r| intern(r, sc));
+  }
+  let n = decl_map.len();
+  (use_map, n)
+}
+
 pub(crate) fn compute_max_live_32bit_regs<'a>(
   instructions: &[Instruction<'a>],
   inst_scopes: &[usize],
@@ -438,15 +469,20 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   }
 
   let mut reg_to_id: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
+  let mut use_cache: FastHashMap<(usize, &'a str), Option<u32>> = FastHashMap::default();
   let mut id_slots: Vec<u32> = Vec::new();
   let mut intern = |r: &'a str, scope_id: usize| -> Option<u32> {
     if is_ptx_special_reg(r) {
       return None;
     }
-    let (decl_scope, slots) = if let Some((sc, s, _)) = reg_decls.resolve(scope_parents, scope_id, r) {
+    let canonical = strip_vec_lane(r);
+    if let Some(&cached) = use_cache.get(&(scope_id, canonical)) {
+      return cached;
+    }
+    let (decl_scope, slots) = if let Some((sc, s, _)) = reg_decls.resolve(scope_parents, scope_id, canonical) {
       (sc, s)
-    } else if r.starts_with('%') {
-      let prefix = strip_vec_lane(r).trim_end_matches(|c: char| c.is_ascii_digit());
+    } else if canonical.starts_with('%') {
+      let prefix = canonical.trim_end_matches(|c: char| c.is_ascii_digit());
       let s = if prefix == "%p" || prefix == "%pred" {
         0
       } else if matches!(prefix, "%rd" | "%fd" | "%ud" | "%sd") {
@@ -456,18 +492,22 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
       };
       (0, s)
     } else {
+      use_cache.insert((scope_id, canonical), None);
       return None;
     };
     if slots == 0 {
+      use_cache.insert((scope_id, canonical), None);
       return None;
     }
-    let canonical = strip_vec_lane(r);
-    if let Some(&id) = reg_to_id.get(&(decl_scope, canonical)) {
-      return Some(id);
-    }
-    let id = id_slots.len() as u32;
-    reg_to_id.insert((decl_scope, canonical), id);
-    id_slots.push(slots);
+    let id = if let Some(&id) = reg_to_id.get(&(decl_scope, canonical)) {
+      id
+    } else {
+      let id = id_slots.len() as u32;
+      reg_to_id.insert((decl_scope, canonical), id);
+      id_slots.push(slots);
+      id
+    };
+    use_cache.insert((scope_id, canonical), Some(id));
     Some(id)
   };
 
@@ -482,17 +522,17 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   use_offs.push(0u32);
   for (idx, inst) in instructions.iter().enumerate() {
     let sc = inst_scopes[idx];
-    for r in inst.dst_regs() {
+    inst.for_each_dst_reg(|r| {
       if let Some(id) = intern(r, sc) {
         def_data.push((id << 1) | u32::from(has_vec_lane_suffix(r)));
       }
-    }
+    });
     def_offs.push(def_data.len() as u32);
-    for r in inst.src_regs() {
+    inst.for_each_src_reg(|r| {
       if let Some(id) = intern(r, sc) {
         use_data.push(id);
       }
-    }
+    });
     use_offs.push(use_data.len() as u32);
   }
 
@@ -539,16 +579,25 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   }
   let mut changed = true;
   let mut iters = 0usize;
+  let mut tmp = vec![0u64; words];
   while changed && iters < max_iters {
     changed = false;
     iters += 1;
     for &bid in &rpo_all {
       let row = bid * words;
-      for w in 0..words {
-        let mut in_w = if bid == 0 { entry_seed[w] } else { 0u64 };
-        for &p in &blocks[bid].preds {
-          in_w |= reach_out[p * words + w];
+      if bid == 0 {
+        tmp.copy_from_slice(&entry_seed);
+      } else {
+        tmp.fill(0);
+      }
+      for &p in &blocks[bid].preds {
+        let prow = p * words;
+        for w in 0..words {
+          tmp[w] |= reach_out[prow + w];
         }
+      }
+      for w in 0..words {
+        let in_w = tmp[w];
         let out_w = in_w | blk_gen_def[row + w];
         if in_w != reach_in[row + w] || out_w != reach_out[row + w] {
           reach_in[row + w] = in_w;
@@ -609,13 +658,16 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     iters += 1;
     for &bid in &postorder {
       let row = bid * words;
-      for w in 0..words {
-        let mut out_w = 0u64;
-        for &s in &blocks[bid].succs {
-          out_w |= live_in[s * words + w];
+      tmp.fill(0);
+      for &s in &blocks[bid].succs {
+        let srow = s * words;
+        for w in 0..words {
+          tmp[w] |= live_in[srow + w];
         }
+      }
+      for w in 0..words {
         let undef_mask = !ever_def[w];
-        out_w &= reach_out[row + w] | undef_mask;
+        let out_w = tmp[w] & (reach_out[row + w] | undef_mask);
         let in_w = (blk_use[row + w] | (out_w & !blk_def[row + w])) & (reach_in[row + w] | undef_mask);
         if out_w != live_out[row + w] || in_w != live_in[row + w] {
           live_out[row + w] = out_w;

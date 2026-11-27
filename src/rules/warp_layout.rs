@@ -28,13 +28,14 @@ impl Rule for SmemBankConflictSimRule {
     // 1. Misaligned matrix or vector SMEM access (always Reject).
     if let Some(bad) = report.accesses.iter().find(|a| a.misaligned_lanes > 0) {
       let align = if bad.is_matrix { 16 } else { bad.bytes_per_lane.min(16) };
+      let inst_str = kernel.instructions[bad.inst_idx].format_short();
       return vec![Finding {
         rule_id: self.id().into(),
         severity: Severity::Reject,
         kernel: kernel.name.to_string(),
         line: bad.line,
         loop_depth: bad.loop_depth,
-        instruction: bad.instruction.clone(),
+        instruction: inst_str,
         count: report.misaligned_ops,
         why_slow: format!(
           "32-lane warp simulation found {}/{} active lanes misaligned for {}-byte alignment on {}; misaligned shared-memory accesses trap or fault at runtime.",
@@ -57,7 +58,7 @@ impl Rule for SmemBankConflictSimRule {
         kernel: kernel.name.to_string(),
         line: worst.line,
         loop_depth: worst.loop_depth,
-        instruction: worst.instruction.clone(),
+        instruction: kernel.instructions[worst.inst_idx].format_short(),
         count: severe.len(),
         why_slow: format!(
           "32-lane warp simulation measured a {}-way SMEM bank conflict inside a loop on {}, serializing shared-memory throughput by {}x.",
@@ -76,7 +77,7 @@ impl Rule for SmemBankConflictSimRule {
         kernel: kernel.name.to_string(),
         line: worst.line,
         loop_depth: worst.loop_depth,
-        instruction: worst.instruction.clone(),
+        instruction: kernel.instructions[worst.inst_idx].format_short(),
         count: moderate.len(),
         why_slow: format!(
           "32-lane warp simulation measured a {}-way SMEM bank conflict inside a loop on {}, reducing shared-memory bandwidth by {}x.",

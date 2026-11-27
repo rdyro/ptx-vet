@@ -155,6 +155,12 @@ fn cli_flags_exit_codes_and_precedence() {
   assert_eq!(rc_dx, 1, "diff mismatch stdout={out_dx}");
   assert!(out_dx.contains("\"matched\":false"));
 
+  // --warp-report on non-PTX input exits 2; mutually exclusive --warp-report + --diff-layout exits 2
+  let (rc_garbage, _, _) = run_cli(&["--warp-report", "-"], Some("// not ptx\n"));
+  assert_eq!(rc_garbage, 2);
+  let (rc_mutex, _, _) = run_cli(&["--warp-report", "--diff-layout", tmp_a.to_str().unwrap(), tmp_a.to_str().unwrap()], None);
+  assert_eq!(rc_mutex, 2);
+
   let _ = std::fs::remove_file(&tmp_a);
   let _ = std::fs::remove_file(&tmp_b);
 }

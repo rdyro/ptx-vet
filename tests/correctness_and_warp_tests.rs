@@ -449,3 +449,159 @@ fn diff_warp_layouts_verifies_smem_to_mma_and_st_shared_vs_stmatrix_epilogue() {
   assert!(!rep_epi_bad.matched);
   assert_eq!(rep_epi_bad.mismatches[0].kind, "smem_store");
 }
+
+#[test]
+fn code_rigor_r1_regressions_32way_warp_spec_mul_hi_m16n16_div_bra_multi_shared() {
+  // 1. 32-way SMEM bank conflict must NOT panic (was OOB on seen_words[16] for >=18-way!).
+  let ptx_32way = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_32way() {
+  .shared .align 128 .b8 buf[8192];
+  .reg .b64 %rd<4>;
+  .reg .b32 %r<8>;
+  .reg .pred %p<2>;
+  cvta.to.shared.u64 %rd0, buf;
+  mov.u32 %r0, %laneid;
+  shl.b32 %r1, %r0, 7;
+  cvt.u64.u32 %rd1, %r1;
+  add.u64 %rd2, %rd0, %rd1;
+  mov.u32 %r4, 0;
+L_loop:
+  ld.shared.b32 %r2, [%rd2];
+  add.u32 %r4, %r4, 1;
+  setp.lt.u32 %p0, %r4, 4;
+  @%p0 bra L_loop;
+  ret;
+}
+"#;
+  let m32 = parse_ptx(ptx_32way).unwrap();
+  let s32 = analyze_warp_smem(&m32.kernels[0], 0);
+  assert_eq!(s32.max_loop_bank_ways, 32);
+  assert!(has_rule(ptx_32way, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 2. Warp-specialized CFG pruning: warp 0 takes producer branch, skipping consumer `warp_id - 1` underflow!
+  let ptx_ws = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_ws() {
+  .shared .align 128 .b8 buf[4096];
+  .reg .b64 %rd<4>;
+  .reg .b32 %r<10>;
+  .reg .pred %p<2>;
+  cvta.to.shared.u64 %rd0, buf;
+  mov.u32 %r0, %tid.x;
+  shr.u32 %r1, %r0, 5;
+  setp.eq.u32 %p0, %r1, 0;
+  @%p0 bra L_prod;
+  sub.u32 %r2, %r1, 1;
+  shl.b32 %r3, %r2, 4;
+  add.u32 %r3, %r3, 4;
+  cvt.u64.u32 %rd1, %r3;
+  add.u64 %rd2, %rd0, %rd1;
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r4,%r5,%r6,%r7}, [%rd2];
+L_prod:
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_ws, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 3. Blackwell ldmatrix.m16n16.x2 (takes 4 regs, not 2) must PASS reg-def-use-safety.
+  let ptx_m16 = r#"
+.version 8.6
+.target sm_100a
+.address_size 64
+.visible .entry k_m16() {
+  .shared .align 128 .b8 buf[2048];
+  .reg .b32 %r<6>;
+  mov.u32 %r4, buf;
+  ldmatrix.sync.aligned.m16n16.x2.trans.shared::cta.b8 {%r0, %r1, %r2, %r3}, [%r4];
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_m16, "reg-def-use-safety", Severity::Reject));
+
+  // 4. Divergent branch around bar.sync (`@%p_div bra L_skip; bar.sync 0; L_skip:`) -> REJECT;
+  //    whereas `if (elect) { tma; } bar.sync 0;` (post-dominates!) -> PASS.
+  let ptx_div_bra = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_div_bra() {
+  .reg .b32 %r<2>;
+  .reg .pred %p<2>;
+  mov.u32 %r0, %laneid;
+  setp.lt.u32 %p0, %r0, 16;
+  @%p0 bra L_skip;
+  bar.sync 0;
+L_skip:
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_div_bra, "divergent-sync-hazard", Severity::Reject));
+
+  let ptx_postdom_bar = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.visible .entry k_postdom_bar() {
+  .reg .b32 %r<2>;
+  .reg .pred %p<2>;
+  elect.sync _|%p0, 0xffffffff;
+  @!%p0 bra L_after;
+  mov.u32 %r0, 1;
+L_after:
+  bar.sync 0;
+  ret;
+}
+"#;
+  assert!(!has_rule(ptx_postdom_bar, "divergent-sync-hazard", Severity::Reject));
+
+  // 5. Multi-var .shared declaration + compound `[a + 4 * 32]` OOB + local-over-global shadowing.
+  let ptx_multi_shared = r#"
+.version 8.5
+.target sm_90
+.address_size 64
+.shared .align 16 .b8 shadowed[64];
+.visible .entry k_ms() {
+  .shared .align 16 .b8 shadowed[4096];
+  .shared .align 16 .b8 a[128], b[256];
+  .reg .b32 %r<4>;
+  ld.shared.b32 %r0, [shadowed+128];
+  ld.shared.b32 %r1, [a+4*32];
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_multi_shared, "smem-static-oob", Severity::Reject));
+  let ptx_multi_ok = ptx_multi_shared.replace("[a+4*32]", "[b+252]");
+  assert!(!has_rule(&ptx_multi_ok, "smem-static-oob", Severity::Reject));
+
+  // 6. TMA ordering catches atom.shared and rejects predicated / global-only fence.proxy.async.
+  let ptx_atom_tma = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry k_atom_tma(.param .u64 desc) {
+  .shared .align 128 .b8 buf[1024];
+  .reg .b64 %rd<2>;
+  .reg .b32 %r<4>;
+  .reg .pred %p<2>;
+  ld.param.u64 %rd0, [desc];
+  mov.u32 %r0, 0;
+  mov.u32 %r2, buf;
+  atom.shared.add.u32 %r1, [buf], 1;
+  fence.proxy.async.global;
+  cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%rd0, {%r0, %r0}], [%r2];
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_atom_tma, "tma-store-ordering-hazard", Severity::Reject));
+
+  // 7. Vacuous diff_warp_layouts (0 mma ops, 0 SMEM store bytes) must NOT silently match!
+  let ptx_empty = ".version 8.5\n.target sm_90\n.address_size 64\n.visible .entry k() { ret; }\n";
+  let vac = diff_warp_layouts(ptx_empty, ptx_empty, 0).unwrap();
+  assert!(!vac.matched);
+  assert_eq!(vac.mismatches[0].kind, "no_comparable_ops");
+}

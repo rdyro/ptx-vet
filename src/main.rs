@@ -365,6 +365,11 @@ fn main() -> ExitCode {
     },
   };
 
+  if diff_layout_path.is_some() && warp_report {
+    eprintln!("error: --diff-layout and --warp-report are mutually exclusive");
+    return ExitCode::from(2);
+  }
+
   if let Some(edited_path) = diff_layout_path {
     let edited_src = match fs::read_to_string(&edited_path) {
       Ok(s) => s,
@@ -396,6 +401,10 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
       }
     };
+    if module.kernels.is_empty() && module.version.is_none() {
+      eprintln!("error: input contains no PTX directives or kernels");
+      return ExitCode::from(2);
+    }
     let reports: Vec<_> = module
       .kernels
       .iter()
