@@ -425,16 +425,23 @@ impl Rule for ManualGmemToSmemRule {
     }
 
     let in_loop_hits: Vec<&Instruction<'_>> = hits.iter().copied().filter(|h| h.loop_depth >= 1).collect();
+    let prologue_hits: Vec<&Instruction<'_>> = hits.iter().copied().filter(|h| h.loop_depth == 0).collect();
     // Allow a single predicated narrow (<=64-bit) GMEM->SMEM broadcast (e.g. tile_id / seqlen)
     // in an outer persistent loop when the kernel already uses TMA or cp.async for tiles.
-    let only_outer_scalar_broadcast = !in_loop_hits.is_empty()
-      && in_loop_hits.len() == 1
+    let only_outer_scalar_broadcast = in_loop_hits.len() == 1
       && (kernel.caps.has_tma || kernel.caps.has_cp_async)
       && in_loop_hits[0].predicate.is_some()
       && in_loop_hits[0].transfer_bits() <= 64
       && is_in_outer_loop_only(kernel, in_loop_hits[0]);
-    if (!in_loop_hits.is_empty() && !only_outer_scalar_broadcast) || hits.len() >= 4 {
-      let first = in_loop_hits.first().copied().unwrap_or(hits[0]);
+    let offenders = if !in_loop_hits.is_empty() && !only_outer_scalar_broadcast {
+      Some(&in_loop_hits)
+    } else if prologue_hits.len() >= 4 {
+      Some(&prologue_hits)
+    } else {
+      None
+    };
+    if let Some(offenders) = offenders {
+      let first = offenders[0];
       let async_hw = if ctx.arch.has_tma() {
         "TMA (cp.async.bulk.tensor) or cp.async.cg.shared.global"
       } else {
@@ -447,7 +454,7 @@ impl Rule for ManualGmemToSmemRule {
         line: first.line,
         loop_depth: first.loop_depth,
         instruction: first.format_short(),
-        count: if in_loop_hits.is_empty() { hits.len() } else { in_loop_hits.len() },
+        count: offenders.len(),
         why_slow: format!(
           "Manual ld.global -> reg -> st.shared staging routes tile bytes through the register file, doubling register pressure and preventing async overlap via {}.",
           async_hw

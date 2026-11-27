@@ -1988,4 +1988,93 @@ $L__k:
 }
 "#;
   assert!(vet_ptx(good_q4_f16, &VetOptions::default()).unwrap().findings.is_empty());
+
+  // 6. Post-quant code-rigor R1 regressions:
+  //    (a) Swizzled xor.b32 + add.f16x2 in a non-quantized mma loop must NOT mask scalar ld.shared.b32.
+  let swizzle_add_f16x2 = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry non_quant_swizzle(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<16>;
+  .reg .f32 %f<8>;
+$L__k:
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r10];
+  xor.b32 %r12, %r11, %r13;
+  ld.shared.b32 %r4, [%r12];
+  ld.shared.b32 %r5, [%r12+4];
+  ld.shared.b32 %r6, [%r12+8];
+  ld.shared.b32 %r7, [%r12+12];
+  ld.shared.b32 %r8, [%r12+16];
+  ld.shared.b32 %r9, [%r12+20];
+  add.f16x2 %r4, %r4, %r5;
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(has_rule(swizzle_add_f16x2, "scalar-smem-for-mma"));
+
+  //    (b) Output-quantizing cvt.rn.satfinite.e4m3x2.f32 must NOT mask scalar ld.shared.b32.
+  let out_quant_cvt = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry out_quant_fp8(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b16 %rs<4>;
+  .reg .b32 %r<16>;
+  .reg .f32 %f<8>;
+$L__k:
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r10];
+  ld.shared.b32 %r4, [%r11];
+  ld.shared.b32 %r5, [%r11+4];
+  ld.shared.b32 %r6, [%r11+8];
+  ld.shared.b32 %r7, [%r11+12];
+  ld.shared.b32 %r8, [%r11+16];
+  ld.shared.b32 %r9, [%r11+20];
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};
+  cvt.rn.satfinite.e4m3x2.f32 %rs0, %f0, %f1;
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(has_rule(out_quant_cvt, "scalar-smem-for-mma"));
+
+  //    (c) ManualGmemToSmemRule exempted outer-loop scalar broadcast must not leak into prologue count/line.
+  let exempt_broadcast_3pro = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry exempt_3pro(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<4>;
+  .reg .b32 %r<12>;
+  .reg .b64 %rd<6>;
+  ld.global.b32 %r0, [%rd0];
+  st.shared.b32 [%r8], %r0;
+  ld.global.b32 %r1, [%rd0+4];
+  st.shared.b32 [%r8+4], %r1;
+  ld.global.b32 %r2, [%rd0+8];
+  st.shared.b32 [%r8+8], %r2;
+$L__outer:
+  ld.global.b32 %r3, [%rd1];
+  @%p0 st.shared.b32 [%r8+12], %r3;
+$L__inner:
+  cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r9], [%rd2, {%r4, %r5}], [%r10];
+  @%p1 bra $L__inner;
+  @%p2 bra $L__outer;
+  ret;
+}
+"#;
+  assert!(!has_rule(exempt_broadcast_3pro, "manual-gmem-to-smem-staging"));
+
+  let exempt_broadcast_4pro = exempt_broadcast_3pro.replace(
+    "st.shared.b32 [%r8+8], %r2;",
+    "st.shared.b32 [%r8+8], %r2;\n  ld.global.b32 %r11, [%rd0+12];\n  st.shared.b32 [%r8+16], %r11;",
+  );
+  let rep_4pro = vet_ptx(&exempt_broadcast_4pro, &VetOptions::default()).unwrap();
+  let mf = rep_4pro.findings.iter().find(|f| f.rule_id == "manual-gmem-to-smem-staging").unwrap();
+  assert_eq!(mf.loop_depth, 0);
+  assert_eq!(mf.count, 4);
 }

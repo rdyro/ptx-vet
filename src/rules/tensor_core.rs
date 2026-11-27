@@ -53,7 +53,9 @@ impl Rule for ScalarSmemForMmaRule {
       let mut lp_mma_sync = 0usize;
       let mut has_subbyte_cvt = false;
       let mut has_bit_unpack = false;
+      let mut has_lop3 = false;
       let mut has_packed_fp16_sub = false;
+      let mut has_packed_fp16_fma = false;
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
@@ -70,27 +72,59 @@ impl Rule for ScalarSmemForMmaRule {
           } else if inst.opcode == "mma" {
             lp_mma_sync += 1;
           } else if inst.opcode == "cvt" {
-            let is_fp_subbyte = inst.modifiers.iter().any(|m| {
-              let l = m.to_ascii_lowercase();
-              l.starts_with("e2m1")
-                || l.starts_with("e4m3")
-                || l.starts_with("e5m2")
-                || l.starts_with("e2m3")
-                || l.starts_with("e3m2")
-            });
-            let is_int_to_fp = ((inst.has_exact_mod("s8") || inst.has_exact_mod("u8"))
-              && (inst.has_exact_mod("f16")
-                || inst.has_exact_mod("bf16")
-                || inst.has_exact_mod("f32")))
-              || ((inst.has_exact_mod("s16") || inst.has_exact_mod("u16"))
-                && (inst.has_exact_mod("f16") || inst.has_exact_mod("bf16")));
-            has_subbyte_cvt |= is_fp_subbyte || is_int_to_fp;
-          } else if matches!(inst.opcode, "and" | "xor" | "shr" | "prmt") {
+            // Check conversion direction (`cvt.<rnd>.<dst>.<src>`): only weight-dequantizing
+            // sub-byte/narrow-int -> FP16/BF16/F32 conversions qualify, never output quantization.
+            let dst = inst.dtype;
+            let src = inst.modifiers.iter().rev().find_map(|m| DataType::parse(m));
+            let is_fp_dst = matches!(
+              dst,
+              Some(DataType::F16 | DataType::F16x2 | DataType::Bf16 | DataType::Bf16x2 | DataType::F32)
+            );
+            let is_fp16_dst =
+              matches!(dst, Some(DataType::F16 | DataType::F16x2 | DataType::Bf16 | DataType::Bf16x2));
+            let is_dequant_src = matches!(
+              src,
+              Some(
+                DataType::E2m1
+                  | DataType::E2m1x2
+                  | DataType::E2m1x4
+                  | DataType::E2m3
+                  | DataType::E2m3x2
+                  | DataType::E2m3x4
+                  | DataType::E3m2
+                  | DataType::E3m2x2
+                  | DataType::E3m2x4
+                  | DataType::E4m3
+                  | DataType::E4m3x2
+                  | DataType::E4m3x4
+                  | DataType::E5m2
+                  | DataType::E5m2x2
+                  | DataType::E5m2x4
+                  | DataType::S2f6x2
+                  | DataType::S8
+                  | DataType::U8
+              )
+            );
+            let is_u16_dequant = is_fp16_dst && matches!(src, Some(DataType::S16 | DataType::U16));
+            has_subbyte_cvt |= (is_fp_dst && is_dequant_src) || is_u16_dequant;
+          } else if inst.opcode == "lop3" {
             has_bit_unpack = true;
-          } else if matches!(inst.opcode, "sub" | "add")
+            has_lop3 = true;
+          } else if inst.opcode == "prmt" {
+            has_bit_unpack = true;
+          } else if matches!(inst.opcode, "xor" | "or")
+            && inst.operands.iter().any(|o| o.as_i64().is_some_and(|v| v >= 0x4000_0000))
+          {
+            // Magic-number packed FP16/BF16 exponent bit-injection (e.g. 0x64086408 / 0x43084308).
+            has_bit_unpack = true;
+          } else if inst.opcode == "sub"
             && matches!(inst.dtype, Some(DataType::F16x2 | DataType::Bf16x2))
           {
             has_packed_fp16_sub = true;
+          } else if inst.opcode == "fma"
+            && matches!(inst.dtype, Some(DataType::F16x2 | DataType::Bf16x2))
+          {
+            has_packed_fp16_fma = true;
           }
         }
       }
@@ -102,7 +136,9 @@ impl Rule for ScalarSmemForMmaRule {
         && lp_mma_sync > 0
         && !kernel.caps.has_wgmma
         && !kernel.caps.has_tcgen05
-        && (has_subbyte_cvt || (has_bit_unpack && has_packed_fp16_sub));
+        && (has_subbyte_cvt
+          || (has_bit_unpack && has_packed_fp16_sub)
+          || (has_lop3 && has_packed_fp16_fma));
 
       if is_quant_mma_dequant {
         if lp_b8.len() >= 4 {
