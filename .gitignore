@@ -5,4 +5,5 @@ __pycache__/
 *.pyo
 .pytest_cache/
 *.ptx.tmp
+*.cubin
 .DS_Store
