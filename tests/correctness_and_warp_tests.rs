@@ -903,3 +903,49 @@ L_skip:
 "#;
   assert!(has_rule(ptx_seg_shfl, "divergent-sync-hazard", Severity::Reject));
 }
+
+#[test]
+fn special_reg_shadowing_and_divergent_branch_shfl_sync_rejected() {
+  // 1. Declaring `.reg .b32 %pm<16>;` shadows PTX special regs %pm0..%pm7 (silently read as 0!) -> REJECT!
+  let ptx_pm_shadow = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_pm() {
+  .reg .b32 %pm<16>;
+  mov.u32 %pm0, 1;
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_pm_shadow, "reg-def-use-safety", Severity::Reject));
+
+  // Renaming `%pm<16>` -> `%pf<16>` passes cleanly!
+  let ptx_pf_ok = ptx_pm_shadow.replace("%pm", "%pf");
+  assert!(!has_rule(&ptx_pf_ok, "reg-def-use-safety", Severity::Reject));
+
+  // 2. Full-mask `shfl.sync` inside a lane-divergent branch (`tid < 8`) -> hardware deadlock -> REJECT!
+  let ptx_div_shfl = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_div_shfl()
+.reqntid 256, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .f32 %f<2>;
+  mov.u32 %r0, %tid.x;
+  setp.lt.u32 %p0, %r0, 8;
+  @!%p0 bra L_after;
+  mov.f32 %f0, 0f3f800000;
+  shfl.sync.bfly.b32 %f1, %f0, 4, 31, -1;
+L_after:
+  ret;
+}
+"#;
+  assert!(has_rule(ptx_div_shfl, "divergent-sync-hazard", Severity::Reject));
+
+  // 3. Same `shfl.sync` under warp-uniform branch (`tid < 32`) -> PASS!
+  let ptx_uni_shfl = ptx_div_shfl.replace("setp.lt.u32 %p0, %r0, 8;", "setp.lt.u32 %p0, %r0, 32;");
+  assert!(!has_rule(&ptx_uni_shfl, "divergent-sync-hazard", Severity::Reject));
+}

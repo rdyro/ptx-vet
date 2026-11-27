@@ -1060,6 +1060,25 @@ impl<'a> RegDeclTable<'a> {
   pub fn is_declared(&self, scope_parents: &[Option<usize>], scope_id: usize, name: &str) -> bool {
     self.resolve(scope_parents, scope_id, name).is_some()
   }
+
+  /// Return the first declared register name (exact or parameterized `%prefix<N>`) that shadows a PTX special register.
+  pub fn first_shadowed_special_reg(&self) -> Option<String> {
+    for &(_, name) in self.exact.keys() {
+      if crate::cfg::is_ptx_special_reg(name) {
+        return Some(name.to_string());
+      }
+    }
+    for (&(_, prefix), &(count, _, _)) in &self.param {
+      // Only parameterized prefixes like `%pm<N>` or `%envreg<N>` can collide with numbered PTX special registers.
+      for idx in 0..count.min(64) {
+        let cand = format!("{prefix}{idx}");
+        if crate::cfg::is_ptx_special_reg(&cand) {
+          return Some(format!("{prefix}<{count}> (shadows {cand})"));
+        }
+      }
+    }
+    None
+  }
 }
 
 /// Pre-interned scoped register index shared across correctness rules and the 32-lane warp simulator.

@@ -19,6 +19,23 @@ impl Rule for RegDefUseSafetyRule {
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
     let has_decls = !kernel.reg_decls.is_empty();
 
+    // 0. Reject user `.reg` declarations that shadow PTX predefined special registers (e.g. `%pm0..%pm7`!).
+    if let Some(shadowed) = kernel.reg_decls.first_shadowed_special_reg() {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line: kernel.line,
+        loop_depth: 0,
+        instruction: format!(".reg {shadowed}"),
+        count: 1,
+        why_slow: format!(
+          "Register declaration '{shadowed}' shadows a PTX predefined special register (e.g. %pm0..%pm7 hardware performance monitors read back as 0!)."
+        ),
+        mgpu_fix: "Rename the user register prefix (e.g. `%pf<N>` instead of `%pm<N>`) so it never collides with PTX special registers.".into(),
+      }];
+    }
+
     // 1. Undeclared register references, vector arity, and operand width mismatches.
     for (idx, inst) in kernel.instructions.iter().enumerate() {
       let sc = kernel.inst_scopes[idx];
@@ -819,8 +836,9 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
       while let Some(c) = stack.pop() {
         for idx in kernel.blocks[c].inst_range.clone() {
           let inst = &kernel.instructions[idx];
-          // Flag full-CTA/full-warp barrier syncs strictly inside a divergent branch region.
-          if is_collective_barrier_sync(inst) {
+          // Flag collective syncs (bar.sync, full-mask shfl.sync, ldmatrix/stmatrix/mma.sync, wgmma)
+          // strictly inside a lane-divergent branch region.
+          if is_collective_sync_inst(inst) {
             return vec![Finding {
               rule_id: rule_id.into(),
               severity: Severity::Reject,
@@ -830,10 +848,10 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
               instruction: inst.format_short(),
               count: 1,
               why_slow: format!(
-                "Collective barrier '{}' executes inside a lane-divergent branch (predicated on '{}'), risking warp/CTA deadlock.",
+                "Collective sync '{}' executes inside a lane-divergent branch (predicated on '{}'), risking warp/CTA deadlock.",
                 inst.raw_opcode, preg
               ),
-              mgpu_fix: "Hoist bar.sync out of the lane-divergent branch so all participating lanes reach the barrier.".into(),
+              mgpu_fix: "Hoist collective .sync ops out of the lane-divergent branch (or branch on a warp-uniform threshold like tid < 32 / use a matching partial membermask).".into(),
             }];
           }
         }
