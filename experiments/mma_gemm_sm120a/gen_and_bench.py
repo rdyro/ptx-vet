@@ -469,6 +469,297 @@ def gen_gemm_ptx(
   return "\n".join(line for line in L if line is not None)
 
 
+def gen_v4_unrolled_dbuf(name: str, *, l2_stripe: int = 8, interleave_cp: bool = True) -> str:
+  """3-stage unrolled K-loop + double-buffered A/B ldmatrix + interleaved cp.async + L2 CTA swizzle."""
+  L = [
+    ".version 8.8",
+    ".target sm_120a",
+    ".address_size 64",
+    "",
+    ".extern .shared .align 128 .b8 smem[];",
+    f".visible .entry {name}(",
+    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_c,",
+    "  .param .u32 p_m, .param .u32 p_n, .param .u32 p_k",
+    ")",
+    ".reqntid 256, 1, 1",
+    "{",
+    "  .reg .pred %p<8>;",
+    "  .reg .b32 %r<96>;",
+    "  .reg .b64 %rd<32>;",
+    "  .reg .f32 %c<64>;",
+    "  .reg .b32 %a<16>;",
+    "  .reg .b32 %b<32>;",
+    "  ld.param.u64 %rd0, [p_a];",
+    "  ld.param.u64 %rd1, [p_b];",
+    "  ld.param.u64 %rd2, [p_c];",
+    "  ld.param.u32 %r0, [p_m];",
+    "  ld.param.u32 %r1, [p_n];",
+    "  ld.param.u32 %r2, [p_k];",
+  ]
+  for i in range(64):
+    L.append(f"  mov.f32 %c{i}, 0f00000000;")
+  L += [
+    "  mov.u32 %r3, %tid.x;",
+    "  shr.u32 %r4, %r3, 5;",
+    "  and.b32 %r5, %r3, 31;",
+    "  shr.u32 %r6, %r4, 1;",
+    "  and.b32 %r7, %r4, 1;",
+  ]
+  if l2_stripe > 1:
+    sh = {4: 2, 8: 3, 16: 4}[l2_stripe]
+    msk = l2_stripe - 1
+    L += [
+      "  mov.u32 %r80, %ctaid.x;",
+      "  mov.u32 %r81, %ctaid.y;",
+      "  mov.u32 %r82, %nctaid.x;",
+      "  mad.lo.u32 %r83, %r81, %r82, %r80;",
+      f"  shl.b32 %r84, %r82, {sh};",
+      "  div.u32 %r85, %r83, %r84;",
+      "  rem.u32 %r86, %r83, %r84;",
+      f"  shr.u32 %r9, %r86, {sh};",
+      f"  and.b32 %r87, %r86, {msk};",
+      f"  shl.b32 %r88, %r85, {sh};",
+      "  add.u32 %r8, %r88, %r87;",
+    ]
+  else:
+    L += ["  mov.u32 %r8, %ctaid.y;", "  mov.u32 %r9, %ctaid.x;"]
+  L += [
+    "  shl.b32 %r10, %r2, 1;",
+    "  cvt.u64.u32 %rd3, %r10;",
+    "  shl.b32 %r11, %r1, 1;",
+    "  cvt.u64.u32 %rd4, %r11;",
+    "  shr.u32 %r12, %r3, 3;",
+    "  and.b32 %r13, %r3, 7;",
+    "  shl.b32 %r14, %r13, 4;",
+    "  shl.b32 %r15, %r8, 7;",
+    "  add.u32 %r15, %r15, %r12;",
+    "  mul.wide.u32 %rd5, %r15, %r10;",
+    "  add.u64 %rd5, %rd0, %rd5;",
+    "  cvt.u64.u32 %rd6, %r14;",
+    "  add.u64 %rd10, %rd5, %rd6;",
+    "  shl.b64 %rd7, %rd3, 5;",
+    "  add.u64 %rd11, %rd10, %rd7;",
+    "  add.u64 %rd12, %rd11, %rd7;",
+    "  add.u64 %rd13, %rd12, %rd7;",
+    "  shl.b32 %r16, %r9, 7;",
+    "  add.u32 %r16, %r16, %r12;",
+    "  mul.wide.u32 %rd8, %r16, %r10;",
+    "  add.u64 %rd8, %rd1, %rd8;",
+    "  add.u64 %rd14, %rd8, %rd6;",
+    "  add.u64 %rd15, %rd14, %rd7;",
+    "  add.u64 %rd16, %rd15, %rd7;",
+    "  add.u64 %rd17, %rd16, %rd7;",
+    "  mov.u32 %r20, smem;",
+    "  and.b32 %r21, %r12, 7;",
+    "  xor.b32 %r22, %r13, %r21;",
+    "  shl.b32 %r22, %r22, 4;",
+    "  shl.b32 %r23, %r12, 7;",
+    "  add.u32 %r23, %r23, %r22;",
+    "  add.u32 %r24, %r20, %r23;",
+    "  add.u32 %r25, %r24, 16384;",
+    "  shl.b32 %r26, %r6, 5;",
+    "  and.b32 %r27, %r5, 15;",
+    "  add.u32 %r26, %r26, %r27;",
+    "  shr.u32 %r28, %r5, 4;",
+    "  shl.b32 %r29, %r26, 7;",
+    "  add.u32 %r29, %r20, %r29;",
+    "  and.b32 %r30, %r26, 7;",
+    "  shl.b32 %r31, %r7, 6;",
+    "  and.b32 %r32, %r5, 7;",
+    "  shl.b32 %r33, %r28, 3;",
+    "  add.u32 %r31, %r31, %r32;",
+    "  add.u32 %r31, %r31, %r33;",
+    "  shr.u32 %r34, %r5, 3;",
+    "  and.b32 %r34, %r34, 1;",
+    "  shl.b32 %r35, %r31, 7;",
+    "  add.u32 %r35, %r35, 16384;",
+    "  add.u32 %r35, %r20, %r35;",
+    "  and.b32 %r36, %r31, 7;",
+  ]
+  for ks in range(4):
+    L += [
+      f"  add.u32 %r37, %r28, {ks * 2};",
+      "  xor.b32 %r37, %r37, %r30;",
+      f"  shl.b32 %r{40 + ks}, %r37, 4;",
+      f"  add.u32 %r38, %r34, {ks * 2};",
+      "  xor.b32 %r38, %r38, %r36;",
+      f"  shl.b32 %r{44 + ks}, %r38, 4;",
+    ]
+
+  def emit_cp_full(soff: int) -> list[str]:
+    out = [f"  cp.async.cg.shared.global [%r24+{soff + i * 4096}], [%rd{10 + i}], 16;" for i in range(4)]
+    out += [f"  cp.async.cg.shared.global [%r25+{soff + i * 4096}], [%rd{14 + i}], 16;" for i in range(4)]
+    out.append("  cp.async.commit_group;")
+    out += [f"  add.u64 %rd{10 + i}, %rd{10 + i}, 128;" for i in range(4)]
+    out += [f"  add.u64 %rd{14 + i}, %rd{14 + i}, 128;" for i in range(4)]
+    return out
+
+  def emit_cp_slice(soff: int, ks: int) -> list[str]:
+    out = [
+      f"  cp.async.cg.shared.global [%r24+{soff + ks * 4096}], [%rd{10 + ks}], 16;",
+      f"  cp.async.cg.shared.global [%r25+{soff + ks * 4096}], [%rd{14 + ks}], 16;",
+      f"  add.u64 %rd{10 + ks}, %rd{10 + ks}, 128;",
+      f"  add.u64 %rd{14 + ks}, %rd{14 + ks}, 128;",
+    ]
+    if ks == 3:
+      out.append("  cp.async.commit_group;")
+    return out
+
+  def emit_mma(soff: int, do_cp_stage: int | None = None) -> list[str]:
+    out = [f"  add.u32 %r50, %r29, {soff};", f"  add.u32 %r51, %r35, {soff};"]
+
+    def ld_ks(ks: int, slot: int) -> list[str]:
+      ab, bb = slot * 8, slot * 16
+      o = [
+        f"  add.u32 %r52, %r50, %r{40 + ks};",
+        f"  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {{%a{ab},%a{ab + 1},%a{ab + 2},%a{ab + 3}}}, [%r52];",
+        f"  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {{%a{ab + 4},%a{ab + 5},%a{ab + 6},%a{ab + 7}}}, [%r52+2048];",
+        f"  add.u32 %r53, %r51, %r{44 + ks};",
+      ]
+      for np in range(4):
+        b0 = bb + np * 4
+        o.append(
+          f"  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {{%b{b0},%b{b0 + 1},%b{b0 + 2},%b{b0 + 3}}}, [%r53+{np * 2048}];"
+        )
+      return o
+
+    def mma_ks(slot: int, extra: list[str] | None = None) -> list[str]:
+      ab, bb = slot * 8, slot * 16
+      o: list[str] = []
+      idx = 0
+      for mi in range(2):
+        for ni in range(8):
+          cb = (mi * 8 + ni) * 4
+          a0, b0 = ab + mi * 4, bb + ni * 2
+          o.append(
+            f"  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            f"{{%c{cb},%c{cb + 1},%c{cb + 2},%c{cb + 3}}}, "
+            f"{{%a{a0},%a{a0 + 1},%a{a0 + 2},%a{a0 + 3}}}, "
+            f"{{%b{b0},%b{b0 + 1}}}, "
+            f"{{%c{cb},%c{cb + 1},%c{cb + 2},%c{cb + 3}}};"
+          )
+          if extra and idx < len(extra):
+            o.append(extra[idx])
+          idx += 1
+      if extra and idx < len(extra):
+        o.extend(extra[idx:])
+      return o
+
+    out += ld_ks(0, 0)
+    for ks in range(4):
+      cur, nxt = ks & 1, (ks & 1) ^ 1
+      if ks + 1 < 4:
+        out += ld_ks(ks + 1, nxt)
+      extra = emit_cp_slice(do_cp_stage, ks) if (do_cp_stage is not None and interleave_cp) else None
+      out += mma_ks(cur, extra)
+    if do_cp_stage is not None and not interleave_cp:
+      out += emit_cp_full(do_cp_stage)
+    return out
+
+  L += emit_cp_full(0) + emit_cp_full(32768)
+  L += [
+    "  shr.u32 %r55, %r2, 6;",
+    "  sub.u32 %r55, %r55, 2;",
+    "  mov.u32 %r56, 0;",
+    "L_k_loop:",
+    "  cp.async.wait_group 1;",
+    "  bar.sync 0;",
+    *emit_mma(0, 65536),
+    "  add.u32 %r56, %r56, 1;",
+    "  setp.ge.u32 %p0, %r56, %r55;",
+    "  @%p0 bra L_drain_from_1;",
+    "  cp.async.wait_group 1;",
+    "  bar.sync 0;",
+    *emit_mma(32768, 0),
+    "  add.u32 %r56, %r56, 1;",
+    "  setp.ge.u32 %p0, %r56, %r55;",
+    "  @%p0 bra L_drain_from_2;",
+    "  cp.async.wait_group 1;",
+    "  bar.sync 0;",
+    *emit_mma(65536, 32768),
+    "  add.u32 %r56, %r56, 1;",
+    "  setp.lt.u32 %p0, %r56, %r55;",
+    "  @%p0 bra L_k_loop;",
+    "  cp.async.wait_group 1;",
+    "  bar.sync 0;",
+    *emit_mma(0),
+    "  cp.async.wait_group 0;",
+    "  bar.sync 0;",
+    *emit_mma(32768),
+    "  bra L_epi;",
+    "L_drain_from_1:",
+    "  cp.async.wait_group 1;",
+    "  bar.sync 0;",
+    *emit_mma(32768),
+    "  cp.async.wait_group 0;",
+    "  bar.sync 0;",
+    *emit_mma(65536),
+    "  bra L_epi;",
+    "L_drain_from_2:",
+    "  cp.async.wait_group 1;",
+    "  bar.sync 0;",
+    *emit_mma(65536),
+    "  cp.async.wait_group 0;",
+    "  bar.sync 0;",
+    *emit_mma(0),
+    "L_epi:",
+    "  bar.sync 0;",
+    "  shl.b32 %r60, %r6, 5;",
+    "  and.b32 %r61, %r5, 15;",
+    "  add.u32 %r60, %r60, %r61;",
+    "  and.b32 %r62, %r60, 7;",
+    "  shl.b32 %r63, %r60, 8;",
+    "  add.u32 %r63, %r20, %r63;",
+    "  shl.b32 %r64, %r7, 3;",
+    "  add.u32 %r64, %r64, %r28;",
+  ]
+  for mi in range(2):
+    row_off = mi * 16 * 256
+    for np in range(4):
+      c0, c1 = (mi * 8 + np * 2) * 4, (mi * 8 + np * 2 + 1) * 4
+      L += [
+        f"  cvt.rn.f16x2.f32 %r70, %c{c0 + 1}, %c{c0};",
+        f"  cvt.rn.f16x2.f32 %r71, %c{c0 + 3}, %c{c0 + 2};",
+        f"  cvt.rn.f16x2.f32 %r72, %c{c1 + 1}, %c{c1};",
+        f"  cvt.rn.f16x2.f32 %r73, %c{c1 + 3}, %c{c1 + 2};",
+        f"  add.u32 %r74, %r64, {np * 2};",
+        "  xor.b32 %r74, %r74, %r62;",
+        "  shl.b32 %r74, %r74, 4;",
+        "  add.u32 %r74, %r63, %r74;",
+        f"  stmatrix.sync.aligned.m8n8.x4.shared.b16 [%r74+{row_off}], {{%r70,%r71,%r72,%r73}};",
+      ]
+  L += [
+    "  bar.sync 0;",
+    "  shr.u32 %r60, %r3, 4;",
+    "  and.b32 %r61, %r3, 15;",
+    "  and.b32 %r62, %r60, 7;",
+    "  xor.b32 %r63, %r61, %r62;",
+    "  shl.b32 %r63, %r63, 4;",
+    "  shl.b32 %r64, %r60, 8;",
+    "  add.u32 %r64, %r64, %r63;",
+    "  add.u32 %r64, %r20, %r64;",
+    "  shl.b32 %r65, %r8, 7;",
+    "  add.u32 %r65, %r65, %r60;",
+    "  mul.wide.u32 %rd20, %r65, %r11;",
+    "  add.u64 %rd20, %rd2, %rd20;",
+    "  shl.b32 %r66, %r9, 8;",
+    "  shl.b32 %r67, %r61, 4;",
+    "  add.u32 %r66, %r66, %r67;",
+    "  cvt.u64.u32 %rd21, %r66;",
+    "  add.u64 %rd20, %rd20, %rd21;",
+    "  shl.b64 %rd22, %rd4, 4;",
+  ]
+  for step in range(8):
+    L += [
+      f"  ld.shared.v4.b32 {{%r70,%r71,%r72,%r73}}, [%r64+{step * 4096}];",
+      "  st.global.v4.b32 [%rd20], {%r70,%r71,%r72,%r73};",
+    ]
+    if step < 7:
+      L.append("  add.u64 %rd20, %rd20, %rd22;")
+  L += ["  ret;", "}", ""]
+  return "\n".join(L)
+
+
 def gen_epilogue_diff_pair() -> tuple[str, str]:
   """Generate minimal MMA + epilogue PTX pair (`st.shared.b32` vs `stmatrix.x4`) for `--diff-layout`."""
   common = """\
@@ -654,6 +945,19 @@ def main() -> int:
       f"ptxas={ps['registers']:3d}r spill={ps['spill_stores']}B/{ps['spill_loads']}B occ={ps['occupancy_pct']:3d}% | "
       f"banks={res['warp_max_loop_banks']}-way | {rules}"
     )
+
+  # v4: 3-stage unrolled + double-buffered A/B ldmatrix + interleaved cp.async + 8-row L2 swizzle
+  v4_name = "v4_unrolled_dbuf_l2swiz"
+  v4_path = KERN_DIR / f"{v4_name}.ptx"
+  v4_path.write_text(gen_v4_unrolled_dbuf(v4_name, l2_stripe=8, interleave_cp=True), encoding="utf-8")
+  res4 = compile_and_bench(v4_path, v4_name, 98304, a, b, ref)
+  ps4 = res4["ptxas"]
+  rules4 = ", ".join(f"{sev}:{rid}" for sev, rid in res4["findings"]) or "PASS (0 findings)"
+  print(
+    f"{v4_name:28s} | {res4['ms']:6.3f} ms | {res4['tflops']:5.1f} TFLOP/s | err={res4['max_err']:.4f} | "
+    f"ptxas={ps4['registers']:3d}r spill={ps4['spill_stores']}B/{ps4['spill_loads']}B occ={ps4['occupancy_pct']:3d}% | "
+    f"banks={res4['warp_max_loop_banks']}-way | {rules4}"
+  )
 
   # Run --diff-layout proof on st.shared vs stmatrix epilogue
   st_ptx, stm_ptx = gen_epilogue_diff_pair()
