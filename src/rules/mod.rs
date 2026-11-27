@@ -137,6 +137,7 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
     Box::new(memory::NarrowGmemInLoopRule),
     Box::new(memory::ManualGmemToSmemRule),
     Box::new(memory::CpAsyncL1PollutionRule),
+    Box::new(memory::StreamingGmemL1PolicyRule),
     Box::new(pipeline::UnpipelinedAsyncWaitRule),
     Box::new(pipeline::UnpipelinedTmaLoopRule),
     Box::new(tensor_core::HotLoopLayoutRelayoutRule),
@@ -156,6 +157,7 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
     Box::new(correctness::DivergentSyncHazardRule),
     Box::new(correctness::TmaStoreOrderingHazardRule),
     Box::new(correctness::SmemStaticOobRule),
+    Box::new(correctness::SmemLoopBarrierHazardRule),
     Box::new(warp_layout::SmemBankConflictSimRule),
     // Opt-in Strict rules (enabled via `--profile strict` or `--enable <id>`):
     Box::new(tensor_core::LegacyMmaOnHopperPlusRule),

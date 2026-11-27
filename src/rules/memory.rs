@@ -116,7 +116,12 @@ impl Rule for NarrowSmemStoreRule {
       let thresh = if is_outer { 4 } else { loop_threshold };
       if unpred_narrow.len() >= thresh {
         let first = unpred_narrow[0];
-        if !is_outer {
+        let is_small_reduction_meta = !kernel.caps.has_any_tensor_core()
+          && kernel.shared_bytes > 0
+          && kernel.shared_bytes <= 8192
+          && unpred_narrow.len() <= 2
+          && kernel.instructions.iter().any(|i| i.opcode == "shfl" && i.has_mod("sync"));
+        if !is_outer && !is_small_reduction_meta {
           return vec![Finding {
             rule_id: self.id().into(),
             severity: Severity::Reject,
@@ -260,6 +265,18 @@ impl Rule for NarrowGmemInLoopRule {
       }
       if scalar.len() >= 2 || (scalar.len() == 1 && !kernel.caps.has_tma && !kernel.caps.has_cp_async) {
         let first = scalar[0];
+        let is_small_reduction_meta = !kernel.caps.has_any_tensor_core()
+          && kernel.shared_bytes > 0
+          && kernel.shared_bytes <= 8192
+          && scalar.len() <= 2
+          && scalar.iter().all(|i| i.transfer_bits() == 32)
+          && kernel.instructions.iter().any(|i| i.opcode == "shfl" && i.has_mod("sync"));
+        if is_small_reduction_meta {
+          if best_warn.is_none() {
+            best_warn = Some((first, scalar.len()));
+          }
+          continue;
+        }
         return vec![Finding {
           rule_id: self.id().into(),
           severity: Severity::Reject,
@@ -451,6 +468,13 @@ impl Rule for ManualGmemToSmemRule {
     };
     if let Some(offenders) = offenders {
       let first = offenders[0];
+      let is_small_reduction_meta = !kernel.caps.has_any_tensor_core()
+        && kernel.shared_bytes > 0
+        && kernel.shared_bytes <= 8192
+        && offenders.len() <= 2
+        && offenders.iter().all(|h| h.transfer_bits() <= 32)
+        && kernel.instructions.iter().any(|i| i.opcode == "shfl" && i.has_mod("sync"));
+      let sev = if is_small_reduction_meta { Severity::Warn } else { Severity::Reject };
       let async_hw = if ctx.arch.has_tma() {
         "TMA (cp.async.bulk.tensor) or cp.async.cg.shared.global"
       } else {
@@ -458,7 +482,7 @@ impl Rule for ManualGmemToSmemRule {
       };
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: Severity::Reject,
+        severity: sev,
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,
@@ -699,6 +723,99 @@ impl Rule for MissingTmaOnHopperPlusRule {
         ),
         mgpu_fix: "Stage matrix tiles via plgpu.copy_gmem_to_smem or plgpu.emit_pipeline to offload address generation, bounds checks, and swizzling to hardware TMA.".into(),
       }];
+    }
+    Vec::new()
+  }
+}
+
+/// Warns when wide 256-bit (`.v8`) or dense streaming global loads inside a loop omit L1-bypass/evict hints.
+pub struct StreamingGmemL1PolicyRule;
+
+impl Rule for StreamingGmemL1PolicyRule {
+  fn id(&self) -> &str {
+    "streaming-gmem-l1-policy"
+  }
+  fn summary(&self) -> &str {
+    "Warns when wide 256-bit (.v8) or dense TC streaming ld.global loops lack L1 bypass/evict hints (.L1::no_allocate/.cs/.cg)"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Warn
+  }
+  fn tier(&self) -> RuleTier {
+    RuleTier::Ml
+  }
+  fn min_sm(&self) -> u32 {
+    80
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if !kernel.caps.has_any_tensor_core() && kernel.shared_bytes < 16384 {
+      return Vec::new();
+    }
+    let has_streaming_hint = |i: &Instruction<'_>| {
+      i.has_exact_mod("cs")
+        || i.has_exact_mod("lu")
+        || i.has_exact_mod("cg")
+        || i.has_mod("no_allocate")
+        || i.has_mod("evict_first")
+        || i.has_mod("L1::no_allocate")
+        || i.has_mod("L1::evict_first")
+    };
+
+    for lp in &kernel.loops {
+      if is_mbarrier_spin_loop(kernel, lp) || has_nested_compute_loop(kernel, lp) {
+        continue;
+      }
+      let mut wide_no_hint: Vec<&Instruction<'_>> = Vec::new();
+      let mut v8_no_hint: Vec<&Instruction<'_>> = Vec::new();
+      let mut any_hinted = false;
+      for &bid in &lp.body {
+        if kernel.blocks[bid].loop_depth != lp.depth {
+          continue;
+        }
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if inst.opcode == "ld" && inst.state_space == StateSpace::Global && inst.transfer_bits() >= 128 {
+            if has_streaming_hint(inst) {
+              any_hinted = true;
+            } else {
+              wide_no_hint.push(inst);
+              if inst.transfer_bits() >= 256 {
+                v8_no_hint.push(inst);
+              }
+            }
+          }
+        }
+      }
+      if any_hinted {
+        continue;
+      }
+      let offenders = if !v8_no_hint.is_empty() {
+        Some(&v8_no_hint)
+      } else if kernel.caps.has_any_tensor_core() && wide_no_hint.len() >= 4 {
+        Some(&wide_no_hint)
+      } else {
+        None
+      };
+      if let Some(off) = offenders {
+        let first = off[0];
+        return vec![Finding {
+          rule_id: self.id().into(),
+          severity: Severity::Warn,
+          kernel: kernel.name.to_string(),
+          line: first.line,
+          loop_depth: first.loop_depth,
+          instruction: first.format_short(),
+          count: off.len(),
+          why_slow: format!(
+            "Streaming {}-bit global load inside loop allocates into L1 by default; on large non-reused streams (e.g. long-context KV caches) L1 allocation thrashes cache capacity and costs bandwidth.",
+            first.transfer_bits()
+          ),
+          mgpu_fix: "Add .L1::no_allocate (optionally .L2::256B) or .cs/.cg on streaming global loads (or use cp.async.cg / TMA) when data is not reused in L1.".into(),
+        }];
+      }
     }
     Vec::new()
   }

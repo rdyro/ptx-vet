@@ -468,3 +468,105 @@ L_inner:
   let list = String::from_utf8_lossy(&out.stdout);
   assert!(list.contains("ptxas-physical-spill"), "list: {list}");
 }
+
+#[test]
+fn two_stage_pingpong_cp_async_allowed_while_unpipelined_still_rejected() {
+  // 2-stage double-buffered ping-pong: prologue prefetch + loop(cp.async next -> MMA curr -> wait_group 0 -> bar.sync)
+  let pingpong = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry pingpong_ok(.param .u64 p) .reqntid 128, 1, 1 {
+  .shared .align 128 .b8 smem[32768];
+  .reg .pred %p<2>;
+  .reg .b32 %r<16>;
+  .reg .b64 %rd<4>;
+  .reg .f32 %f<8>;
+  ld.param.u64 %rd0, [p];
+  mov.u32 %r0, smem;
+  mov.u32 %r1, 0;
+  mov.u32 %r2, 16384;
+  cp.async.cg.shared.global [%r0], [%rd0], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 0;
+  bar.sync 0;
+L_k:
+  cp.async.cg.shared.global [%r2], [%rd0+16], 16;
+  cp.async.commit_group;
+  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r4,%r5,%r6,%r7}, [%r0];
+  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f0,%f1,%f2,%f3}, {%r4,%r5,%r6,%r7}, {%r8,%r9}, {%f0,%f1,%f2,%f3};
+  cp.async.wait_group 0;
+  bar.sync 0;
+  add.u32 %r1, %r1, 1;
+  setp.lt.u32 %p0, %r1, 32;
+  @%p0 bra L_k;
+  ret;
+}
+"#;
+  let rep = vet_ptx(pingpong, &VetOptions::default()).unwrap();
+  assert!(
+    !rep.findings.iter().any(|f| f.rule_id == "unpipelined-async-wait"),
+    "2-stage ping-pong must not trigger unpipelined-async-wait: {:?}",
+    rep.findings
+  );
+  assert!(
+    !rep.findings.iter().any(|f| f.rule_id == "smem-loop-barrier-hazard"),
+    "properly synchronized ping-pong must not trigger smem-loop-barrier-hazard: {:?}",
+    rep.findings
+  );
+}
+
+#[test]
+fn catches_cross_iteration_smem_war_hazard_and_streaming_l1_policy() {
+  // Missing tail bar.sync: loop writes SMEM -> bar.sync -> reads SMEM -> jumps directly back to write!
+  let war_bug = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry war_race(.param .u64 p) .reqntid 128, 1, 1 {
+  .shared .align 128 .b8 smem[32768];
+  .reg .pred %p<2>;
+  .reg .b32 %r<16>;
+  .reg .b64 %rd<4>;
+  ld.param.u64 %rd0, [p];
+  mov.u32 %r0, smem;
+  mov.u32 %r1, 0;
+L_k:
+  ld.global.nc.v8.b32 {%r4,%r5,%r6,%r7,%r8,%r9,%r10,%r11}, [%rd0];
+  st.shared.v4.b32 [%r0], {%r4,%r5,%r6,%r7};
+  bar.sync 0;
+  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r12,%r13,%r14,%r15}, [%r0];
+  add.u32 %r1, %r1, 1;
+  setp.lt.u32 %p0, %r1, 32;
+  @%p0 bra L_k;
+  ret;
+}
+"#;
+  let rep = vet_ptx(war_bug, &VetOptions::default()).unwrap();
+  assert!(
+    rep.findings.iter().any(|f| f.rule_id == "smem-loop-barrier-hazard"),
+    "expected smem-loop-barrier-hazard: {:?}",
+    rep.findings
+  );
+  assert!(
+    rep.findings.iter().any(|f| f.rule_id == "streaming-gmem-l1-policy"),
+    "expected streaming-gmem-l1-policy on unhinted v8 load: {:?}",
+    rep.findings
+  );
+
+  // With `.L1::no_allocate` + tail `bar.sync 0`, both findings vanish.
+  let fixed = war_bug
+    .replace("ld.global.nc.v8.b32", "ld.global.nc.L1::no_allocate.v8.b32")
+    .replace("add.u32 %r1, %r1, 1;", "bar.sync 0;\n  add.u32 %r1, %r1, 1;");
+  let rep_ok = vet_ptx(&fixed, &VetOptions::default()).unwrap();
+  assert!(
+    !rep_ok.findings.iter().any(|f| f.rule_id == "smem-loop-barrier-hazard"),
+    "unexpected smem-loop-barrier-hazard after tail bar.sync: {:?}",
+    rep_ok.findings
+  );
+  assert!(
+    !rep_ok.findings.iter().any(|f| f.rule_id == "streaming-gmem-l1-policy"),
+    "unexpected streaming-gmem-l1-policy after L1::no_allocate: {:?}",
+    rep_ok.findings
+  );
+}

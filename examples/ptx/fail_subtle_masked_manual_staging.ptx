@@ -23,11 +23,11 @@ $L__stage:
   selp.b32 %r10, %r6, 0, %p1;
   selp.b32 %r11, %r7, 0, %p1;
   st.shared.v4.b32 [%r1], {%r8, %r9, %r10, %r11};
-  bar.sync 0;
-  ld.shared.v4.b32 {%r12, %r13, %r14, %r15}, [%r1];
-  st.global.v4.b32 [%rd1], {%r12, %r13, %r14, %r15};
   add.s32 %r0, %r0, 1;
   setp.lt.s32 %p2, %r0, 32;
   @%p2 bra $L__stage;
+  bar.sync 0;
+  ld.shared.v4.b32 {%r12, %r13, %r14, %r15}, [%r1];
+  st.global.v4.b32 [%rd1], {%r12, %r13, %r14, %r15};
   ret;
 }

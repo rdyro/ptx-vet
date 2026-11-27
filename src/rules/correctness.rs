@@ -1010,3 +1010,158 @@ impl Rule for SmemStaticOobRule {
     Vec::new()
   }
 }
+
+/// Detects cross-iteration shared-memory WAR hazards across a loop back-edge when a multi-warp CTA
+/// loop synchronizes SMEM with `bar.sync` (no `mbarrier`) and a loop-tail SMEM read can reach a
+/// loop-head SMEM write across the back-edge with zero intervening CTA barrier.
+pub struct SmemLoopBarrierHazardRule;
+
+impl Rule for SmemLoopBarrierHazardRule {
+  fn id(&self) -> &str {
+    "smem-loop-barrier-hazard"
+  }
+  fn summary(&self) -> &str {
+    "Rejects CTA bar.sync loops where a loop-tail SMEM read reaches a loop-head SMEM write across the back-edge without a barrier (WAR race)"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if kernel.directives.threads_per_cta().is_some_and(|t| t <= 32) {
+      return Vec::new();
+    }
+    if kernel.caps.has_tma_gmem_to_smem || kernel.instructions.iter().any(|i| i.opcode == "mbarrier") {
+      return Vec::new();
+    }
+
+    let is_cta_bar = |i: &Instruction<'_>| {
+      matches!(i.opcode, "bar" | "barrier") && i.has_mod("sync") && !i.has_mod("warp")
+    };
+    let is_smem_write = |i: &Instruction<'_>| {
+      (matches!(i.opcode, "st" | "atom" | "red") && i.state_space == StateSpace::Shared)
+        || i.opcode == "stmatrix"
+        || i.is_cp_async()
+    };
+    let is_smem_read = |i: &Instruction<'_>| {
+      (i.opcode == "ld" && i.state_space == StateSpace::Shared) || i.opcode == "ldmatrix"
+    };
+
+    for lp in &kernel.loops {
+      if crate::rules::pipeline::is_mbarrier_spin_loop(kernel, lp)
+        || crate::rules::pipeline::has_nested_compute_loop(kernel, lp)
+      {
+        continue;
+      }
+      let mut has_bar = false;
+      let mut has_write = false;
+      let mut has_read = false;
+      let mut has_multistage_cp_wait = false;
+      for &bid in &lp.body {
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if is_cta_bar(inst) {
+            has_bar = true;
+          }
+          if is_smem_write(inst) {
+            has_write = true;
+          }
+          if is_smem_read(inst) {
+            has_read = true;
+          }
+          if inst.opcode == "cp"
+            && inst.has_mod("async")
+            && inst.has_mod("wait_group")
+            && inst.operands.first().and_then(|o| o.as_i64()).is_some_and(|n| n >= 1)
+          {
+            has_multistage_cp_wait = true;
+          }
+        }
+      }
+      if !has_bar || !has_write || !has_read || has_multistage_cp_wait {
+        continue;
+      }
+
+      // 1. Propagate `read_since_bar` inside `lp` WITHOUT crossing back-edge to `lp.header`,
+      //    so `read_at_header_entry` is true iff some back-edge reaches `lp.header` with an
+      //    unbarriered SMEM read live.
+      let mut out_read: FastHashMap<usize, bool> = FastHashMap::default();
+      for &bid in &lp.body {
+        out_read.insert(bid, false);
+      }
+      let mut changed = true;
+      let mut iters = 0usize;
+      while changed && iters < lp.body.len().saturating_mul(3).max(8) {
+        changed = false;
+        iters += 1;
+        for &bid in &lp.body {
+          let mut live = if bid == lp.header {
+            false
+          } else {
+            kernel.blocks[bid]
+              .preds
+              .iter()
+              .any(|p| lp.body.contains(p) && *out_read.get(p).unwrap_or(&false))
+          };
+          for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+            if is_cta_bar(inst) {
+              live = false;
+            } else if is_smem_read(inst) {
+              live = true;
+            }
+          }
+          if out_read.get(&bid).copied().unwrap_or(false) != live {
+            out_read.insert(bid, live);
+            changed = true;
+          }
+        }
+      }
+
+      let back_edge_has_live_read = kernel.blocks[lp.header]
+        .preds
+        .iter()
+        .any(|p| lp.body.contains(p) && *out_read.get(p).unwrap_or(&false));
+      if !back_edge_has_live_read {
+        continue;
+      }
+
+      // 2. Starting from `lp.header` with live unbarriered read from previous iter, see if any
+      //    SMEM write is reachable BEFORE hitting a CTA `bar.sync`.
+      let mut visited = std::collections::BTreeSet::new();
+      let mut stack = vec![lp.header];
+      visited.insert(lp.header);
+      while let Some(bid) = stack.pop() {
+        let mut hit_bar = false;
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if is_cta_bar(inst) {
+            hit_bar = true;
+            break;
+          }
+          if is_smem_write(inst) {
+            return vec![Finding {
+              rule_id: self.id().into(),
+              severity: Severity::Reject,
+              kernel: kernel.name.to_string(),
+              line: inst.line,
+              loop_depth: lp.depth,
+              instruction: inst.format_short(),
+              count: 1,
+              why_slow: "Loop-tail SMEM read reaches this loop-head SMEM write across the back-edge with zero intervening bar.sync; a fast warp can overwrite SMEM while a slower warp is still reading the previous iteration (WAR race).".into(),
+              mgpu_fix: "Insert `bar.sync 0;` after the loop's SMEM consumers (or move the stage-swap barrier to the loop tail) before overwriting SMEM in the next iteration.".into(),
+            }];
+          }
+        }
+        if !hit_bar {
+          for &s in &kernel.blocks[bid].succs {
+            if s != lp.header && lp.body.contains(&s) && visited.insert(s) {
+              stack.push(s);
+            }
+          }
+        }
+      }
+    }
+    Vec::new()
+  }
+}

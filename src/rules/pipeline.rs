@@ -166,6 +166,11 @@ impl Rule for UnpipelinedAsyncWaitRule {
         match kind {
           WaitKind::CpAsync => {
             if !inner_has_cp_async && has_own_cp_async {
+              let is_wait_zero = inst.has_mod("wait_group")
+                && inst.operands.first().and_then(|o| o.as_i64()) == Some(0);
+              if is_wait_zero && is_two_stage_pingpong_cp_async(kernel, lp, inst) {
+                continue;
+              }
               hits.push((inst, Severity::Reject));
             }
           }
@@ -212,6 +217,84 @@ enum WaitKind {
   CpAsync,
   TmaBulk,
   Wgmma,
+}
+
+/// True when `wait_inst` (`cp.async.wait_group 0`) closes a genuine 2-stage ping-pong loop:
+/// a prologue `cp.async` reaches `lp.header` before entering the loop, and within `lp` there is
+/// substantial compute (MMA or >= 8 FP/ALU ops) separating the loop's `cp.async`/`commit_group`
+/// from `wait_inst`, proving the wait overlaps the previous stage's compute with the next stage's fetch.
+fn is_two_stage_pingpong_cp_async(
+  kernel: &KernelIr<'_>,
+  lp: &NaturalLoop,
+  wait_inst: &Instruction<'_>,
+) -> bool {
+  let pre_blocks = blocks_reaching_header_outside_loop(kernel, &lp.body, lp.header);
+  let has_prologue_cp_async = pre_blocks.iter().any(|&bid| {
+    kernel.instructions[kernel.blocks[bid].inst_range.clone()]
+      .iter()
+      .any(Instruction::is_cp_async)
+  });
+  if !has_prologue_cp_async {
+    return false;
+  }
+
+  let Some(w_idx) = kernel
+    .blocks[wait_inst.block_id]
+    .inst_range
+    .clone()
+    .find(|&idx| std::ptr::eq(&kernel.instructions[idx], wait_inst))
+  else {
+    return false;
+  };
+
+  let mut producer_idxs: Vec<usize> = Vec::new();
+  for &bid in &lp.body {
+    if kernel.blocks[bid].loop_depth != lp.depth {
+      continue;
+    }
+    for idx in kernel.blocks[bid].inst_range.clone() {
+      let i = &kernel.instructions[idx];
+      if i.is_cp_async() || (i.opcode == "cp" && i.has_mod("async") && i.has_mod("commit_group")) {
+        producer_idxs.push(idx);
+      }
+    }
+  }
+  if producer_idxs.is_empty() {
+    return false;
+  }
+
+  // Check if any loop cp.async / commit_group reaches `w_idx` within the same iteration across
+  // intervening MMA or >= 8 FP compute instructions (not an immediate commit->wait drain).
+  for prod_idx in producer_idxs {
+    let ranges = intervening_path_ranges(kernel, &lp.body, lp.header, prod_idx, w_idx);
+    if ranges.is_empty() {
+      continue;
+    }
+    let mut has_mma = false;
+    let mut fp_ops = 0usize;
+    let mut saw_later_commit = false;
+    for &(start, end) in &ranges {
+      for k in start..end {
+        let i = &kernel.instructions[k];
+        if i.is_cp_async() || (i.opcode == "cp" && i.has_mod("async") && i.has_mod("commit_group")) {
+          saw_later_commit = true;
+          has_mma = false;
+          fp_ops = 0;
+        } else if matches!(i.opcode, "mma" | "wgmma" | "tcgen05" | "tcgen06") {
+          has_mma = true;
+        } else if matches!(i.opcode, "fma" | "mad" | "mul" | "add" | "ex2" | "sin" | "cos")
+          && i.dtype.is_some_and(crate::ir::DataType::is_float)
+        {
+          fp_ops += 1;
+        }
+      }
+    }
+    if has_mma || fp_ops >= 8 {
+      let _ = saw_later_commit;
+      return true;
+    }
+  }
+  false
 }
 
 pub struct UnpipelinedTmaLoopRule;
