@@ -1867,3 +1867,125 @@ $L__wait:
 "#;
   assert!(!has_rule(mov_overwrite_bar, "unpipelined-tma-loop"));
 }
+
+#[test]
+fn quantized_mma_dequant_distinguishes_packed_loads_from_scalar_b8() {
+  // 1. Sub-byte FP4 dequantizing mma.sync loop with ldmatrix for A and vectorized ld.shared.v2.b8 / b32
+  //    for packed B weights must pass cleanly.
+  let good_fp4 = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry good_fp4_mma(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b16 %rs<16>;
+  .reg .b32 %r<16>;
+  .reg .f32 %f<8>;
+$L__k:
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r10];
+  ld.shared.v2.b8 {%rs0, %rs1}, [%r11];
+  ld.shared.v2.b8 {%rs2, %rs3}, [%r11+64];
+  ld.shared.v2.b8 {%rs4, %rs5}, [%r11+128];
+  ld.shared.v2.b8 {%rs6, %rs7}, [%r11+192];
+  ld.shared.v2.b8 {%rs8, %rs9}, [%r11+256];
+  ld.shared.v2.b8 {%rs10, %rs11}, [%r11+320];
+  ld.shared.b32 %r4, [%r12];
+  cvt.rn.f16x2.e2m1x2 %r5, %rs0;
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(
+    vet_ptx(good_fp4, &VetOptions::default()).unwrap().findings.is_empty(),
+    "vectorized packed FP4 dequant loads must pass cleanly"
+  );
+
+  // 2. Same FP4 dequant loop using scalar 1-byte ld.shared.b8 must still hard-reject.
+  let bad_b8 = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry bad_fp4_b8(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b16 %rs<8>;
+  .reg .b32 %r<16>;
+  .reg .f32 %f<8>;
+$L__k:
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r10];
+  ld.shared.b8 %rs0, [%r11];
+  ld.shared.b8 %rs1, [%r11+4];
+  ld.shared.b8 %rs2, [%r11+8];
+  ld.shared.b8 %rs3, [%r11+12];
+  cvt.rn.f16x2.e2m1x2 %r4, %rs0;
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  let rep_b8 = vet_ptx(bad_b8, &VetOptions::default()).unwrap();
+  assert!(rep_b8.findings.iter().any(|f| f.rule_id == "scalar-smem-for-mma" && f.severity == Severity::Reject));
+
+  // 3. High-ratio scalar ld.shared.b16 (>2x mma count and >=16) in a dequant loop emits Warn.
+  let mut high_b16 = String::from(
+    ".version 8.7\n.target sm_120a\n.address_size 64\n.visible .entry warn_b16(.param .u64 p) .maxntid 128, 1, 1 {\n  .reg .pred %p<2>;\n  .reg .b16 %rs<20>;\n  .reg .b32 %r<16>;\n  .reg .f32 %f<8>;\n$L__k:\n  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r10];\n",
+  );
+  for i in 0..16 {
+    high_b16.push_str(&format!("  ld.shared.b16 %rs{i}, [%r11+{}];\n", i * 8));
+  }
+  high_b16.push_str(
+    "  cvt.rn.f16x2.e4m3x2 %r4, %rs0;\n  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};\n  @%p1 bra $L__k;\n  ret;\n}\n",
+  );
+  let rep_b16 = vet_ptx(&high_b16, &VetOptions::default()).unwrap();
+  assert!(rep_b16.findings.iter().any(|f| f.rule_id == "scalar-smem-for-mma" && f.severity == Severity::Warn));
+
+  // 4. Non-dequantizing mma.sync loop with >=6 scalar ld.shared.b32 still hard-rejects.
+  let non_dequant_b32 = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry bad_plain_b32(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<16>;
+  .reg .f32 %f<8>;
+$L__k:
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r10];
+  ld.shared.b32 %r4, [%r11];
+  ld.shared.b32 %r5, [%r11+4];
+  ld.shared.b32 %r6, [%r11+8];
+  ld.shared.b32 %r7, [%r11+12];
+  ld.shared.b32 %r8, [%r11+16];
+  ld.shared.b32 %r9, [%r11+20];
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(has_rule(non_dequant_b32, "scalar-smem-for-mma"));
+
+  // 5. Int4/q4_0 dequant via ld.shared.v2.b8 + cvt.rn.f16.u16 passes cleanly.
+  let good_q4_f16 = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry good_q4_f16(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b16 %rs<16>;
+  .reg .b32 %r<16>;
+  .reg .f32 %f<8>;
+$L__k:
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%r0, %r1, %r2, %r3}, [%r10];
+  ld.shared.v2.b8 {%rs0, %rs1}, [%r11];
+  ld.shared.v2.b8 {%rs2, %rs3}, [%r11+8];
+  ld.shared.v2.b8 {%rs4, %rs5}, [%r11+16];
+  ld.shared.v2.b8 {%rs6, %rs7}, [%r11+24];
+  ld.shared.v2.b8 {%rs8, %rs9}, [%r11+32];
+  ld.shared.v2.b8 {%rs10, %rs11}, [%r11+40];
+  cvt.rn.f16.u16 %rs12, %rs0;
+  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%f0, %f1, %f2, %f3}, {%r0, %r1, %r2, %r3}, {%r4, %r5}, {%f0, %f1, %f2, %f3};
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(vet_ptx(good_q4_f16, &VetOptions::default()).unwrap().findings.is_empty());
+}

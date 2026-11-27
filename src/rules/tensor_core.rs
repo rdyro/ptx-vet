@@ -39,6 +39,7 @@ impl Rule for ScalarSmemForMmaRule {
       kernel.caps.has_ldmatrix || kernel.caps.has_wgmma || kernel.caps.has_tcgen05 || has_wide_smem_ld;
 
     // Evaluate per-loop so independent loops or persistent outer metadata loads do not sum globally.
+    let mut best_warn: Option<(&Instruction<'_>, usize, String, String)> = None;
     for lp in &kernel.loops {
       if is_mbarrier_spin_loop(kernel, lp) {
         continue;
@@ -47,6 +48,12 @@ impl Rule for ScalarSmemForMmaRule {
         continue;
       }
       let mut lp_narrow: Vec<&Instruction<'_>> = Vec::new();
+      let mut lp_b8: Vec<&Instruction<'_>> = Vec::new();
+      let mut lp_scalar_b16: Vec<&Instruction<'_>> = Vec::new();
+      let mut lp_mma_sync = 0usize;
+      let mut has_subbyte_cvt = false;
+      let mut has_bit_unpack = false;
+      let mut has_packed_fp16_sub = false;
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
@@ -54,9 +61,78 @@ impl Rule for ScalarSmemForMmaRule {
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           if is_narrow_smem_ld(&inst) {
             lp_narrow.push(inst);
+            let bits = inst.transfer_bits();
+            if bits == 8 {
+              lp_b8.push(inst);
+            } else if bits == 16 && inst.vec_width == 1 {
+              lp_scalar_b16.push(inst);
+            }
+          } else if inst.opcode == "mma" {
+            lp_mma_sync += 1;
+          } else if inst.opcode == "cvt" {
+            let is_fp_subbyte = inst.modifiers.iter().any(|m| {
+              let l = m.to_ascii_lowercase();
+              l.starts_with("e2m1")
+                || l.starts_with("e4m3")
+                || l.starts_with("e5m2")
+                || l.starts_with("e2m3")
+                || l.starts_with("e3m2")
+            });
+            let is_int_to_fp = ((inst.has_exact_mod("s8") || inst.has_exact_mod("u8"))
+              && (inst.has_exact_mod("f16")
+                || inst.has_exact_mod("bf16")
+                || inst.has_exact_mod("f32")))
+              || ((inst.has_exact_mod("s16") || inst.has_exact_mod("u16"))
+                && (inst.has_exact_mod("f16") || inst.has_exact_mod("bf16")));
+            has_subbyte_cvt |= is_fp_subbyte || is_int_to_fp;
+          } else if matches!(inst.opcode, "and" | "xor" | "shr" | "prmt") {
+            has_bit_unpack = true;
+          } else if matches!(inst.opcode, "sub" | "add")
+            && matches!(inst.dtype, Some(DataType::F16x2 | DataType::Bf16x2))
+          {
+            has_packed_fp16_sub = true;
           }
         }
       }
+
+      // Warp-level mma.sync kernels on sm_80/89/120 have no SMEM descriptors, so sub-byte/8-bit
+      // dequantizing GEMMs legitimately load packed weights via vectorized v2.b8 / b32 (2-8 weights
+      // per load) and per-group scales via b16, while 1-byte scalar ld.shared.b8 is always slow.
+      let is_quant_mma_dequant = uses_fast_feed
+        && lp_mma_sync > 0
+        && !kernel.caps.has_wgmma
+        && !kernel.caps.has_tcgen05
+        && (has_subbyte_cvt || (has_bit_unpack && has_packed_fp16_sub));
+
+      if is_quant_mma_dequant {
+        if lp_b8.len() >= 4 {
+          let first = lp_b8[0];
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: first.line,
+            loop_depth: first.loop_depth,
+            instruction: first.format_short(),
+            count: lp_b8.len(),
+            why_slow: "Quantized Tensor Core loop issues 8-bit scalar ld.shared.b8 weight loads, wasting 75% of each 32-bit SMEM bank port and multiplying LSU issue count by 2x-4x.".into(),
+            mgpu_fix: "Coalesce packed 4-bit/8-bit SMEM weight reads to >=16-bit/32-bit vector loads (ld.shared.v2.b8 / ld.shared.b32) via lane-aligned column/k-pair layouts or swizzled byte tiles.".into(),
+          }];
+        }
+        if lp_scalar_b16.len() >= 16 && lp_scalar_b16.len() > lp_mma_sync.saturating_mul(2) && best_warn.is_none() {
+          best_warn = Some((
+            lp_scalar_b16[0],
+            lp_scalar_b16.len(),
+            format!(
+              "Quantized Tensor Core loop issues {} scalar 16-bit ld.shared.b16 loads for {} mma.sync ops (>2x ratio), increasing LSU pressure vs vectorized v2.b16/b32 loads.",
+              lp_scalar_b16.len(), lp_mma_sync
+            ),
+            "Vectorize SMEM weight/scale loads to 32-bit (ld.shared.b32 / v2.b16) or widen tile reuse per load.".into(),
+          ));
+        }
+        continue;
+      }
+
       let thresh = if uses_fast_feed { 6 } else { 2 };
       if lp_narrow.len() >= thresh {
         let first = lp_narrow[0];
@@ -79,16 +155,42 @@ impl Rule for ScalarSmemForMmaRule {
 
     let outside_loop: Vec<&Instruction<'_>> =
       kernel.instructions.iter().filter(|i| i.loop_depth == 0 && is_narrow_smem_ld(i)).collect();
-    let outside_hit = if uses_fast_feed {
-      (outside_loop.len() >= 8).then_some(Severity::Warn)
-    } else {
-      (outside_loop.len() >= 4).then_some(Severity::Reject)
-    };
-    if let Some(sev) = outside_hit {
+    if !uses_fast_feed && outside_loop.len() >= 4 {
       let first = outside_loop[0];
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: sev,
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
+        count: outside_loop.len(),
+        why_slow: format!(
+          "Tensor Core kernel issues {} narrow {}-bit ld.shared loads instead of warp-cooperative ldmatrix.sync.aligned, WGMMA SMEM descriptors, or ld.shared.v4.b32.",
+          outside_loop.len(),
+          first.transfer_bits()
+        ),
+        mgpu_fix: "Add plgpu.TilingTransform + plgpu.SwizzleTransform to SMEM operand allocations so Mosaic feeds MMA directly via ldmatrix or swizzled SMEM descriptors.".into(),
+      }];
+    }
+    if let Some((first, count, why_slow, mgpu_fix)) = best_warn {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
+        kernel: kernel.name.to_string(),
+        line: first.line,
+        loop_depth: first.loop_depth,
+        instruction: first.format_short(),
+        count,
+        why_slow,
+        mgpu_fix,
+      }];
+    }
+    if uses_fast_feed && outside_loop.len() >= 8 {
+      let first = outside_loop[0];
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Warn,
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,
