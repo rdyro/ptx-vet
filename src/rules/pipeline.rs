@@ -294,21 +294,9 @@ impl Rule for UnpipelinedTmaLoopRule {
           }
           let w_bar = w.barrier_operand_key();
           let bar_matches = match (tma_bar.as_deref(), w_bar.as_deref()) {
-            (Some(a), Some(b)) if a == b => {
-              // If the same barrier register is explicitly overwritten with a different value between
-              // TMA and try_wait, it refers to a different pipeline slot.
-              let redefined = !tma_bar_regs.is_empty()
-                && intervening_inst_ranges(kernel, tma_idx, w_idx).is_some_and(|ranges| {
-                  ranges.iter().any(|r| {
-                    r.clone().any(|k| {
-                      let mid = &kernel.instructions[k];
-                      mid.opcode != "mov" && mid.dst_regs().iter().any(|d| tma_bar_regs.contains(d))
-                    })
-                  })
-                });
-              !redefined
+            (Some(a), Some(b)) => {
+              barrier_matches_at_wait(kernel, &lp.body, lp.header, tma_idx, w_idx, a, b, &tma_bar_regs)
             }
-            (Some(a), Some(b)) => intervening_mov_alias(kernel, tma_idx, w_idx, a, b),
             _ => true,
           };
           if bar_matches {
@@ -382,52 +370,106 @@ fn has_unawaited_prologue_tma(kernel: &KernelIr<'_>, pre_blocks: &BTreeSet<usize
   false
 }
 
-/// Instruction index ranges strictly between `tma_idx` and `w_idx` when they share a block
-/// or when `w`'s block (e.g. a `$L__wait:` spin-wait label) is entered directly from `tma`'s block.
-fn intervening_inst_ranges(
+/// Instruction index ranges `(start, end)` along a shortest intra-iteration path from `tma_idx` to `w_idx`
+/// inside `loop_body` (handling 0-hop same-block, 1-hop spin-wait, and multi-hop `elect.sync` merge paths).
+fn intervening_path_ranges(
   kernel: &KernelIr<'_>,
+  loop_body: &BTreeSet<usize>,
+  header: usize,
   tma_idx: usize,
   w_idx: usize,
-) -> Option<[std::ops::Range<usize>; 2]> {
+) -> Vec<(usize, usize)> {
   let tb = kernel.instructions[tma_idx].block_id;
   let wb = kernel.instructions[w_idx].block_id;
-  if tb == wb && w_idx > tma_idx {
-    Some([tma_idx + 1..w_idx, 0..0])
-  } else if kernel.blocks[tb].succs.contains(&wb) {
-    Some([tma_idx + 1..kernel.blocks[tb].inst_range.end, kernel.blocks[wb].inst_range.start..w_idx])
-  } else {
-    None
+  if tb == wb {
+    return if w_idx > tma_idx { vec![(tma_idx + 1, w_idx)] } else { Vec::new() };
   }
+  let mut parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+  let mut q = VecDeque::new();
+  q.push_back(tb);
+  while let Some(u) = q.pop_front() {
+    if u == wb {
+      break;
+    }
+    for &s in &kernel.blocks[u].succs {
+      if s != header && loop_body.contains(&s) && s != tb && !parent.contains_key(&s) {
+        parent.insert(s, u);
+        q.push_back(s);
+      }
+    }
+  }
+  if !parent.contains_key(&wb) {
+    return Vec::new();
+  }
+  let mut path = vec![wb];
+  let mut cur = wb;
+  while let Some(&p) = parent.get(&cur) {
+    path.push(p);
+    if p == tb {
+      break;
+    }
+    cur = p;
+  }
+  path.reverse();
+  let mut ranges = Vec::with_capacity(path.len());
+  for (pos, &bid) in path.iter().enumerate() {
+    let r = &kernel.blocks[bid].inst_range;
+    if pos == 0 {
+      ranges.push((tma_idx + 1, r.end));
+    } else if pos + 1 == path.len() {
+      ranges.push((r.start, w_idx));
+    } else {
+      ranges.push((r.start, r.end));
+    }
+  }
+  ranges
 }
 
-/// True if `b` is `[%dst]` where `mov %dst, %src` between `tma_idx` and `w_idx` copies from `a`'s `[%src]`.
-fn intervening_mov_alias(kernel: &KernelIr<'_>, tma_idx: usize, w_idx: usize, a: &str, b: &str) -> bool {
-  let Some(ranges) = intervening_inst_ranges(kernel, tma_idx, w_idx) else {
-    return false;
+/// True if `mbarrier.try_wait` operand `b` still refers to the same barrier value as TMA operand `a`
+/// after propagating `mov` aliases and killing overwritten registers along the intra-iteration path.
+#[allow(clippy::too_many_arguments)]
+fn barrier_matches_at_wait<'a>(
+  kernel: &KernelIr<'a>,
+  loop_body: &BTreeSet<usize>,
+  header: usize,
+  tma_idx: usize,
+  w_idx: usize,
+  a: &'a str,
+  b: &'a str,
+  tma_bar_regs: &[&'a str],
+) -> bool {
+  let ranges = intervening_path_ranges(kernel, loop_body, header, tma_idx, w_idx);
+  let propagate = |mut aliases: BTreeSet<&'a str>| {
+    for &(start, end) in &ranges {
+      for k in start..end {
+        let inst = &kernel.instructions[k];
+        let copied_alias = inst.opcode == "mov"
+          && inst.operands.get(1).is_some_and(|src| src.regs().iter().any(|r| aliases.contains(r)));
+        if copied_alias {
+          aliases.extend(inst.dst_regs());
+        } else if inst.predicate.is_none() {
+          for d in inst.dst_regs() {
+            aliases.remove(d);
+          }
+        }
+      }
+    }
+    aliases
   };
+  if a == b {
+    if tma_bar_regs.is_empty() {
+      return true;
+    }
+    let live = propagate(tma_bar_regs.iter().copied().collect());
+    return tma_bar_regs.iter().all(|r| live.contains(r));
+  }
   let Some(a_reg) = a.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
     return false;
   };
   let Some(b_reg) = b.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
     return false;
   };
-  let mut aliases: BTreeSet<&str> = BTreeSet::new();
-  aliases.insert(a_reg);
-  for range in ranges {
-    for k in range {
-      let inst = &kernel.instructions[k];
-      let copied_alias = inst.opcode == "mov"
-        && inst.operands.get(1).is_some_and(|src| src.regs().iter().any(|r| aliases.contains(r)));
-      if copied_alias {
-        aliases.extend(inst.dst_regs());
-      } else if inst.predicate.is_none() {
-        for d in inst.dst_regs() {
-          aliases.remove(d);
-        }
-      }
-    }
-  }
-  aliases.contains(b_reg)
+  propagate(BTreeSet::from([a_reg])).contains(b_reg)
 }
 
 /// Blocks outside `loop_body` that can reach `header` via predecessors without re-entering `loop_body`.

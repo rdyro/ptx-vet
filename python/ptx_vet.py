@@ -154,19 +154,20 @@ def vet_file(path: str | os.PathLike[str], **kwargs: Any) -> dict[str, Any]:
 
 def dump_mgpu_ptx(fn: Callable[..., Any], /, *example_args: Any, **example_kwargs: Any) -> dict[str, str]:
   """Compile a JAX Mosaic GPU Pallas callable and capture all emitted .ptx files."""
-  import contextlib
-
   import jax
 
-  cache_cm = getattr(jax, "enable_compilation_cache", None)
-  cache_ctx = cache_cm(False) if callable(cache_cm) else contextlib.nullcontext()
-  with _DUMP_LOCK, cache_ctx, tempfile.TemporaryDirectory(prefix="ptx_vet_mgpu_") as tmpdir:
+  with _DUMP_LOCK, tempfile.TemporaryDirectory(prefix="ptx_vet_mgpu_") as tmpdir:
     prev_to, prev_ptx = os.environ.get("MOSAIC_GPU_DUMP_TO"), os.environ.get("MOSAIC_GPU_DUMP_PTX")
+    prev_cache = getattr(jax.config, "jax_enable_compilation_cache", None)
     os.environ["MOSAIC_GPU_DUMP_TO"] = tmpdir
     os.environ["MOSAIC_GPU_DUMP_PTX"] = "1"
+    if prev_cache is not None:
+      jax.config.update("jax_enable_compilation_cache", False)
     try:
       jax.jit(lambda *a, **kw: fn(*a, **kw)).lower(*example_args, **example_kwargs).compile()
     finally:
+      if prev_cache is not None:
+        jax.config.update("jax_enable_compilation_cache", prev_cache)
       if prev_to is None:
         os.environ.pop("MOSAIC_GPU_DUMP_TO", None)
       else:

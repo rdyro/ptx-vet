@@ -1798,4 +1798,72 @@ $L__wait:
 }
 "#;
   assert!(has_rule(orig_inc_alias_wait, "unpipelined-tma-loop"));
+
+  // 7. 2-hop elect.sync merge block (`B_tma -> B_merge -> B_wait`) tracks both mov aliases and redefs,
+  //    and overwriting `[%r7]` via `mov %r7, %r8` (from non-aliased reg) counts as a redefinition.
+  let two_hop_alias = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry elect_2hop_alias(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<4>;
+  .reg .b32 %r<12>;
+  .reg .b64 %rd<4>;
+$L__loop:
+  elect.sync %r1|%p1, -1;
+  @!%p1 bra $L__merge;
+  cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+$L__merge:
+  mov.u32 %r9, %r7;
+$L__wait:
+  mbarrier.try_wait.parity.shared::cta.b64 %p2, [%r9], %r8;
+  @!%p2 bra $L__wait;
+  @%p3 bra $L__loop;
+  ret;
+}
+"#;
+  assert!(has_rule(two_hop_alias, "unpipelined-tma-loop"));
+
+  let two_hop_redef = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry elect_2hop_redef(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<4>;
+  .reg .b32 %r<12>;
+  .reg .b64 %rd<4>;
+$L__loop:
+  elect.sync %r1|%p1, -1;
+  @!%p1 bra $L__merge;
+  cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+$L__merge:
+  add.s32 %r7, %r7, 8;
+$L__wait:
+  mbarrier.try_wait.parity.shared::cta.b64 %p2, [%r7], %r8;
+  @!%p2 bra $L__wait;
+  @%p3 bra $L__loop;
+  ret;
+}
+"#;
+  assert!(!has_rule(two_hop_redef, "unpipelined-tma-loop"));
+
+  let mov_overwrite_bar = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry mov_overwrite_bar(.param .u64 p) .maxntid 128, 1, 1 {
+  .reg .pred %p<3>;
+  .reg .b32 %r<12>;
+  .reg .b64 %rd<4>;
+$L__k:
+  cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%r4], [%rd1, {%r5, %r6}], [%r7];
+  mov.u32 %r7, %r10;
+$L__wait:
+  mbarrier.try_wait.parity.shared::cta.b64 %p0, [%r7], %r8;
+  @!%p0 bra $L__wait;
+  @%p1 bra $L__k;
+  ret;
+}
+"#;
+  assert!(!has_rule(mov_overwrite_bar, "unpipelined-tma-loop"));
 }
