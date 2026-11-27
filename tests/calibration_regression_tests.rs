@@ -850,3 +850,104 @@ $L__inner:
   assert_eq!(mf.loop_depth, 0);
   assert_eq!(mf.count, 4);
 }
+
+#[test]
+fn int4_q4_and_pipelined_drain_regressions() {
+  // 1) Vector literal operand `{0, 0, 0, 0}` on st.shared.v4.u32 must satisfy .v4 arity without undeclared-reg errors.
+  let vec_lit = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry zero_pad(.param .u64 p) .reqntid 128, 1, 1 {
+  .shared .align 16 .b8 smem[256];
+  .reg .u32 %r0;
+  mov.u32 %r0, smem;
+  st.shared.v4.u32 [%r0], {0, 0, 0, 0};
+  ret;
+}
+"#;
+  assert!(!has_rule(vec_lit, "reg-def-use-safety"));
+
+  // Wrong literal vector arity ({0, 0} on .v4) must still be rejected.
+  let bad_vec_lit = vec_lit.replace("{0, 0, 0, 0}", "{0, 0}");
+  assert!(has_rule(&bad_vec_lit, "reg-def-use-safety"));
+
+  // 2) Two-stage software-pipelined loop with `wait_group 1` on steady branch and `wait_group 0` on final drain branch.
+  let drain_branch = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry pipe_drain(.param .u64 p) .reqntid 128, 1, 1 {
+  .shared .align 16 .b8 smem[512];
+  .reg .pred %p_more;
+  .reg .u32 %r<4>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p];
+  mov.u32 %r0, smem;
+  mov.u32 %r1, 0;
+  cp.async.cg.shared.global [%r0], [%rd0], 16;
+  cp.async.commit_group;
+LOOP:
+  setp.lt.u32 %p_more, %r1, 8;
+  @!%p_more bra DRAIN;
+  cp.async.cg.shared.global [%r0+256], [%rd0+16], 16;
+  cp.async.commit_group;
+  cp.async.wait_group 1;
+  bra COMP;
+DRAIN:
+  cp.async.wait_group 0;
+COMP:
+  bar.sync 0;
+  add.u32 %r1, %r1, 1;
+  @%p_more bra LOOP;
+  ret;
+}
+"#;
+  assert!(!has_rule(drain_branch, "unpipelined-async-wait"));
+
+  // Same-block `wait_group 1; wait_group 0;` still drains every iteration and must be rejected.
+  let bad_same_bb = drain_branch.replace("bra COMP;\nDRAIN:\n", "");
+  assert!(has_rule(&bad_same_bb, "unpipelined-async-wait"));
+
+  // 3) Fused INT4 Q4 weight-only GEMV (2x 16B INT4 weight loads = 64 nibbles -> 64 FMAs) must count 4-bit lanes.
+  let mut q4_fmas = String::new();
+  for i in 0..32 {
+    q4_fmas.push_str(&format!("  fma.rn.f32 %f0, %f1, %f2, %f0; // g{i}\n"));
+    q4_fmas.push_str(&format!("  fma.rn.f32 %f3, %f1, %f2, %f3; // u{i}\n"));
+  }
+  let q4_geglu_gemv = format!(
+    r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry q4_geglu_gemv(.param .u64 p) .reqntid 256, 1, 1 {{
+  .shared .align 16 .b8 smem[512];
+  .reg .pred %p0;
+  .reg .b32 %w<8>, %t<4>;
+  .reg .u32 %r<4>;
+  .reg .f32 %f<4>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p];
+  mov.u32 %r0, smem;
+  mov.u32 %r1, 0;
+  mov.f32 %f0, 0f00000000;
+  mov.f32 %f3, 0f00000000;
+  mov.f32 %f1, 0f3f800000;
+  mov.f32 %f2, 0f3f800000;
+LOOP:
+  ld.global.cs.v4.b32 {{%w0, %w1, %w2, %w3}}, [%rd0];
+  ld.global.cs.v4.b32 {{%w4, %w5, %w6, %w7}}, [%rd0+16];
+  ld.shared.v4.b32 {{%t0, %t1, %t2, %t3}}, [%r0];
+  prmt.b32 %t0, %w0, 0, 0x4140;
+  lop3.b32 %t1, %t0, 0x000F000F, 0x43004300, 0xEA;
+  shr.b32 %t2, %t0, 4;
+{q4_fmas}
+  add.u32 %r1, %r1, 1;
+  setp.lt.u32 %p0, %r1, 4;
+  @%p0 bra LOOP;
+  ret;
+}}
+"#
+  );
+  assert!(!has_rule(&q4_geglu_gemv, "f32-fma-loop-missed-tc"));
+}

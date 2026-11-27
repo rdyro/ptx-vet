@@ -511,36 +511,37 @@ pub enum Operand<'a> {
 impl<'a> Operand<'a> {
   #[inline]
   pub fn for_each_reg(&self, mut f: impl FnMut(&'a str)) {
+    let is_reg = |s: &str| s != "_" && !s.as_bytes().first().is_some_and(u8::is_ascii_digit);
     match self {
-      Operand::Reg(r) if *r != "_" => f(r),
+      Operand::Reg(r) if is_reg(r) => f(r),
       Operand::RegPair(a, b) => {
-        if *a != "_" {
+        if is_reg(a) {
           f(a);
         }
-        if *b != "_" {
+        if is_reg(b) {
           f(b);
         }
       }
       Operand::Vec(v) | Operand::ParamList(v) => {
         for &r in v {
-          if r != "_" {
+          if is_reg(r) {
             f(r);
           }
         }
       }
       Operand::VecPair(v, p) => {
         for &r in v {
-          if r != "_" {
+          if is_reg(r) {
             f(r);
           }
         }
-        if *p != "_" {
+        if is_reg(p) {
           f(p);
         }
       }
       Operand::Mem { regs, .. } => {
         for &r in regs {
-          if r != "_" {
+          if is_reg(r) {
             f(r);
           }
         }

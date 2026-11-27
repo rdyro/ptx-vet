@@ -116,6 +116,7 @@ impl Rule for UnpipelinedAsyncWaitRule {
       let mut has_own_tma_store = false;
       let mut has_own_wgmma = false;
       let mut has_softmax_ops = false;
+      let mut pipelined_cp_wait_blocks: Vec<usize> = Vec::new();
       let mut lp_waits: Vec<(&Instruction<'_>, WaitKind)> = Vec::new();
 
       for &bid in &lp.body {
@@ -144,11 +145,18 @@ impl Rule for UnpipelinedAsyncWaitRule {
             && !inst.has_mod("bulk")
             && inst.has_mod("wait_group")
             && inst.operands.first().and_then(|o| o.as_i64()) == Some(0);
+          let is_cp_wait_pipelined = inst.opcode == "cp"
+            && inst.has_mod("async")
+            && !inst.has_mod("bulk")
+            && inst.has_mod("wait_group")
+            && inst.operands.first().and_then(|o| o.as_i64()).is_some_and(|n| n >= 1);
           let is_wgmma_wait_zero = inst.opcode == "wgmma"
             && inst.has_mod("wait_group")
             && inst.operands.first().and_then(|o| o.as_i64()) == Some(0);
 
-          if is_cp_wait_all || is_cp_wait_zero {
+          if is_cp_wait_pipelined {
+            pipelined_cp_wait_blocks.push(inst.block_id);
+          } else if is_cp_wait_all || is_cp_wait_zero {
             lp_waits.push((inst, WaitKind::CpAsync));
           } else if is_cp_bulk_wait_zero {
             lp_waits.push((inst, WaitKind::TmaBulk));
@@ -168,7 +176,10 @@ impl Rule for UnpipelinedAsyncWaitRule {
             if !inner_has_cp_async && has_own_cp_async {
               let is_wait_zero = inst.has_mod("wait_group")
                 && inst.operands.first().and_then(|o| o.as_i64()) == Some(0);
-              if is_wait_zero && is_two_stage_pingpong_cp_async(kernel, lp, inst) {
+              let is_sibling_drain = is_wait_zero
+                && !pipelined_cp_wait_blocks.is_empty()
+                && !pipelined_cp_wait_blocks.contains(&inst.block_id);
+              if is_sibling_drain || (is_wait_zero && is_two_stage_pingpong_cp_async(kernel, lp, inst)) {
                 continue;
               }
               hits.push((inst, Severity::Reject));

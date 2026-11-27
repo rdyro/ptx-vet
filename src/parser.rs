@@ -947,7 +947,7 @@ impl<'a, 't> Parser<'a, 't> {
         while let Some(t) = self.bump() {
           match t.kind {
             TokenKind::RBrace => break,
-            TokenKind::Ident(r) => regs.push(r),
+            TokenKind::Ident(r) | TokenKind::Number(r) => regs.push(r),
             _ => {}
           }
         }

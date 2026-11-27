@@ -368,6 +368,8 @@ impl Rule for F32FmaLoopMissedTcRule {
       let mut loop_insts: Vec<&Instruction<'_>> = Vec::new();
       let mut min_elem_bits = 32u32;
       let mut bit_unpacked_16 = false;
+      let mut has_prmt = false;
+      let mut has_nibble_unpack = false;
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
@@ -404,14 +406,23 @@ impl Rule for F32FmaLoopMissedTcRule {
                 .get(2)
                 .and_then(Operand::as_i64)
                 .is_some_and(|m| m == 0xFFFF_0000 || m == -65536))
-            || inst.opcode == "prmt"
           {
-            // 32-bit bit-unpacked BF16x2 (`shl.b32 ..., 16` / `and.b32 ..., 0xffff0000` / `prmt`)
+            // 32-bit bit-unpacked BF16x2 (`shl.b32 ..., 16` / `and.b32 ..., 0xffff0000`)
             // carries 16-bit elements inside untyped `.b*/.u*/.s*` loads without clamping `.f32` loads.
             bit_unpacked_16 = true;
+          } else if inst.opcode == "prmt" {
+            bit_unpacked_16 = true;
+            has_prmt = true;
+          } else if inst.opcode == "lop3"
+            || (inst.opcode == "shr"
+              && matches!(inst.dtype, Some(DataType::B32 | DataType::U32 | DataType::S32))
+              && inst.operands.get(2).and_then(Operand::as_i64) == Some(4))
+          {
+            has_nibble_unpack = true;
           }
         }
       }
+      let bit_unpacked_4 = has_prmt && has_nibble_unpack;
       if fma_defs.is_empty() {
         continue;
       }
@@ -447,12 +458,17 @@ impl Rule for F32FmaLoopMissedTcRule {
             accum_fmas += weight;
           }
         } else if inst.opcode == "ld" && matches!(inst.state_space, StateSpace::Global | StateSpace::Shared) {
-          let eff_min = if bit_unpacked_16 && !inst.dtype.is_some_and(DataType::is_float) {
+          let eff_min = if bit_unpacked_4
+            && inst.state_space == StateSpace::Global
+            && !inst.dtype.is_some_and(DataType::is_float)
+          {
+            min_elem_bits.min(4)
+          } else if bit_unpacked_16 && !inst.dtype.is_some_and(DataType::is_float) {
             min_elem_bits.min(16)
           } else {
             min_elem_bits
           };
-          let elem_bits = inst.dtype.map_or(eff_min, |d| d.bit_width().clamp(8, eff_min));
+          let elem_bits = inst.dtype.map_or(eff_min, |d| d.bit_width().min(eff_min).max(4));
           load_lanes += inst.transfer_bits().div_ceil(elem_bits) as usize;
         } else if inst.is_tma_gmem_to_smem() || inst.is_cp_async() {
           has_async_load = true;
