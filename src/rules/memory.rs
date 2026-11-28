@@ -723,6 +723,7 @@ impl Rule for SerializingAtomicsRule {
             && !preds.is_empty()
             && preds.iter().all(|&p| {
               lp.body.contains(&p)
+                && kernel.blocks[p].loop_depth == lp.depth
                 && kernel.blocks[p].succs.iter().filter(|s| lp.body.contains(s)).count() >= 2
             }))
       };

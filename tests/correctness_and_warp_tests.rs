@@ -2175,4 +2175,34 @@ L_join:
 }
 "#;
   assert!(has_rule(post_if_join_red, "serializing-atomics-in-loop", Severity::Reject));
+
+  // 10. Unconditional `red.release.gpu.global.add.s32` immediately after an inner `mbarrier.try_wait`
+  //     spin loop executes on ALL threads and MUST Reject (inner loop latch has loop_depth > lp.depth).
+  let post_spin_red = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_spin_red(.param .u64 p_bar, .param .u32 p_n)
+.reqntid 128, 1, 1
+{
+  .shared .align 8 .b64 mbar[1];
+  .reg .pred %p<3>;
+  .reg .u32 %r<6>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p_bar];
+  ld.param.u32 %r0, [p_n];
+  mov.u32 %r1, mbar;
+  mov.u32 %r2, 0;
+L_lp:
+L_spin:
+  mbarrier.try_wait.parity.shared::cta.b64 %p0, [%r1], 0;
+  @!%p0 bra L_spin;
+  red.release.gpu.global.add.s32 [%rd0], 1;
+  add.u32 %r2, %r2, 1;
+  setp.lt.u32 %p1, %r2, %r0;
+  @%p1 bra L_lp;
+  ret;
+}
+"#;
+  assert!(has_rule(post_spin_red, "serializing-atomics-in-loop", Severity::Reject));
 }
