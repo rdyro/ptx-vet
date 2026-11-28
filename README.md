@@ -1,10 +1,10 @@
 # ptx-vet
 
-Zero-dependency static verifier for raw PTX, NVCC PTX, and Mosaic GPU (Pallas) kernels targeting NVIDIA Turing (`sm_75`) through Blackwell (`sm_100a`/`sm_120a`) and Rubin (`sm_130a`). Builds a typed IR (CFG, dominators, natural loops, scoped register liveness) with 37 static rules, 32-lane warp SMEM simulation, symbolic Tensor Core fragment tracking, `cp.async`/barrier stage tracking, and an opt-in `ptxas -v` pass.
+Lightning-fast NVIDIA PTX correctness & performance spot-check for agentic workflows.
+
+Zero-dependency static verifier for raw PTX, NVCC PTX, ThunderKittens, and Mosaic GPU (Pallas) kernels targeting NVIDIA Turing (`sm_75`) through Blackwell (`sm_100a`/`sm_103a`/`sm_120a`) and Rubin (`sm_107a`/`sm_130a`). Builds a typed IR (CFG, dominators, natural loops, scoped register liveness) with 37 static rules, 32-lane warp SMEM simulation, symbolic Tensor Core fragment tracking, `cp.async`/barrier stage tracking, and an opt-in `ptxas -v` pass.
 
 ## Build
-
-`.cargo/config.toml` redirects Cargo artifacts outside Dropbox (override with `CARGO_TARGET_DIR`).
 
 ```bash
 cargo build --release
