@@ -230,4 +230,38 @@ L_h:
   let alloc_f = allocate_registers(func_and_shadow).expect("func + shadow alloc should succeed");
   assert!(alloc_f.output_ptx.contains(".reg .b32 %__r<"), "must avoid colliding with return param %_r0:\n{}", alloc_f.output_ptx);
   assert!(alloc_f.output_ptx.contains("mov.b32 %t.x, 1;"), "kept inner .v2 decl must shadow outer %t:\n{}", alloc_f.output_ptx);
+
+  // 6. Vector operand `{...}` followed by another reg, label named `local:`, and `%`-prefixed `.shared %_r0`!
+  let vec_op_and_lbl = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry vec_op_k(.param .u64 p_in)
+.reqntid 32, 1, 1
+{
+  .shared .b32 %_r0;
+  .reg .u32 %a, %b;
+  .reg .u64 %wide;
+  ld.param.u64 %wide, [p_in];
+  mov.b64 {%a, %b}, %wide;
+  bra local;
+local:
+  add.u32 %a, %a, %b;
+  st.shared.u32 [%_r0], %a;
+  ret;
+}
+"#;
+  let alloc_vec = allocate_registers(vec_op_and_lbl).expect("vec operand + local: label alloc should succeed");
+  assert!(!alloc_vec.output_ptx.contains("%wide"), "operand after vector brace must be rewritten:\n{}", alloc_vec.output_ptx);
+  assert!(!alloc_vec.output_ptx.contains("%a"), "instruction after `local:` label must be rewritten:\n{}", alloc_vec.output_ptx);
+  assert!(alloc_vec.output_ptx.contains(".reg .b32 %__r<"), "must avoid colliding with `.shared .b32 %_r0`:\n{}", alloc_vec.output_ptx);
+  if std::path::Path::new("/usr/local/cuda/bin/ptxas").is_file() {
+    let arch = ptx_vet::ir::Arch::parse("sm_120a").unwrap();
+    ptx_vet::ptxas::run_ptxas_check(&alloc_vec.output_ptx, arch, &[("vec_op_k".into(), 32)])
+      .expect("rewritten vec_op_k with `%`-prefixed .shared symbol must assemble cleanly in ptxas");
+  }
+  let clean_sym = vec_op_and_lbl.replace("%_r0", "sm_out");
+  let alloc_clean = allocate_registers(&clean_sym).expect("alloc should succeed");
+  let vet_clean = vet_ptx(&alloc_clean.output_ptx, &VetOptions::default()).unwrap();
+  assert_eq!(vet_clean.reject_count(), 0, "vet findings: {:?}\n{}", vet_clean.findings, alloc_clean.output_ptx);
 }

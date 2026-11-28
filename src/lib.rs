@@ -261,18 +261,25 @@ pub fn all_rule_metadata(extra: &[CustomRuleSpec]) -> Vec<RuleMeta> {
 }
 
 fn min_ptx_version_for_arch(arch: Arch) -> (u32, u32) {
-  match arch.sm {
+  let base = match arch.sm {
     0..=75 => (6, 3),
     76..=80 => (7, 0),
     81..=86 => (7, 1),
     87 => (7, 4),
-    88..=89 => (7, 8),
+    88 => (9, 0),
+    89 => (7, 8),
     90 => if arch.suffix.is_some() { (8, 0) } else { (7, 8) },
     91..=101 => (8, 6),
-    102..=119 => (8, 8),
+    102..=109 => (8, 8),
+    110..=119 => (9, 0),
     120 => (8, 7),
     121..=129 => (8, 8),
     _ => (9, 0),
+  };
+  if arch.suffix == Some('f') && base < (8, 8) {
+    (8, 8)
+  } else {
+    base
   }
 }
 

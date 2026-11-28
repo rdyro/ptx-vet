@@ -340,7 +340,7 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
           let body_open_after = end;
           i += 1;
           let mut scope_parents: Vec<Option<usize>> = vec![None];
-          let mut scope_stack: Vec<usize> = vec![0];
+          let mut scope_stack: Vec<(usize, bool)> = vec![(0, true)];
           let mut decls = Vec::new();
           let mut kept_names: BTreeSet<String> = BTreeSet::new();
           let mut kept_vregs = 0u32;
@@ -351,25 +351,27 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
           let mut seen_comma_in_stmt = false;
 
           while i < n && brace_depth > 0 {
-            let cur_scope = *scope_stack.last().unwrap_or(&0);
+            let cur_scope = scope_stack.last().map_or(0, |&(sc, _)| sc);
             match toks[i] {
               SpanTok::Punct(b'{', _, _) => {
                 brace_depth += 1;
                 if at_stmt_start {
                   let new_scope = scope_parents.len();
                   scope_parents.push(Some(cur_scope));
-                  scope_stack.push(new_scope);
+                  scope_stack.push((new_scope, true));
                 } else {
-                  scope_stack.push(cur_scope);
+                  scope_stack.push((cur_scope, false));
                 }
                 i += 1;
               }
               SpanTok::Punct(b'}', _, _) => {
                 brace_depth -= 1;
-                scope_stack.pop();
-                at_stmt_start = true;
-                cur_opcode = None;
-                seen_comma_in_stmt = false;
+                let was_scope_brace = scope_stack.pop().is_some_and(|(_, is_sc)| is_sc);
+                if was_scope_brace {
+                  at_stmt_start = true;
+                  cur_opcode = None;
+                  seen_comma_in_stmt = false;
+                }
                 i += 1;
               }
               SpanTok::Punct(b';' | b':', _, _) => {
@@ -412,7 +414,7 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
               SpanTok::Ident(s, _, _, _)
                 if at_stmt_start
                   && matches!(
-                    s.trim_start_matches('.').split('.').next(),
+                    s.strip_prefix('.').and_then(|r| r.split('.').next()),
                     Some("shared" | "local" | "param" | "const" | "global" | "extern" | "visible")
                   ) =>
               {
@@ -450,6 +452,9 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
                   }
                 }
                 if !shadow_names.is_empty() {
+                  for name in &shadow_names {
+                    kept_names.insert(name.clone());
+                  }
                   decls.push(ScannedRegDecl {
                     span_start: 0,
                     span_end: 0,
