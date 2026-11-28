@@ -758,7 +758,28 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
         let mut x = word;
         while x != 0 {
           let id = w * 64 + x.trailing_zeros() as usize;
-          add_edges_from(id, entry_bits, &mut adj);
+          if let Some((_, _, cls_d)) = id_meta[id] {
+            let mut rem = x & (x - 1);
+            while rem != 0 {
+              let other = w * 64 + rem.trailing_zeros() as usize;
+              if id_meta[other].as_ref().is_some_and(|m| m.2 == cls_d) {
+                adj[id].push(other);
+                adj[other].push(id);
+              }
+              rem &= rem - 1;
+            }
+            for (w2, &word2) in entry_bits.iter().enumerate().skip(w + 1) {
+              let mut y = word2;
+              while y != 0 {
+                let other = w2 * 64 + y.trailing_zeros() as usize;
+                if id_meta[other].as_ref().is_some_and(|m| m.2 == cls_d) {
+                  adj[id].push(other);
+                  adj[other].push(id);
+                }
+                y &= y - 1;
+              }
+            }
+          }
           x &= x - 1;
         }
       }
@@ -794,7 +815,11 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
         }
         for &u in &liv.use_data[liv.use_offs[idx] as usize..liv.use_offs[idx + 1] as usize] {
           let u = u as usize;
-          cur[u / 64] |= 1u64 << (u % 64);
+          let (w, bit) = (u / 64, 1u64 << (u % 64));
+          if (cur[w] & bit) == 0 {
+            cur[w] |= bit;
+            add_edges_from(u, &cur, &mut adj);
+          }
         }
       }
     }

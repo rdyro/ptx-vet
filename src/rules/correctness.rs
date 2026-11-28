@@ -287,12 +287,12 @@ fn check_scalar_width(
     if matches!(inst.opcode, "shl" | "shr") && oi == 2 {
       continue;
     }
-    let decl_bits = kernel
-      .scoped_regs
-      .lookup(r, scope_id)
-      .map(|id| kernel.scoped_regs.id_decl_bits[id])
-      .filter(|&b| b > 0)
-      .or_else(|| kernel.reg_decls.resolve(&kernel.scope_parents, scope_id, r).map(|(_, _, b)| b));
+    let decl_bits = if let Some(id) = kernel.scoped_regs.lookup(r, scope_id) {
+      let b = kernel.scoped_regs.id_decl_bits[id];
+      (b > 0).then_some(b)
+    } else {
+      kernel.reg_decls.resolve(&kernel.scope_parents, scope_id, r).map(|(_, _, b)| b)
+    };
     if let Some(decl_bits) = decl_bits {
       if decl_bits < req_bits {
         return Some(Finding {
@@ -1458,6 +1458,38 @@ fn gmem_addr_operand<'a>(inst: &'a Instruction<'a>) -> Option<(&'a Operand<'a>, 
   }
 }
 
+#[inline(always)]
+fn read_planes<const P: usize>(planes: &[u64], words: usize, id: usize) -> u16 {
+  let w = id >> 6;
+  let sh = id & 63;
+  let mut m = 0u16;
+  for p in 0..P {
+    m |= (((planes[p * words + w] >> sh) & 1) as u16) << p;
+  }
+  m
+}
+
+#[inline(always)]
+fn write_planes<const P: usize>(planes: &mut [u64], words: usize, id: usize, val: u16, unpred: bool) {
+  let w = id >> 6;
+  let bit = 1u64 << (id & 63);
+  if unpred {
+    for p in 0..P {
+      if (val & (1u16 << p)) != 0 {
+        planes[p * words + w] |= bit;
+      } else {
+        planes[p * words + w] &= !bit;
+      }
+    }
+  } else {
+    for p in 0..P {
+      if (val & (1u16 << p)) != 0 {
+        planes[p * words + w] |= bit;
+      }
+    }
+  }
+}
+
 /// Rejects kernels that bounds-check a CTA grid axis (`%ctaid.{x,y,z}`) on some global memory ops
 /// (proving non-tile-multiple support) yet leave another global memory op on that same CTA axis
 /// unguarded (no predicate, no dominating branch guard, no `cp.async` src-size, and no index clamp).
@@ -1506,7 +1538,6 @@ impl Rule for UnguardedGmemTailOobRule {
     #[derive(Clone, Copy)]
     enum TailKind {
       Normal,
-      LdNonParam,
       Setp,
       Div,
       Rem,
@@ -1537,50 +1568,10 @@ impl Rule for UnguardedGmemTailOobRule {
         }
       });
       let dst_end = dst_pool.len() as u32;
-      let mut has_dst = dst_end > dst_start;
-      if !has_dst {
-        inst.for_each_dst_reg(|_| has_dst = true);
-      }
 
       let src_start = src_pool.len() as u32;
       let mut const_mask = 0u16;
-      let kind = if dst_end == dst_start {
-        TailKind::Normal
-      } else if inst.opcode == "ld" && inst.state_space != StateSpace::Param {
-        TailKind::LdNonParam
-      } else if inst.opcode == "setp" {
-        let both_regs = matches!(
-          (inst.operands.get(1), inst.operands.get(2)),
-          (Some(Operand::Reg(_)), Some(Operand::Reg(_)))
-        );
-        if !both_regs {
-          if let Some(op3) = inst.operands.get(3) {
-            op3.for_each_reg(|r| {
-              if let Some(id) = lookup(r, sc) {
-                src_pool.push(id as u32);
-              }
-            });
-          }
-        } else {
-          let skip_n = usize::from(has_dst);
-          for op in inst.operands.iter().skip(skip_n) {
-            op.for_each_reg(|r| match r {
-              "%ctaid.x" => const_mask |= 1,
-              "%ctaid.y" => const_mask |= 2,
-              "%ctaid.z" => const_mask |= 4,
-              "%nctaid.x" | "%nctaid.y" | "%nctaid.z" => const_mask |= NCTAID_BIT,
-              "%tid.x" | "%tid.y" | "%tid.z" | "%laneid" => const_mask |= TID_BIT,
-              _ => {
-                if let Some(id) = lookup(r, sc) {
-                  src_pool.push(id as u32);
-                }
-              }
-            });
-          }
-        }
-        TailKind::Setp
-      } else {
-        let skip_n = usize::from(has_dst && inst.opcode != "wgmma");
+      let mut collect_srcs = |skip_n: usize| {
         for op in inst.operands.iter().skip(skip_n) {
           op.for_each_reg(|r| match r {
             "%ctaid.x" => const_mask |= 1,
@@ -1595,6 +1586,28 @@ impl Rule for UnguardedGmemTailOobRule {
             }
           });
         }
+      };
+      let kind = if dst_end == dst_start || (inst.opcode == "ld" && inst.state_space != StateSpace::Param) {
+        TailKind::Normal
+      } else if inst.opcode == "setp" {
+        let both_regs = matches!(
+          (inst.operands.get(1), inst.operands.get(2)),
+          (Some(Operand::Reg(_)), Some(Operand::Reg(_)))
+        );
+        if !both_regs {
+          if let Some(op3) = inst.operands.get(3) {
+            op3.for_each_reg(|r| {
+              if let Some(id) = lookup(r, sc) {
+                src_pool.push(id as u32);
+              }
+            });
+          }
+        } else {
+          collect_srcs(1);
+        }
+        TailKind::Setp
+      } else {
+        collect_srcs(usize::from(inst.opcode != "wgmma"));
         match inst.opcode {
           "div" => TailKind::Div,
           "rem" => TailKind::Rem,
@@ -1619,49 +1632,15 @@ impl Rule for UnguardedGmemTailOobRule {
     let mut reg_out = vec![0u64; nb * stride];
     let mut cur = vec![0u64; stride];
 
-    #[inline(always)]
-    fn read_taint(state: &[u64], words: usize, id: usize) -> u16 {
-      let w = id >> 6;
-      let sh = id & 63;
-      let mut m = 0u16;
-      for p in 0..PLANES {
-        m |= (((state[p * words + w] >> sh) & 1) as u16) << p;
-      }
-      m
-    }
-    #[inline(always)]
-    fn write_taint(state: &mut [u64], words: usize, id: usize, val: u16, unpred: bool) {
-      let w = id >> 6;
-      let bit = 1u64 << (id & 63);
-      if unpred {
-        for p in 0..PLANES {
-          if (val & (1u16 << p)) != 0 {
-            state[p * words + w] |= bit;
-          } else {
-            state[p * words + w] &= !bit;
-          }
-        }
-      } else {
-        for p in 0..PLANES {
-          if (val & (1u16 << p)) != 0 {
-            state[p * words + w] |= bit;
-          }
-        }
-      }
-    }
-
     let step_op = |op: &TailOp, state: &mut [u64]| {
       if op.dst_start == op.dst_end {
         return;
       }
       let mut src_m = op.const_mask;
-      if !matches!(op.kind, TailKind::LdNonParam) {
-        for &sid in &src_pool[op.src_start as usize..op.src_end as usize] {
-          src_m |= read_taint(state, words, sid as usize);
-        }
+      for &sid in &src_pool[op.src_start as usize..op.src_end as usize] {
+        src_m |= read_planes::<PLANES>(state, words, sid as usize);
       }
       match op.kind {
-        TailKind::LdNonParam => src_m = 0,
         TailKind::Setp => src_m &= AXIS_MASK | TID_BIT,
         TailKind::Div => {
           if (src_m & NCTAID_BIT) != 0 && (src_m & 0x03) == 0x03 {
@@ -1687,14 +1666,14 @@ impl Rule for UnguardedGmemTailOobRule {
         }
         TailKind::Selp { pred_id } => {
           if pred_id != u32::MAX {
-            let pm = read_taint(state, words, pred_id as usize) & AXIS_MASK;
+            let pm = read_planes::<PLANES>(state, words, pred_id as usize) & AXIS_MASK;
             src_m |= pm << CLAMP_SHIFT;
           }
         }
         TailKind::Normal => {}
       }
       for &did in &dst_pool[op.dst_start as usize..op.dst_end as usize] {
-        write_taint(state, words, did as usize, src_m, op.unpred);
+        write_planes::<PLANES>(state, words, did as usize, src_m, op.unpred);
       }
     };
 
@@ -1769,7 +1748,7 @@ impl Rule for UnguardedGmemTailOobRule {
       let Some(pid) = lookup(pred.reg, sc) else {
         continue;
       };
-      let g = (read_taint(&reg_out[b * stride..b * stride + stride], words, pid) & AXIS_MASK) as u8;
+      let g = (read_planes::<PLANES>(&reg_out[b * stride..b * stride + stride], words, pid) & AXIS_MASK) as u8;
       if g == 0 {
         continue;
       }
@@ -1836,7 +1815,7 @@ impl Rule for UnguardedGmemTailOobRule {
           let mut am = 0u16;
           addr_op.for_each_reg(|r| {
             if let Some(id) = lookup(r, sc) {
-              am |= read_taint(&cur, words, id);
+              am |= read_planes::<PLANES>(&cur, words, id);
             }
           });
           let addr_axes = (am & AXIS_MASK) as u8;
@@ -1844,14 +1823,14 @@ impl Rule for UnguardedGmemTailOobRule {
             let mut explicit_guard = bg;
             if let Some(pred) = &inst.predicate {
               if let Some(pid) = lookup(pred.reg, sc) {
-                explicit_guard |= (read_taint(&cur, words, pid) & AXIS_MASK) as u8;
+                explicit_guard |= (read_planes::<PLANES>(&cur, words, pid) & AXIS_MASK) as u8;
               }
             }
             if inst.is_cp_async() && inst.operands.len() >= 4 {
               let mut sm = 0u8;
               inst.operands[3].for_each_reg(|r| {
                 if let Some(id) = lookup(r, sc) {
-                  sm |= (read_taint(&cur, words, id) & AXIS_MASK) as u8;
+                  sm |= (read_planes::<PLANES>(&cur, words, id) & AXIS_MASK) as u8;
                 }
               });
               explicit_guard |= sm;
@@ -1966,7 +1945,7 @@ impl Rule for U32GmemOffsetOverflowRule {
     #[derive(Clone, Copy)]
     enum U32OpKind {
       Clear,
-      MulMadLo { is_mad: bool, a_reg: bool, b_reg: bool, imm_ge2: bool },
+      MulMadLo { is_mad: bool, imm_ge2: bool },
       Shl32 { shift_ge1: bool, shift_le8: bool },
       Cvt64,
       MulMadWide { is_mad: bool },
@@ -2005,8 +1984,6 @@ impl Rule for U32GmemOffsetOverflowRule {
       let kind = if dst_start == dst_end {
         U32OpKind::Clear
       } else if matches!(inst.opcode, "mul" | "mad") && inst.has_exact_mod("lo") && bits == 32 {
-        let a_reg = matches!(inst.operands.get(1), Some(Operand::Reg(_)));
-        let b_reg = matches!(inst.operands.get(2), Some(Operand::Reg(_)));
         let imm = inst
           .operands
           .get(2)
@@ -2014,8 +1991,6 @@ impl Rule for U32GmemOffsetOverflowRule {
           .or_else(|| inst.operands.get(1).and_then(Operand::as_i64));
         U32OpKind::MulMadLo {
           is_mad: inst.opcode == "mad",
-          a_reg,
-          b_reg,
           imm_ge2: imm.is_some_and(|c| c.unsigned_abs() >= 2),
         }
       } else if inst.opcode == "shl" && bits == 32 {
@@ -2097,37 +2072,10 @@ impl Rule for U32GmemOffsetOverflowRule {
 
     let words = num_regs.div_ceil(64);
     let stride = PLANES * words;
-    #[inline]
-    fn get_taint(planes: &[u64], words: usize, id: usize) -> u8 {
-      let (w, bit) = (id / 64, 1u64 << (id % 64));
-      let mut m = 0u8;
-      for p in 0..PLANES {
-        if (planes[p * words + w] & bit) != 0 {
-          m |= 1u8 << p;
-        }
-      }
-      m
-    }
-    #[inline]
-    fn set_taint(planes: &mut [u64], words: usize, id: usize, val: u8, unpred: bool) {
-      let (w, bit) = (id / 64, 1u64 << (id % 64));
-      if unpred {
-        for p in 0..PLANES {
-          let cell = &mut planes[p * words + w];
-          if (val & (1u8 << p)) != 0 {
-            *cell |= bit;
-          } else {
-            *cell &= !bit;
-          }
-        }
-      } else {
-        for p in 0..PLANES {
-          if (val & (1u8 << p)) != 0 {
-            planes[p * words + w] |= bit;
-          }
-        }
-      }
-    }
+    let get_taint = |planes: &[u64], id: usize| read_planes::<PLANES>(planes, words, id) as u8;
+    let set_taint = |planes: &mut [u64], id: usize, val: u8, unpred: bool| {
+      write_planes::<PLANES>(planes, words, id, u16::from(val), unpred);
+    };
 
     let step_op = |op: &U32Op, planes: &mut [u64]| {
       if op.dst_start == op.dst_end {
@@ -2136,12 +2084,12 @@ impl Rule for U32GmemOffsetOverflowRule {
       let op_taint = |slot: usize, pl: &[u64]| -> u8 {
         let mut m = if op.op_special_cta[slot] { CTA_SMALL } else { 0 };
         if op.op_reg[slot] != u32::MAX {
-          m |= get_taint(pl, words, op.op_reg[slot] as usize);
+          m |= get_taint(pl, op.op_reg[slot] as usize);
         }
         if op.op_extra_start != op.op_extra_end {
           for &packed in &extra_src_pool[op.op_extra_start as usize..op.op_extra_end as usize] {
             if ((packed >> 30) as usize) == slot {
-              m |= get_taint(pl, words, (packed & 0x3FFF_FFFF) as usize);
+              m |= get_taint(pl, (packed & 0x3FFF_FFFF) as usize);
             }
           }
         }
@@ -2155,7 +2103,7 @@ impl Rule for U32GmemOffsetOverflowRule {
           return true;
         }
         if op.op_reg[slot] != u32::MAX {
-          let t = get_taint(pl, words, op.op_reg[slot] as usize);
+          let t = get_taint(pl, op.op_reg[slot] as usize);
           return (t & CTA_SMALL) != 0 && (t & NON_CTA_SMALL) == 0;
         }
         false
@@ -2167,14 +2115,14 @@ impl Rule for U32GmemOffsetOverflowRule {
       let mut dst_taint = 0u8;
       match op.kind {
         U32OpKind::Clear => {}
-        U32OpKind::MulMadLo { is_mad, a_reg, b_reg, imm_ge2 } => {
+        U32OpKind::MulMadLo { is_mad, imm_ge2 } => {
           let t1 = op_taint(0, planes);
           let t2 = op_taint(1, planes);
           let t3 = if is_mad { op_taint(2, planes) } else { 0 };
           let any_cta_reg = op_reg_is_cta_small(0, planes) || op_reg_is_cta_small(1, planes);
           let both_cta_small =
             any_cta_reg && op_is_cta_small_or_imm(0, planes) && op_is_cta_small_or_imm(1, planes);
-          if a_reg && b_reg && !both_cta_small {
+          if op.op_is_reg[0] && op.op_is_reg[1] && !both_cta_small {
             dst_taint |= MUL32_DYN | ((t1 | t2 | t3) & (MUL32_DYN | MUL32_BYTE));
           } else if both_cta_small && (!is_mad || op_is_cta_small_or_imm(2, planes)) {
             dst_taint |= CTA_SMALL;
@@ -2234,7 +2182,7 @@ impl Rule for U32GmemOffsetOverflowRule {
         dst_taint |= NON_CTA_SMALL;
       }
       for &did in &dst_pool[op.dst_start as usize..op.dst_end as usize] {
-        set_taint(planes, words, did as usize, dst_taint, op.unpred);
+        set_taint(planes, did as usize, dst_taint, op.unpred);
       }
     };
 
@@ -2298,7 +2246,7 @@ impl Rule for U32GmemOffsetOverflowRule {
           let mut am = 0u8;
           addr_op.for_each_reg(|r| {
             if let Some(id) = lookup(r, sc) {
-              am |= get_taint(&cur, words, id);
+              am |= get_taint(&cur, id);
             }
           });
           if (am & WIDE_BYTE) != 0 {
@@ -2573,7 +2521,6 @@ impl Rule for LoopPtrRegClobberRule {
     }
 
     let mut pre_def = vec![0u64; words];
-    let mut in_loop = vec![false; nb];
     let mut blk_to_local = vec![usize::MAX; nb];
     let mut loop_blks: Vec<usize> = Vec::new();
     let mut reach_use: Vec<u64> = Vec::new();
@@ -2584,6 +2531,7 @@ impl Rule for LoopPtrRegClobberRule {
     let mut cur_gen = 0u32;
     let mut pre_stack: Vec<usize> = Vec::new();
     let mut cand_clobbers: Vec<(usize, usize, usize, &str)> = Vec::new();
+    let tail_mask = if num_ptrs.is_multiple_of(64) { !0u64 } else { (1u64 << (num_ptrs % 64)) - 1 };
 
     for lp in &kernel.loops {
       if lp.is_mbarrier_spin {
@@ -2591,187 +2539,168 @@ impl Rule for LoopPtrRegClobberRule {
       }
       loop_blks.clear();
       for &bid in &lp.body {
-        in_loop[bid] = true;
         blk_to_local[bid] = loop_blks.len();
         loop_blks.push(bid);
       }
       let nl = loop_blks.len();
 
-      // Quick pre-check: collect any precomputed candidate clobbers in this loop before walking predecessors.
-      let mut any_cand = false;
-      for &bid in &loop_blks {
-        if blk_cand_offs[bid] < blk_cand_offs[bid + 1] {
-          any_cand = true;
-          break;
+      let found_clobber: Option<(usize, &str)> = 'check_loop: {
+        if !loop_blks.iter().any(|&bid| blk_cand_offs[bid] < blk_cand_offs[bid + 1]) {
+          break 'check_loop None;
         }
-      }
-      if !any_cand {
-        for &bid in &loop_blks {
-          in_loop[bid] = false;
-          blk_to_local[bid] = usize::MAX;
-        }
-        continue;
-      }
 
-      // Walk blocks outside `lp.body` that reach `lp.header` using reusable generation stamp.
-      pre_def.copy_from_slice(&entry_ptr_bits);
-      cur_gen += 1;
-      pre_stack.clear();
-      for &p in &kernel.blocks[lp.header].preds {
-        if !in_loop[p] && pre_seen_gen[p] != cur_gen {
-          pre_seen_gen[p] = cur_gen;
-          pre_stack.push(p);
-        }
-      }
-      while let Some(u) = pre_stack.pop() {
-        let row = u * words;
-        for w in 0..words {
-          pre_def[w] |= blk_def[row + w];
-        }
-        for &p in &kernel.blocks[u].preds {
-          if !in_loop[p] && pre_seen_gen[p] != cur_gen {
+        // Walk blocks outside `lp.body` that reach `lp.header` using reusable generation stamp.
+        pre_def.copy_from_slice(&entry_ptr_bits);
+        cur_gen += 1;
+        pre_stack.clear();
+        for &p in &kernel.blocks[lp.header].preds {
+          if blk_to_local[p] == usize::MAX && pre_seen_gen[p] != cur_gen {
             pre_seen_gen[p] = cur_gen;
             pre_stack.push(p);
           }
         }
-      }
-
-      cand_clobbers.clear();
-      for &bid in &loop_blks {
-        let cs = blk_cand_offs[bid] as usize;
-        let ce = blk_cand_offs[bid + 1] as usize;
-        for &(pid_u32, did_u32, idx, d) in &blk_cand_data[cs..ce] {
-          let pid = pid_u32 as usize;
-          if (pre_def[pid / 64] & (1u64 << (pid % 64))) != 0 {
-            cand_clobbers.push((pid, did_u32 as usize, idx, d));
+        while let Some(u) = pre_stack.pop() {
+          let row = u * words;
+          for w in 0..words {
+            pre_def[w] |= blk_def[row + w];
+          }
+          for &p in &kernel.blocks[u].preds {
+            if blk_to_local[p] == usize::MAX && pre_seen_gen[p] != cur_gen {
+              pre_seen_gen[p] = cur_gen;
+              pre_stack.push(p);
+            }
           }
         }
-      }
-      if cand_clobbers.is_empty() {
-        for &bid in &loop_blks {
-          in_loop[bid] = false;
-          blk_to_local[bid] = usize::MAX;
-        }
-        continue;
-      }
 
-      // Backward bitset pass 1: pointer regs reaching a `Mem.base` use from `b` entry unkilled.
-      reach_use.clear();
-      reach_use.resize(nl * words, 0);
-      for (li, &bid) in loop_blks.iter().enumerate() {
-        let brow = bid * words;
-        reach_use[li * words..(li + 1) * words].copy_from_slice(&blk_use_before_kill[brow..brow + words]);
-      }
-      let mut changed = true;
-      let mut iters = 0usize;
-      while changed && iters < nl.saturating_mul(2).max(16) {
-        changed = false;
-        iters += 1;
-        for (li, &bid) in loop_blks.iter().enumerate().rev() {
-          tmp.fill(0);
-          for &s in &kernel.blocks[bid].succs {
-            if s != lp.header && in_loop[s] {
-              let srow = blk_to_local[s] * words;
-              for w in 0..words {
-                tmp[w] |= reach_use[srow + w];
+        cand_clobbers.clear();
+        for &bid in &loop_blks {
+          let cs = blk_cand_offs[bid] as usize;
+          let ce = blk_cand_offs[bid + 1] as usize;
+          for &(pid_u32, did_u32, idx, d) in &blk_cand_data[cs..ce] {
+            let pid = pid_u32 as usize;
+            if (pre_def[pid / 64] & (1u64 << (pid % 64))) != 0 {
+              cand_clobbers.push((pid, did_u32 as usize, idx, d));
+            }
+          }
+        }
+        if cand_clobbers.is_empty() {
+          break 'check_loop None;
+        }
+
+        // Backward bitset pass 1: pointer regs reaching a `Mem.base` use from `b` entry unkilled.
+        reach_use.clear();
+        reach_use.resize(nl * words, 0);
+        for (li, &bid) in loop_blks.iter().enumerate() {
+          let brow = bid * words;
+          reach_use[li * words..(li + 1) * words].copy_from_slice(&blk_use_before_kill[brow..brow + words]);
+        }
+        let mut changed = true;
+        let mut iters = 0usize;
+        while changed && iters < nl.saturating_mul(2).max(16) {
+          changed = false;
+          iters += 1;
+          for (li, &bid) in loop_blks.iter().enumerate().rev() {
+            tmp.fill(0);
+            for &s in &kernel.blocks[bid].succs {
+              let sl = blk_to_local[s];
+              if s != lp.header && sl != usize::MAX {
+                let srow = sl * words;
+                for w in 0..words {
+                  tmp[w] |= reach_use[srow + w];
+                }
+              }
+            }
+            let brow = bid * words;
+            let lrow = li * words;
+            for w in 0..words {
+              let v = blk_use_before_kill[brow + w] | (tmp[w] & !blk_kill[brow + w]);
+              if v != reach_use[lrow + w] {
+                reach_use[lrow + w] = v;
+                changed = true;
               }
             }
           }
-          let brow = bid * words;
-          let lrow = li * words;
-          for w in 0..words {
-            let v = blk_use_before_kill[brow + w] | (tmp[w] & !blk_kill[brow + w]);
-            if v != reach_use[lrow + w] {
-              reach_use[lrow + w] = v;
-              changed = true;
-            }
-          }
         }
-      }
-      let hdr_row = blk_to_local[lp.header] * words;
-      let any_live_in_cand = cand_clobbers
-        .iter()
-        .any(|&(pid, _, _, _)| (reach_use[hdr_row + pid / 64] & (1u64 << (pid % 64))) != 0);
-      if !any_live_in_cand {
-        for &bid in &loop_blks {
-          in_loop[bid] = false;
-          blk_to_local[bid] = usize::MAX;
+        let hdr_row = blk_to_local[lp.header] * words;
+        if !cand_clobbers
+          .iter()
+          .any(|&(pid, _, _, _)| (reach_use[hdr_row + pid / 64] & (1u64 << (pid % 64))) != 0)
+        {
+          break 'check_loop None;
         }
-        continue;
-      }
 
-      // Backward bitset pass 2: pointer regs reaching `lp.header` backedge unkilled from end/entry of `b`.
-      reach_latch_in.clear();
-      reach_latch_in.resize(nl * words, 0);
-      reach_latch_out.clear();
-      reach_latch_out.resize(nl * words, 0);
-      let tail_mask = if num_ptrs.is_multiple_of(64) { !0u64 } else { (1u64 << (num_ptrs % 64)) - 1 };
-      let mut changed2 = true;
-      let mut iters2 = 0usize;
-      while changed2 && iters2 < nl.saturating_mul(2).max(16) {
-        changed2 = false;
-        iters2 += 1;
-        for (li, &bid) in loop_blks.iter().enumerate().rev() {
-          tmp.fill(0);
-          for &s in &kernel.blocks[bid].succs {
-            if s == lp.header {
-              tmp.fill(!0u64);
-              tmp[words - 1] = tail_mask;
-              break;
-            } else if in_loop[s] {
-              let srow = blk_to_local[s] * words;
-              for w in 0..words {
-                tmp[w] |= reach_latch_in[srow + w];
+        // Backward bitset pass 2: pointer regs reaching `lp.header` backedge unkilled from end/entry of `b`.
+        reach_latch_in.clear();
+        reach_latch_in.resize(nl * words, 0);
+        reach_latch_out.clear();
+        reach_latch_out.resize(nl * words, 0);
+        let mut changed2 = true;
+        let mut iters2 = 0usize;
+        while changed2 && iters2 < nl.saturating_mul(2).max(16) {
+          changed2 = false;
+          iters2 += 1;
+          for (li, &bid) in loop_blks.iter().enumerate().rev() {
+            tmp.fill(0);
+            for &s in &kernel.blocks[bid].succs {
+              if s == lp.header {
+                tmp.fill(!0u64);
+                tmp[words - 1] = tail_mask;
+                break;
+              }
+              let sl = blk_to_local[s];
+              if sl != usize::MAX {
+                let srow = sl * words;
+                for w in 0..words {
+                  tmp[w] |= reach_latch_in[srow + w];
+                }
+              }
+            }
+            let brow = bid * words;
+            let lrow = li * words;
+            for w in 0..words {
+              let out_v = tmp[w];
+              let in_v = out_v & !blk_kill[brow + w];
+              if out_v != reach_latch_out[lrow + w] || in_v != reach_latch_in[lrow + w] {
+                reach_latch_out[lrow + w] = out_v;
+                reach_latch_in[lrow + w] = in_v;
+                changed2 = true;
               }
             }
           }
-          let brow = bid * words;
-          let lrow = li * words;
-          for w in 0..words {
-            let out_v = tmp[w];
-            let in_v = out_v & !blk_kill[brow + w];
-            if out_v != reach_latch_out[lrow + w] || in_v != reach_latch_in[lrow + w] {
-              reach_latch_out[lrow + w] = out_v;
-              reach_latch_in[lrow + w] = in_v;
-              changed2 = true;
-            }
-          }
         }
-      }
 
-      let mut found_clobber: Option<(usize, &str)> = None;
-      for &(pid, reg_id, clobber_idx, reg_name) in &cand_clobbers {
-        let (w, bit) = (pid / 64, 1u64 << (pid % 64));
-        if (reach_use[hdr_row + w] & bit) == 0 {
-          continue;
-        }
-        let cb = kernel.instructions[clobber_idx].block_id;
-        let cb_row = blk_to_local[cb] * words;
-        if (reach_latch_out[cb_row + w] & bit) == 0 {
-          continue;
-        }
-        let killed_in_tail = ((clobber_idx + 1)..kernel.blocks[cb].inst_range.end).any(|idx| {
-          let i = &kernel.instructions[idx];
-          if i.predicate.is_some() {
-            return false;
+        for &(pid, reg_id, clobber_idx, reg_name) in &cand_clobbers {
+          let (w, bit) = (pid / 64, 1u64 << (pid % 64));
+          if (reach_use[hdr_row + w] & bit) == 0 {
+            continue;
           }
-          let sc = kernel.inst_scopes[idx];
-          let mut hit = false;
-          i.for_each_dst_reg(|d| {
-            if lookup(d, sc) == Some(reg_id) {
-              hit = true;
+          let cb = kernel.instructions[clobber_idx].block_id;
+          let cb_row = blk_to_local[cb] * words;
+          if (reach_latch_out[cb_row + w] & bit) == 0 {
+            continue;
+          }
+          let killed_in_tail = ((clobber_idx + 1)..kernel.blocks[cb].inst_range.end).any(|idx| {
+            let i = &kernel.instructions[idx];
+            if i.predicate.is_some() {
+              return false;
             }
+            let sc = kernel.inst_scopes[idx];
+            let mut hit = false;
+            i.for_each_dst_reg(|d| {
+              if lookup(d, sc) == Some(reg_id) {
+                hit = true;
+              }
+            });
+            hit
           });
-          hit
-        });
-        if !killed_in_tail {
-          found_clobber = Some((clobber_idx, reg_name));
-          break;
+          if !killed_in_tail {
+            break 'check_loop Some((clobber_idx, reg_name));
+          }
         }
-      }
+        None
+      };
 
       for &bid in &loop_blks {
-        in_loop[bid] = false;
         blk_to_local[bid] = usize::MAX;
       }
 

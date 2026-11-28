@@ -79,12 +79,82 @@ pub fn vet_ptx(src: &str, opts: &VetOptions) -> Result<VetReport, ParseError> {
   vet_ptx_with_rules(src, opts, &rules)
 }
 
+/// Resolve worker thread budget (`0` = available CPU count, `>= 1` = explicit count).
+pub fn resolve_jobs(jobs: usize) -> usize {
+  if jobs == 0 {
+    std::thread::available_parallelism().map_or(1, usize::from)
+  } else {
+    jobs
+  }
+}
+
+/// Deterministic work-stealing parallel map over a slice using scoped OS threads.
+pub fn parallel_map<T, R, F>(items: &[T], jobs: usize, f: F) -> Vec<R>
+where
+  T: Sync,
+  R: Send,
+  F: Fn(&T) -> R + Sync,
+{
+  let n = items.len();
+  let n_threads = resolve_jobs(jobs).min(n.max(1));
+  if n_threads <= 1 || n <= 1 {
+    return items.iter().map(f).collect();
+  }
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::Mutex;
+  let next = AtomicUsize::new(0);
+  let results: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+  std::thread::scope(|s| {
+    for _ in 0..n_threads {
+      s.spawn(|| loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= n {
+          break;
+        }
+        *results[idx].lock().unwrap() = Some(f(&items[idx]));
+      });
+    }
+  });
+  results.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+}
+
+pub(crate) fn parallel_map_owned<T, R, F>(items: Vec<T>, jobs: usize, f: F) -> Vec<R>
+where
+  T: Send,
+  R: Send,
+  F: Fn(T) -> R + Sync,
+{
+  let n = items.len();
+  let n_threads = resolve_jobs(jobs).min(n.max(1));
+  if n_threads <= 1 || n <= 1 {
+    return items.into_iter().map(f).collect();
+  }
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::Mutex;
+  let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|x| Mutex::new(Some(x))).collect();
+  let out: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+  let next = AtomicUsize::new(0);
+  std::thread::scope(|s| {
+    for _ in 0..n_threads {
+      s.spawn(|| loop {
+        let idx = next.fetch_add(1, Ordering::Relaxed);
+        if idx >= n {
+          break;
+        }
+        let item = slots[idx].lock().unwrap().take().unwrap();
+        *out[idx].lock().unwrap() = Some(f(item));
+      });
+    }
+  });
+  out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+}
+
 pub fn vet_ptx_with_rules(
   src: &str,
   opts: &VetOptions,
   rules: &[Box<dyn Rule>],
 ) -> Result<VetReport, ParseError> {
-  let module = parse_ptx_opts(src, true, opts.check_device_funcs, opts.jobs)?;
+  let module = parse_ptx_opts(src, true, true, opts.jobs)?;
   let arch = opts.arch_override.unwrap_or(module.arch);
   let ctx = ArchContext { arch };
 
@@ -138,42 +208,14 @@ pub fn vet_ptx_with_rules(
     k_findings
   };
 
-  let max_threads = if opts.jobs == 0 {
-    std::thread::available_parallelism().map_or(1, usize::from)
-  } else {
-    opts.jobs
-  };
+  let max_threads = resolve_jobs(opts.jobs);
   let run_static = || -> Vec<Finding> {
-    let n_workers = max_threads.min(checked.len());
-    if n_workers >= 2 && total_insts >= 2_000 {
-      use std::sync::atomic::{AtomicUsize, Ordering};
-      use std::sync::Mutex;
-      let n = checked.len();
-      let per_k: Vec<Mutex<Vec<Finding>>> = (0..n).map(|_| Mutex::new(Vec::new())).collect();
-      let next = AtomicUsize::new(0);
-      std::thread::scope(|s| {
-        for _ in 0..n_workers {
-          s.spawn(|| loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= n {
-              break;
-            }
-            *per_k[idx].lock().unwrap() = run_kernel_rules(checked[idx]);
-          });
-        }
-      });
-      let mut all = Vec::new();
-      for m in per_k {
-        all.extend(m.into_inner().unwrap());
-      }
-      all
+    let per_k = if max_threads >= 2 && checked.len() >= 2 && total_insts >= 2_000 {
+      parallel_map(&checked, max_threads, |&k| run_kernel_rules(k))
     } else {
-      let mut all = Vec::new();
-      for &k in &checked {
-        all.extend(run_kernel_rules(k));
-      }
-      all
-    }
+      checked.iter().map(|&k| run_kernel_rules(k)).collect()
+    };
+    per_k.into_iter().flatten().collect()
   };
 
   let (mut findings, ptxas_res): (Vec<Finding>, Option<Result<Vec<ptxas::PtxasKernelStats>, String>>) =
@@ -194,12 +236,18 @@ pub fn vet_ptx_with_rules(
       } else {
         std::borrow::Cow::Borrowed(src)
       };
-      std::thread::scope(|s| {
-        let ptxas_handle = s.spawn(|| ptxas::run_ptxas_check(&ptxas_src, arch, &kernel_threads));
+      if max_threads >= 2 {
+        std::thread::scope(|s| {
+          let ptxas_handle = s.spawn(|| ptxas::run_ptxas_check(&ptxas_src, arch, &kernel_threads));
+          let static_findings = run_static();
+          let res = ptxas_handle.join().unwrap();
+          (static_findings, Some(res))
+        })
+      } else {
         let static_findings = run_static();
-        let res = ptxas_handle.join().unwrap();
+        let res = ptxas::run_ptxas_check(&ptxas_src, arch, &kernel_threads);
         (static_findings, Some(res))
-      })
+      }
     } else {
       (run_static(), None)
     };

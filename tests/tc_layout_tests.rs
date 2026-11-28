@@ -182,4 +182,61 @@ fn tc_fragment_mismatch_catches_dup_reg_mixed_trans_misaligned_and_dup_tile() {
     "uniform constant broadcast in MMA operand must not false-reject: {:?}",
     rep5.findings
   );
+
+  // 6. Perf rigor R1 regressions: dual-pred `setp %p1|%p2` where `%p1` is outside backward slice,
+  //    inactive-warp predicated clobber must not corrupt TC fragment provenance, and `.func` retains live regs.
+  let dual_pred_and_tc = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.func (.reg .u32 %ret0) helper_fn(.reg .u32 %x0)
+{
+  .reg .u32 %t0, %t1;
+  add.u32 %t0, %x0, 1;
+  add.u32 %t1, %t0, %x0;
+  mov.u32 %ret0, %t1;
+  ret;
+}
+.visible .entry dual_pred_tc(.param .u64 p)
+.reqntid 256, 1, 1
+{
+  .shared .align 16 .b8 smem[4096];
+  .reg .pred %p_unused, %p_cons, %p_prod;
+  .reg .u32 %r<8>, %a<4>, %b<2>;
+  .reg .f32 %c<4>;
+  mov.u32 %r0, %tid.x;
+  setp.lt.u32 %p_unused|%p_cons, %r0, 128;
+  setp.lt.u32 %p_prod, %r0, 128;
+  @%p_cons bra L_cons;
+  // Producer warp 0 writes SMEM cleanly and exits.
+  mul.lo.u32 %r1, %r0, 16;
+  mov.u32 %r2, smem;
+  add.u32 %r3, %r2, %r1;
+  st.shared.v4.b32 [%r3], {%a0,%a1,%a2,%a3};
+  ret;
+L_cons:
+  // Consumer warp 4 loads mixed-trans ldmatrix; inactive producer-predicated add.f32 must NOT clobber frags!
+  and.b32 %r4, %r0, 31;
+  mul.lo.u32 %r5, %r4, 16;
+  mov.u32 %r6, smem;
+  add.u32 %r7, %r6, %r5;
+  ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%a0,%a1}, [%r7];
+  ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%a2,%a3}, [%r7+128];
+  @%p_prod add.f32 %a0, %a0, %a1;
+  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+  ret;
+}
+"#;
+  let rep6 = vet_ptx(dual_pred_and_tc, &VetOptions::default()).unwrap();
+  assert!(
+    rep6.findings.iter().any(|f| f.rule_id == "tc-fragment-mismatch" && f.why_slow.contains(".trans")),
+    "dual-pred setp %p1|%p2 and inactive-warp predicated op must preserve TC mixed-trans detection: {:?}",
+    rep6.findings
+  );
+  let func_sum = rep6.kernels.iter().find(|k| k.name == "helper_fn").expect("helper_fn summary present");
+  assert!(
+    func_sum.max_live_32bit_regs >= 2,
+    ".func summary must retain real max_live_32bit_regs (got {})",
+    func_sum.max_live_32bit_regs
+  );
 }

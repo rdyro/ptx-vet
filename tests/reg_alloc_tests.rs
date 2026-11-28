@@ -264,4 +264,38 @@ local:
   let alloc_clean = allocate_registers(&clean_sym).expect("alloc should succeed");
   let vet_clean = vet_ptx(&alloc_clean.output_ptx, &VetOptions::default()).unwrap();
   assert_eq!(vet_clean.reject_count(), 0, "vet findings: {:?}\n{}", vet_clean.findings, alloc_clean.output_ptx);
+
+  // Perf rigor R1 regression: diamond reach-masked liveness must still interfere `%a` and `%b` at `add %c, %a, %b`.
+  let diamond = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry diamond_k(.param .u64 p_in)
+.reqntid 32, 1, 1
+{
+  .reg .pred %p;
+  .reg .u32 %a, %b, %c, %t;
+  .reg .u64 %ptr;
+  ld.param.u64 %ptr, [p_in];
+  mov.u32 %t, %tid.x;
+  setp.eq.u32 %p, %t, 0;
+  @%p bra L_then;
+  mov.u32 %b, 2;
+  bra L_join;
+L_then:
+  mov.u32 %a, 1;
+L_join:
+  add.u32 %c, %a, %b;
+  st.global.u32 [%ptr], %c;
+  ret;
+}
+"#;
+  let alloc_dia = allocate_registers(diamond).expect("diamond alloc should succeed");
+  let add_line = alloc_dia
+    .output_ptx
+    .lines()
+    .find(|l| l.trim_start().starts_with("add.u32"))
+    .expect("rewritten add.u32 must exist");
+  let ops: Vec<&str> = add_line.split(',').map(|s| s.trim().trim_end_matches(';')).collect();
+  assert_ne!(ops[1], ops[2], "diamond operands `%a` and `%b` must not share one physical register: {add_line}");
 }

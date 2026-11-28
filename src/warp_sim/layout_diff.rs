@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{KernelIr, Operand, StateSpace};
-use crate::parser::parse_ptx_no_liveness;
+use crate::parser::parse_ptx_no_liveness_jobs;
 use crate::report::json_escape;
 
 use super::{
@@ -270,12 +270,30 @@ fn format_tag(tag: u64) -> String {
 
 /// Compare two PTX kernels' 32-lane SMEM->MMA input layouts and Acc->SMEM epilogue store footprints.
 pub fn diff_warp_layouts(orig_ptx: &str, edited_ptx: &str, warp_id: u32) -> Result<LayoutDiffReport, String> {
+  diff_warp_layouts_jobs(orig_ptx, edited_ptx, warp_id, 0)
+}
+
+/// Compare two PTX kernels' 32-lane layouts with an explicit worker thread budget (`0` = auto, `1` = sequential).
+pub fn diff_warp_layouts_jobs(
+  orig_ptx: &str,
+  edited_ptx: &str,
+  warp_id: u32,
+  jobs: usize,
+) -> Result<LayoutDiffReport, String> {
+  let max_threads = crate::resolve_jobs(jobs);
+  let run_parallel = max_threads >= 2 && orig_ptx.len().saturating_add(edited_ptx.len()) >= 16_384;
+  let per_side_jobs = if run_parallel { (max_threads / 2).max(1) } else { max_threads };
   let run_one = |src: &str, label: &str| -> Result<LayoutTrace, String> {
-    let m = parse_ptx_no_liveness(src).map_err(|e| format!("{label} PTX: {e}"))?;
-    let k = m.kernels.iter().find(|k| k.is_entry).or(m.kernels.first()).ok_or_else(|| format!("{label} PTX has no kernel"))?;
+    let m = parse_ptx_no_liveness_jobs(src, per_side_jobs).map_err(|e| format!("{label} PTX: {e}"))?;
+    let k = m
+      .kernels
+      .iter()
+      .find(|k| k.is_entry)
+      .or(m.kernels.first())
+      .ok_or_else(|| format!("{label} PTX has no kernel"))?;
     Ok(trace_kernel_layout(k, warp_id))
   };
-  let (t1, t2) = if orig_ptx.len().saturating_add(edited_ptx.len()) >= 16_384 {
+  let (t1, t2) = if run_parallel {
     let (r1, r2) = std::thread::scope(|s| {
       let h1 = s.spawn(|| run_one(orig_ptx, "orig"));
       let r2 = run_one(edited_ptx, "edited");

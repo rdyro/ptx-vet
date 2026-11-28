@@ -7,22 +7,28 @@ use super::{
   WarpSim, WarpState, TAG_ACC_BIT,
 };
 
+#[inline]
+fn cvt_dtypes(inst: &Instruction<'_>) -> (Option<DataType>, Option<DataType>) {
+  let mut dt_first: Option<DataType> = None;
+  let mut dt_last: Option<DataType> = None;
+  for &m in &inst.modifiers {
+    if let Some(dt) = DataType::parse(m) {
+      if dt_first.is_none() {
+        dt_first = Some(dt);
+      }
+      dt_last = Some(dt);
+    }
+  }
+  let dst_dt = dt_first.or(inst.dtype);
+  let src_dt = dt_last.or(dst_dt);
+  (dst_dt, src_dt)
+}
+
 fn can_produce_non_unknown(inst: &Instruction<'_>) -> bool {
   match inst.opcode {
     "mov" | "cvta" | "not" | "lop3" | "prmt" | "selp" | "shfl" | "elect" => true,
     "cvt" => {
-      let mut dt_first: Option<DataType> = None;
-      let mut dt_last: Option<DataType> = None;
-      for &m in &inst.modifiers {
-        if let Some(dt) = DataType::parse(m) {
-          if dt_first.is_none() {
-            dt_first = Some(dt);
-          }
-          dt_last = Some(dt);
-        }
-      }
-      let dst_dt = dt_first.or(inst.dtype);
-      let src_dt = dt_last.or(dst_dt);
+      let (dst_dt, src_dt) = cvt_dtypes(inst);
       !(dst_dt.is_some_and(DataType::is_float) || src_dt.is_some_and(DataType::is_float))
     }
     "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl" | "shr" | "div" | "rem" => {
@@ -100,7 +106,7 @@ impl WarpCompactPlan {
         || matches!(inst.opcode, "ldmatrix" | "stmatrix");
       let is_ctrl = matches!(inst.opcode, "bra" | "ret" | "exit" | "trap");
       let is_tc = include_tc_seeds && matches!(inst.opcode, "mma" | "ldmatrix" | "stmatrix");
-      if is_smem || is_ctrl || is_tc {
+      if is_smem || is_ctrl || include_tc_seeds {
         if let Some(p) = &inst.predicate {
           if let Some(pid) = kernel.scoped_regs.lookup(p.reg, sc) {
             mark(pid, &mut needed, &mut worklist);
@@ -167,7 +173,13 @@ impl WarpCompactPlan {
 }
 
 impl<'a> WarpSim<'a> {
-  pub(crate) fn new(kernel: &'a KernelIr<'a>, warp_id: u32, track_tags: bool) -> Self {
+  fn init(
+    kernel: &'a KernelIr<'a>,
+    warp_id: u32,
+    reg_map: Option<&'a [u32]>,
+    num_slots: usize,
+    track_tags: bool,
+  ) -> Self {
     let cta_dims = match kernel.directives.reqntid.or(kernel.directives.maxntid) {
       Some(d) => [u64::from(d[0].max(1)), u64::from(d[1].max(1)), u64::from(d[2].max(1))],
       None => [u64::from(warp_id).saturating_add(1).saturating_mul(32).max(128), 1, 1],
@@ -176,29 +188,20 @@ impl<'a> WarpSim<'a> {
       warp_id: u64::from(warp_id),
       cta_dims,
       scoped_regs: &kernel.scoped_regs,
-      reg_map: None,
+      reg_map,
       lane_pool: Vec::with_capacity(64),
-      state: WarpState::new(kernel.scoped_regs.num_regs, track_tags),
+      state: WarpState::new(num_slots, track_tags),
       next_anon_base: 1,
       track_tags,
     }
   }
 
+  pub(crate) fn new(kernel: &'a KernelIr<'a>, warp_id: u32, track_tags: bool) -> Self {
+    Self::init(kernel, warp_id, None, kernel.scoped_regs.num_regs, track_tags)
+  }
+
   pub(crate) fn new_compact(kernel: &'a KernelIr<'a>, plan: &'a WarpCompactPlan, warp_id: u32) -> Self {
-    let cta_dims = match kernel.directives.reqntid.or(kernel.directives.maxntid) {
-      Some(d) => [u64::from(d[0].max(1)), u64::from(d[1].max(1)), u64::from(d[2].max(1))],
-      None => [u64::from(warp_id).saturating_add(1).saturating_mul(32).max(128), 1, 1],
-    };
-    Self {
-      warp_id: u64::from(warp_id),
-      cta_dims,
-      scoped_regs: &kernel.scoped_regs,
-      reg_map: Some(&plan.reg_map),
-      lane_pool: Vec::with_capacity(64),
-      state: WarpState::new(plan.num_slots, false),
-      next_anon_base: 1,
-      track_tags: false,
-    }
+    Self::init(kernel, warp_id, Some(&plan.reg_map), plan.num_slots, false)
   }
 
   #[inline]
@@ -601,18 +604,7 @@ impl<'a> WarpSim<'a> {
     let (Some(Operand::Reg(dst)), Some(src)) = (inst.operands.first(), inst.operands.get(1)) else {
       return;
     };
-    let mut dt_first: Option<DataType> = None;
-    let mut dt_last: Option<DataType> = None;
-    for &m in &inst.modifiers {
-      if let Some(dt) = DataType::parse(m) {
-        if dt_first.is_none() {
-          dt_first = Some(dt);
-        }
-        dt_last = Some(dt);
-      }
-    }
-    let dst_dt = dt_first.or(inst.dtype);
-    let src_dt = dt_last.or(dst_dt);
+    let (dst_dt, src_dt) = cvt_dtypes(inst);
     let is_fp = dst_dt.is_some_and(DataType::is_float) || src_dt.is_some_and(DataType::is_float);
 
     let out = if is_fp {
@@ -1088,21 +1080,24 @@ impl<'a> WarpSim<'a> {
       Some(Operand::RegPair(d, q)) => (*d, Some(*q)),
       _ => return,
     };
-    if let Some(q) = secondary_pred {
-      self.clear_pred(q, sc);
+    let id = self.lookup(dst, sc);
+    let qid = secondary_pred.and_then(|q| self.lookup(q, sc));
+    if let Some(i) = id {
+      self.state.pred_known[i] = false;
     }
-    let Some(id) = self.lookup(dst, sc) else {
+    if let Some(qi) = qid {
+      self.state.pred_known[qi] = false;
+    }
+    if id.is_none() && qid.is_none() {
       return;
-    };
+    }
     if inst.predicate.is_some()
       || inst.operands.len() != 3
       || inst.dtype.is_some_and(DataType::is_float)
     {
-      self.state.pred_known[id] = false;
       return;
     }
     let (Some(op1), Some(op2)) = (inst.operands.get(1), inst.operands.get(2)) else {
-      self.state.pred_known[id] = false;
       return;
     };
     let cmp = if inst.has_exact_mod("eq") {
@@ -1118,13 +1113,11 @@ impl<'a> WarpSim<'a> {
     } else if inst.has_exact_mod("ge") || inst.has_exact_mod("hs") {
       5
     } else {
-      self.state.pred_known[id] = false;
       return;
     };
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
     if a.kind != ValKind::Concrete || b.kind != ValKind::Concrete {
-      self.state.pred_known[id] = false;
       return;
     }
     let bits = inst.dtype.map_or(32, DataType::bit_width);
@@ -1158,13 +1151,13 @@ impl<'a> WarpSim<'a> {
         m |= 1u32 << l;
       }
     }
-    self.state.pred_known[id] = true;
-    self.state.pred_mask[id] = m;
-    if let Some(q) = secondary_pred {
-      if let Some(qid) = self.lookup(q, sc) {
-        self.state.pred_known[qid] = true;
-        self.state.pred_mask[qid] = !m;
-      }
+    if let Some(i) = id {
+      self.state.pred_known[i] = true;
+      self.state.pred_mask[i] = m;
+    }
+    if let Some(qi) = qid {
+      self.state.pred_known[qi] = true;
+      self.state.pred_mask[qi] = !m;
     }
   }
 

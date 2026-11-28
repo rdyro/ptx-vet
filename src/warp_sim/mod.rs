@@ -8,7 +8,7 @@
 mod eval;
 mod layout_diff;
 
-pub use layout_diff::{diff_warp_layouts, LayoutDiffMismatch, LayoutDiffReport};
+pub use layout_diff::{diff_warp_layouts, diff_warp_layouts_jobs, LayoutDiffMismatch, LayoutDiffReport};
 
 use crate::ir::{KernelIr, Operand, ScopedRegIndex, StateSpace};
 use crate::report::json_escape;

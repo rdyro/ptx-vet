@@ -3,8 +3,6 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 use ptx_vet::ir::{Arch, KernelIr};
 use ptx_vet::liveness_report::{analyze_reg_pressure, RegPressureReport};
@@ -15,8 +13,8 @@ use ptx_vet::rules::custom::parse_rule_file;
 use ptx_vet::rules::{default_rules, Profile, Rule, Severity};
 use ptx_vet::stage_timeline::{analyze_stage_timeline, StageTimelineReport};
 use ptx_vet::tc_layout::{analyze_tc_fragments, TcLayoutReport};
-use ptx_vet::warp_sim::{analyze_warp_smem, diff_warp_layouts, WarpAnalysis};
-use ptx_vet::{all_rule_metadata, vet_ptx_with_rules, VetOptions};
+use ptx_vet::warp_sim::{analyze_warp_smem, diff_warp_layouts_jobs, WarpAnalysis};
+use ptx_vet::{all_rule_metadata, parallel_map, vet_ptx_with_rules, VetOptions};
 
 fn print_usage() {
   eprintln!(
@@ -152,33 +150,6 @@ fn parse_id_list(flag: &str, val: &str) -> Result<Vec<String>, ExitCode> {
     return Err(ExitCode::from(2));
   }
   Ok(raw.into_iter().map(ToString::to_string).collect())
-}
-
-fn parallel_map<T, R, F>(items: &[T], jobs: usize, f: F) -> Vec<R>
-where
-  T: Sync,
-  R: Send,
-  F: Fn(&T) -> R + Sync,
-{
-  let n = items.len();
-  let n_threads = jobs.max(1).min(n.max(1));
-  if n_threads <= 1 || n <= 1 {
-    return items.iter().map(f).collect();
-  }
-  let next_idx = AtomicUsize::new(0);
-  let results: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
-  std::thread::scope(|s| {
-    for _ in 0..n_threads {
-      s.spawn(|| loop {
-        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-        if idx >= n {
-          break;
-        }
-        *results[idx].lock().unwrap() = Some(f(&items[idx]));
-      });
-    }
-  });
-  results.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
 }
 
 fn read_single_input(path: Option<&str>) -> Result<String, String> {
@@ -708,7 +679,7 @@ fn main() -> ExitCode {
           return ExitCode::from(2);
         }
       };
-      let diff = match diff_warp_layouts(&orig_src, &edited_src, cli.warp_id) {
+      let diff = match diff_warp_layouts_jobs(&orig_src, &edited_src, cli.warp_id, cli.jobs) {
         Ok(d) => d,
         Err(e) => {
           eprintln!("error: {e}");

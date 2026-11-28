@@ -541,45 +541,13 @@ impl<'a, 't> Parser<'a, 't> {
     }
 
     let total_items: usize = raw_kernels.iter().map(|k| k.items.len()).sum();
-    let max_threads = if self.jobs == 0 {
-      std::thread::available_parallelism().map_or(1, usize::from)
-    } else {
-      self.jobs
-    };
-    let n_threads = max_threads.min(raw_kernels.len());
+    let eff_jobs = if total_items >= 2_000 { crate::resolve_jobs(self.jobs) } else { 1 };
     let liveness_entry = self.liveness_entry;
     let liveness_func = self.liveness_func;
-    let mut kernels: Vec<KernelIr<'a>> = if n_threads >= 2 && total_items >= 2_000 {
-      use std::sync::atomic::{AtomicUsize, Ordering};
-      use std::sync::Mutex;
-      let n = raw_kernels.len();
-      let slots: Vec<Mutex<Option<RawKernel<'a>>>> =
-        raw_kernels.into_iter().map(|k| Mutex::new(Some(k))).collect();
-      let out: Vec<Mutex<Option<KernelIr<'a>>>> = (0..n).map(|_| Mutex::new(None)).collect();
-      let next = AtomicUsize::new(0);
-      std::thread::scope(|s| {
-        for _ in 0..n_threads {
-          s.spawn(|| loop {
-            let idx = next.fetch_add(1, Ordering::Relaxed);
-            if idx >= n {
-              break;
-            }
-            let raw = slots[idx].lock().unwrap().take().unwrap();
-            let want_liv = if raw.is_entry { liveness_entry } else { liveness_func };
-            *out[idx].lock().unwrap() = Some(finalize_kernel(raw, want_liv));
-          });
-        }
-      });
-      out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
-    } else {
-      raw_kernels
-        .into_iter()
-        .map(|raw| {
-          let want_liv = if raw.is_entry { liveness_entry } else { liveness_func };
-          finalize_kernel(raw, want_liv)
-        })
-        .collect()
-    };
+    let mut kernels: Vec<KernelIr<'a>> = crate::parallel_map_owned(raw_kernels, eff_jobs, |raw| {
+      let want_liv = if raw.is_entry { liveness_entry } else { liveness_func };
+      finalize_kernel(raw, want_liv)
+    });
 
     if !global_shared_decls.is_empty() || global_total_shared_decls > 0 {
       for k in &mut kernels {
