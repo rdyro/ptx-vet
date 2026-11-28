@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use ptx_vet::ir::{Arch, KernelIr};
 use ptx_vet::liveness_report::{analyze_reg_pressure, RegPressureReport};
-use ptx_vet::parser::parse_ptx_no_liveness;
+use ptx_vet::parser::{parse_ptx_no_liveness, parse_ptx_no_liveness_jobs};
 use ptx_vet::reg_alloc::allocate_registers;
 use ptx_vet::report::{json_escape, VetReport};
 use ptx_vet::rules::custom::parse_rule_file;
@@ -393,18 +393,23 @@ where
   R: KernelReport,
   F: Fn(&KernelIr<'_>, Arch) -> R + Sync,
 {
-  let analyze_src = |src: &str, prefix: &str| -> Result<(Vec<R>, usize), String> {
-    let module = parse_ptx_no_liveness(src).map_err(|e| format!("{prefix}{e}"))?;
+  let analyze_src = |src: &str, prefix: &str, file_jobs: usize| -> Result<(Vec<R>, usize), String> {
+    let module = parse_ptx_no_liveness_jobs(src, file_jobs).map_err(|e| format!("{prefix}{e}"))?;
     if module.kernels.is_empty() && module.version.is_none() {
       return Err(format!("{prefix}input contains no PTX directives or kernels"));
     }
     let arch = cli.opts.arch_override.unwrap_or(module.arch);
-    let reps: Vec<R> = module
+    let selected: Vec<&KernelIr<'_>> = module
       .kernels
       .iter()
       .filter(|k| k.is_entry || cli.opts.check_device_funcs)
-      .map(|k| analyze(k, arch))
       .collect();
+    let total_insts: usize = selected.iter().map(|k| k.instructions.len()).sum();
+    let reps: Vec<R> = if file_jobs >= 2 && selected.len() >= 2 && total_insts >= 2_000 {
+      parallel_map(&selected, file_jobs, |&k| analyze(k, arch))
+    } else {
+      selected.into_iter().map(|k| analyze(k, arch)).collect()
+    };
     let skipped = module.kernels.len().saturating_sub(reps.len());
     Ok((reps, skipped))
   };
@@ -417,7 +422,7 @@ where
         return ExitCode::from(2);
       }
     };
-    let (reports, skipped) = match analyze_src(&src, "error: ") {
+    let (reports, skipped) = match analyze_src(&src, "error: ", cli.jobs) {
       Ok(v) => v,
       Err(msg) => {
         eprintln!("{msg}");
@@ -437,9 +442,10 @@ where
     return ExitCode::SUCCESS;
   }
 
+  let per_file_jobs = (cli.jobs / cli.input_paths.len().max(1)).max(1);
   let results = parallel_map(&cli.input_paths, cli.jobs, |path| -> Result<_, String> {
     let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-    let (reps, skipped) = analyze_src(&src, &format!("error in '{path}': "))?;
+    let (reps, skipped) = analyze_src(&src, &format!("error in '{path}': "), per_file_jobs)?;
     Ok((path.clone(), reps, skipped))
   });
   let mut all_ok = Vec::with_capacity(results.len());
@@ -492,7 +498,9 @@ fn run_vet(cli: &Cli) -> ExitCode {
         return ExitCode::from(2);
       }
     };
-    let report = match vet_ptx_with_rules(&src, &cli.opts, &rules) {
+    let mut single_opts = cli.opts.clone();
+    single_opts.jobs = cli.jobs;
+    let report = match vet_ptx_with_rules(&src, &single_opts, &rules) {
       Ok(r) => r,
       Err(e) => {
         eprintln!("error: {e}");
@@ -511,9 +519,11 @@ fn run_vet(cli: &Cli) -> ExitCode {
     return if report.is_rejected(cli.deny_warnings) { ExitCode::from(1) } else { ExitCode::SUCCESS };
   }
 
+  let mut file_opts = cli.opts.clone();
+  file_opts.jobs = (cli.jobs / cli.input_paths.len().max(1)).max(1);
   let results: Vec<Result<(String, VetReport), String>> = parallel_map(&cli.input_paths, cli.jobs, |path| {
     let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-    let report = vet_ptx_with_rules(&src, &cli.opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
+    let report = vet_ptx_with_rules(&src, &file_opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
     if report.kernels.is_empty() && report.ptx_version.is_none() {
       return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
     }

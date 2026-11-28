@@ -30,20 +30,25 @@ impl From<LexError> for ParseError {
 }
 
 pub fn parse_ptx(src: &str) -> Result<PtxModule<'_>, ParseError> {
-  parse_ptx_opts(src, true, true)
+  parse_ptx_opts(src, true, true, 0)
 }
 
 pub fn parse_ptx_no_liveness(src: &str) -> Result<PtxModule<'_>, ParseError> {
-  parse_ptx_opts(src, false, false)
+  parse_ptx_opts(src, false, false, 0)
+}
+
+pub fn parse_ptx_no_liveness_jobs(src: &str, jobs: usize) -> Result<PtxModule<'_>, ParseError> {
+  parse_ptx_opts(src, false, false, jobs)
 }
 
 pub(crate) fn parse_ptx_opts(
   src: &str,
   liveness_entry: bool,
   liveness_func: bool,
+  jobs: usize,
 ) -> Result<PtxModule<'_>, ParseError> {
   let tokens = tokenize(src)?;
-  let mut p = Parser { tokens: &tokens, pos: 0, liveness_entry, liveness_func };
+  let mut p = Parser { tokens: &tokens, pos: 0, liveness_entry, liveness_func, jobs };
   let mut module = p.parse_module()?;
   if src.contains("@helper") {
     attach_helper_scopes(src, &mut module);
@@ -150,6 +155,103 @@ struct Parser<'a, 't> {
   pos: usize,
   liveness_entry: bool,
   liveness_func: bool,
+  jobs: usize,
+}
+
+struct RawKernel<'a> {
+  name: &'a str,
+  is_entry: bool,
+  start_line: usize,
+  directives: KernelDirectives,
+  regs: RegSummary,
+  local_decls: Vec<LocalDecl<'a>>,
+  shared_bytes: u64,
+  shared_decls: Vec<SharedDecl<'a>>,
+  total_shared_decls: usize,
+  items: Vec<BodyItem<'a>>,
+  scope_parents: Vec<Option<usize>>,
+  branch_targets: FastHashMap<(usize, &'a str), Vec<&'a str>>,
+  reg_decls: RegDeclTable<'a>,
+  entry_defined_regs: Vec<&'a str>,
+}
+
+fn finalize_kernel<'a>(raw: RawKernel<'a>, want_liveness: bool) -> KernelIr<'a> {
+  let (instructions, inst_scopes, blocks, loops, rpo, idom) =
+    build_cfg_and_loops(raw.items, &raw.scope_parents, &raw.branch_targets);
+  let scoped_regs = build_scoped_reg_index(
+    &instructions,
+    &inst_scopes,
+    &raw.scope_parents,
+    &raw.reg_decls,
+    &raw.entry_defined_regs,
+  );
+  let max_live_32bit_regs = if want_liveness {
+    compute_max_live_32bit_regs(
+      &instructions,
+      &inst_scopes,
+      &blocks,
+      &rpo,
+      &scoped_regs,
+      &raw.entry_defined_regs,
+    )
+  } else {
+    0
+  };
+  let mut caps = KernelCaps::default();
+  for b in &blocks {
+    caps.max_loop_depth = caps.max_loop_depth.max(b.loop_depth);
+  }
+  for inst in &instructions {
+    if inst.opcode == "mma" {
+      caps.has_mma = true;
+    } else if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
+      caps.has_wgmma = true;
+    } else if matches!(inst.opcode, "tcgen05" | "tcgen06") {
+      if inst.has_mod("mma") {
+        caps.has_tcgen05 = true;
+      }
+      if inst.has_mod("ld") || inst.has_mod("st") || inst.has_mod("alloc") || inst.has_mod("commit") {
+        caps.has_tcgen05_tmem = true;
+      }
+    } else if inst.is_tma() {
+      caps.has_tma = true;
+      if inst.is_tma_gmem_to_smem() {
+        caps.has_tma_gmem_to_smem = true;
+      }
+    } else if inst.is_cp_async() {
+      caps.has_cp_async = true;
+    } else if inst.opcode == "ldmatrix" {
+      caps.has_ldmatrix = true;
+    } else if inst.opcode == "stmatrix" {
+      caps.has_stmatrix = true;
+    } else if inst.opcode == "setmaxnreg" {
+      caps.has_setmaxnreg = true;
+    }
+  }
+  KernelIr {
+    name: raw.name,
+    is_entry: raw.is_entry,
+    line: raw.start_line,
+    directives: raw.directives,
+    regs: raw.regs,
+    max_live_32bit_regs,
+    local_decls: raw.local_decls,
+    shared_bytes: raw.shared_bytes,
+    shared_decls: raw.shared_decls,
+    total_shared_decls: raw.total_shared_decls,
+    instructions,
+    inst_scopes,
+    scope_parents: raw.scope_parents,
+    reg_decls: raw.reg_decls,
+    scoped_regs,
+    entry_defined_regs: raw.entry_defined_regs,
+    blocks,
+    loops,
+    rpo,
+    idom,
+    caps,
+    helper_scopes: Vec::new(),
+  }
 }
 
 #[derive(Debug)]
@@ -334,7 +436,7 @@ impl<'a, 't> Parser<'a, 't> {
     let mut global_shared_decls: Vec<SharedDecl<'a>> = Vec::new();
     let mut global_total_shared_decls = 0usize;
     let mut has_extern_shared = false;
-    let mut kernels = Vec::new();
+    let mut raw_kernels: Vec<RawKernel<'a>> = Vec::new();
     let mut saw_extern = false;
 
     while let Some(tok) = self.peek() {
@@ -386,14 +488,14 @@ impl<'a, 't> Parser<'a, 't> {
         }
         TokenKind::Ident(".entry") => {
           saw_extern = false;
-          if let Some(kernel) = self.parse_kernel(true)? {
-            kernels.push(kernel);
+          if let Some(raw) = self.parse_kernel_raw(true)? {
+            raw_kernels.push(raw);
           }
         }
         TokenKind::Ident(".func") => {
           saw_extern = false;
-          if let Some(kernel) = self.parse_kernel(false)? {
-            kernels.push(kernel);
+          if let Some(raw) = self.parse_kernel_raw(false)? {
+            raw_kernels.push(raw);
           }
         }
         TokenKind::Ident(s) if directive_head(s) == Some("shared") => {
@@ -438,6 +540,47 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
+    let total_items: usize = raw_kernels.iter().map(|k| k.items.len()).sum();
+    let max_threads = if self.jobs == 0 {
+      std::thread::available_parallelism().map_or(1, usize::from)
+    } else {
+      self.jobs
+    };
+    let n_threads = max_threads.min(raw_kernels.len());
+    let liveness_entry = self.liveness_entry;
+    let liveness_func = self.liveness_func;
+    let mut kernels: Vec<KernelIr<'a>> = if n_threads >= 2 && total_items >= 2_000 {
+      use std::sync::atomic::{AtomicUsize, Ordering};
+      use std::sync::Mutex;
+      let n = raw_kernels.len();
+      let slots: Vec<Mutex<Option<RawKernel<'a>>>> =
+        raw_kernels.into_iter().map(|k| Mutex::new(Some(k))).collect();
+      let out: Vec<Mutex<Option<KernelIr<'a>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+      let next = AtomicUsize::new(0);
+      std::thread::scope(|s| {
+        for _ in 0..n_threads {
+          s.spawn(|| loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+              break;
+            }
+            let raw = slots[idx].lock().unwrap().take().unwrap();
+            let want_liv = if raw.is_entry { liveness_entry } else { liveness_func };
+            *out[idx].lock().unwrap() = Some(finalize_kernel(raw, want_liv));
+          });
+        }
+      });
+      out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+    } else {
+      raw_kernels
+        .into_iter()
+        .map(|raw| {
+          let want_liv = if raw.is_entry { liveness_entry } else { liveness_func };
+          finalize_kernel(raw, want_liv)
+        })
+        .collect()
+    };
+
     if !global_shared_decls.is_empty() || global_total_shared_decls > 0 {
       for k in &mut kernels {
         // Place globals before kernel-local declarations so local `.shared` symbols shadow globals.
@@ -453,7 +596,7 @@ impl<'a, 't> Parser<'a, 't> {
     Ok(PtxModule { version, target, arch, address_size, global_shared_bytes, has_extern_shared, kernels })
   }
 
-  fn parse_kernel(&mut self, is_entry: bool) -> Result<Option<KernelIr<'a>>, ParseError> {
+  fn parse_kernel_raw(&mut self, is_entry: bool) -> Result<Option<RawKernel<'a>>, ParseError> {
     let start_tok = self.bump().unwrap();
     let start_line = start_tok.line;
 
@@ -639,83 +782,21 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
-    let (instructions, inst_scopes, blocks, loops, rpo, idom) =
-      build_cfg_and_loops(items, &scope_parents, &branch_targets);
-    let scoped_regs = build_scoped_reg_index(
-      &instructions,
-      &inst_scopes,
-      &scope_parents,
-      &reg_decls,
-      &entry_defined_regs,
-    );
-    let want_liveness = if is_entry { self.liveness_entry } else { self.liveness_func };
-    let max_live_32bit_regs = if want_liveness {
-      compute_max_live_32bit_regs(
-        &instructions,
-        &inst_scopes,
-        &blocks,
-        &rpo,
-        &scoped_regs,
-        &entry_defined_regs,
-      )
-    } else {
-      0
-    };
-    let mut caps = KernelCaps::default();
-    for b in &blocks {
-      caps.max_loop_depth = caps.max_loop_depth.max(b.loop_depth);
-    }
-    for inst in &instructions {
-      if inst.opcode == "mma" {
-        caps.has_mma = true;
-      } else if inst.opcode == "wgmma" && inst.has_mod("mma_async") {
-        caps.has_wgmma = true;
-      } else if matches!(inst.opcode, "tcgen05" | "tcgen06") {
-        if inst.has_mod("mma") {
-          caps.has_tcgen05 = true;
-        }
-        if inst.has_mod("ld") || inst.has_mod("st") || inst.has_mod("alloc") || inst.has_mod("commit") {
-          caps.has_tcgen05_tmem = true;
-        }
-      } else if inst.is_tma() {
-        caps.has_tma = true;
-        if inst.is_tma_gmem_to_smem() {
-          caps.has_tma_gmem_to_smem = true;
-        }
-      } else if inst.is_cp_async() {
-        caps.has_cp_async = true;
-      } else if inst.opcode == "ldmatrix" {
-        caps.has_ldmatrix = true;
-      } else if inst.opcode == "stmatrix" {
-        caps.has_stmatrix = true;
-      } else if inst.opcode == "setmaxnreg" {
-        caps.has_setmaxnreg = true;
-      }
-    }
-
-    Ok(Some(KernelIr {
+    Ok(Some(RawKernel {
       name,
       is_entry,
-      line: start_line,
+      start_line,
       directives,
       regs,
-      max_live_32bit_regs,
       local_decls,
       shared_bytes,
       shared_decls,
       total_shared_decls,
-      instructions,
-      inst_scopes,
+      items,
       scope_parents,
+      branch_targets,
       reg_decls,
-      scoped_regs,
       entry_defined_regs,
-      blocks,
-      loops,
-      rpo,
-      idom,
-      caps,
-      helper_scopes: Vec::new(),
     }))
   }
 

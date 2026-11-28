@@ -270,13 +270,21 @@ fn format_tag(tag: u64) -> String {
 
 /// Compare two PTX kernels' 32-lane SMEM->MMA input layouts and Acc->SMEM epilogue store footprints.
 pub fn diff_warp_layouts(orig_ptx: &str, edited_ptx: &str, warp_id: u32) -> Result<LayoutDiffReport, String> {
-  let m1 = parse_ptx_no_liveness(orig_ptx).map_err(|e| format!("orig PTX: {e}"))?;
-  let m2 = parse_ptx_no_liveness(edited_ptx).map_err(|e| format!("edited PTX: {e}"))?;
-  let k1 = m1.kernels.iter().find(|k| k.is_entry).or(m1.kernels.first()).ok_or("orig PTX has no kernel")?;
-  let k2 = m2.kernels.iter().find(|k| k.is_entry).or(m2.kernels.first()).ok_or("edited PTX has no kernel")?;
-
-  let t1 = trace_kernel_layout(k1, warp_id);
-  let t2 = trace_kernel_layout(k2, warp_id);
+  let run_one = |src: &str, label: &str| -> Result<LayoutTrace, String> {
+    let m = parse_ptx_no_liveness(src).map_err(|e| format!("{label} PTX: {e}"))?;
+    let k = m.kernels.iter().find(|k| k.is_entry).or(m.kernels.first()).ok_or_else(|| format!("{label} PTX has no kernel"))?;
+    Ok(trace_kernel_layout(k, warp_id))
+  };
+  let (t1, t2) = if orig_ptx.len().saturating_add(edited_ptx.len()) >= 16_384 {
+    let (r1, r2) = std::thread::scope(|s| {
+      let h1 = s.spawn(|| run_one(orig_ptx, "orig"));
+      let r2 = run_one(edited_ptx, "edited");
+      (h1.join().unwrap(), r2)
+    });
+    (r1?, r2?)
+  } else {
+    (run_one(orig_ptx, "orig")?, run_one(edited_ptx, "edited")?)
+  };
   let mut mismatches = Vec::new();
 
   if t1.mma_feeds.len() != t2.mma_feeds.len() {

@@ -30,6 +30,8 @@ pub struct VetOptions {
   pub custom_rules: Vec<CustomRuleSpec>,
   pub check_device_funcs: bool,
   pub run_ptxas: bool,
+  /// Worker thread budget (`0` = auto CPU count, `1` = single-threaded, `>= 2` = up to N threads).
+  pub jobs: usize,
 }
 
 impl VetOptions {
@@ -82,44 +84,37 @@ pub fn vet_ptx_with_rules(
   opts: &VetOptions,
   rules: &[Box<dyn Rule>],
 ) -> Result<VetReport, ParseError> {
-  let module = parse_ptx_opts(src, true, opts.check_device_funcs)?;
+  let module = parse_ptx_opts(src, true, opts.check_device_funcs, opts.jobs)?;
   let arch = opts.arch_override.unwrap_or(module.arch);
   let ctx = ArchContext { arch };
 
-  let mut findings: Vec<Finding> = Vec::new();
-  let mut checked_kernels = 0usize;
-  for kernel in &module.kernels {
-    if !kernel.is_entry && !opts.check_device_funcs {
-      continue;
-    }
-    checked_kernels += 1;
-    for rule in rules {
+  let active_rules: Vec<(&dyn Rule, Option<Severity>)> = rules
+    .iter()
+    .filter_map(|rule| {
       let id = rule.id();
-      if ctx.arch.sm < rule.min_sm() {
-        continue;
-      }
-      if opts.allow_rules.contains(id) {
-        continue;
+      if ctx.arch.sm < rule.min_sm() || opts.allow_rules.contains(id) {
+        return None;
       }
       if !opts.only_rules.is_empty() {
         if !opts.only_rules.contains(id) {
-          continue;
+          return None;
         }
       } else if !opts.enable_rules.contains(id)
         && !opts.profile.includes(rule.tier(), rule.is_memory_or_pipeline())
       {
-        continue;
+        return None;
       }
+      Some((rule.as_ref(), opts.severity_overrides.get(id).copied()))
+    })
+    .collect();
 
-      let mut rule_findings = rule.check(kernel, &ctx);
-      if let Some(&override_sev) = opts.severity_overrides.get(id) {
-        for f in &mut rule_findings {
-          f.severity = override_sev;
-        }
-      }
-      findings.extend(rule_findings);
-    }
-  }
+  let checked: Vec<&crate::ir::KernelIr<'_>> = module
+    .kernels
+    .iter()
+    .filter(|k| k.is_entry || opts.check_device_funcs)
+    .collect();
+  let checked_kernels = checked.len();
+  let total_insts: usize = checked.iter().map(|k| k.instructions.len()).sum();
 
   let ptxas_selected = !opts.allow_rules.contains("ptxas-physical-spill")
     && if !opts.only_rules.is_empty() {
@@ -128,25 +123,89 @@ pub fn vet_ptx_with_rules(
       opts.enable_rules.contains("ptxas-physical-spill")
     };
   let want_ptxas = (opts.run_ptxas || ptxas_selected) && !module.kernels.is_empty();
-  let ptxas_stats = if want_ptxas {
-    let kernel_threads: Vec<(String, u32)> = module
-      .kernels
-      .iter()
-      .map(|k| (k.name.to_string(), k.directives.threads_per_cta().unwrap_or(256)))
-      .collect();
-    let ptxas_src: std::borrow::Cow<'_, str> = if let Some(ov) = opts.arch_override {
-      let need_ver = min_ptx_version_for_arch(ov);
-      let ver_too_old = module.version.is_some_and(|v| v < need_ver);
-      if ov != module.arch || ver_too_old {
-        std::borrow::Cow::Owned(rewrite_ptx_target_for_ptxas(src, ov, module.version))
+
+  let run_kernel_rules = |kernel: &crate::ir::KernelIr<'_>| -> Vec<Finding> {
+    let mut k_findings = Vec::new();
+    for &(rule, override_sev) in &active_rules {
+      let mut rf = rule.check(kernel, &ctx);
+      if let Some(sev) = override_sev {
+        for f in &mut rf {
+          f.severity = sev;
+        }
+      }
+      k_findings.extend(rf);
+    }
+    k_findings
+  };
+
+  let max_threads = if opts.jobs == 0 {
+    std::thread::available_parallelism().map_or(1, usize::from)
+  } else {
+    opts.jobs
+  };
+  let run_static = || -> Vec<Finding> {
+    let n_workers = max_threads.min(checked.len());
+    if n_workers >= 2 && total_insts >= 2_000 {
+      use std::sync::atomic::{AtomicUsize, Ordering};
+      use std::sync::Mutex;
+      let n = checked.len();
+      let per_k: Vec<Mutex<Vec<Finding>>> = (0..n).map(|_| Mutex::new(Vec::new())).collect();
+      let next = AtomicUsize::new(0);
+      std::thread::scope(|s| {
+        for _ in 0..n_workers {
+          s.spawn(|| loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= n {
+              break;
+            }
+            *per_k[idx].lock().unwrap() = run_kernel_rules(checked[idx]);
+          });
+        }
+      });
+      let mut all = Vec::new();
+      for m in per_k {
+        all.extend(m.into_inner().unwrap());
+      }
+      all
+    } else {
+      let mut all = Vec::new();
+      for &k in &checked {
+        all.extend(run_kernel_rules(k));
+      }
+      all
+    }
+  };
+
+  let (mut findings, ptxas_res): (Vec<Finding>, Option<Result<Vec<ptxas::PtxasKernelStats>, String>>) =
+    if want_ptxas {
+      let kernel_threads: Vec<(String, u32)> = module
+        .kernels
+        .iter()
+        .map(|k| (k.name.to_string(), k.directives.threads_per_cta().unwrap_or(256)))
+        .collect();
+      let ptxas_src: std::borrow::Cow<'_, str> = if let Some(ov) = opts.arch_override {
+        let need_ver = min_ptx_version_for_arch(ov);
+        let ver_too_old = module.version.is_some_and(|v| v < need_ver);
+        if ov != module.arch || ver_too_old {
+          std::borrow::Cow::Owned(rewrite_ptx_target_for_ptxas(src, ov, module.version))
+        } else {
+          std::borrow::Cow::Borrowed(src)
+        }
       } else {
         std::borrow::Cow::Borrowed(src)
-      }
+      };
+      std::thread::scope(|s| {
+        let ptxas_handle = s.spawn(|| ptxas::run_ptxas_check(&ptxas_src, arch, &kernel_threads));
+        let static_findings = run_static();
+        let res = ptxas_handle.join().unwrap();
+        (static_findings, Some(res))
+      })
     } else {
-      std::borrow::Cow::Borrowed(src)
+      (run_static(), None)
     };
-    let mut stats = ptxas::run_ptxas_check(&ptxas_src, arch, &kernel_threads)
-      .map_err(|message| ParseError { line: 0, message })?;
+
+  let ptxas_stats = if let Some(res) = ptxas_res {
+    let mut stats = res.map_err(|message| ParseError { line: 0, message })?;
     for st in &mut stats {
       st.has_dynamic_smem = module.has_extern_shared;
     }
