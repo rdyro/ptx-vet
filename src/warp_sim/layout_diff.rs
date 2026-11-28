@@ -39,8 +39,8 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
     for idx in kernel.blocks[bid].inst_range.clone() {
       let inst = &kernel.instructions[idx];
       let sc = kernel.inst_scopes[idx];
-      let mask = sim.active_mask_for(inst, sc);
-      if mask == 0 {
+      let (may_mask, must_mask) = sim.exec_masks(inst, sc);
+      if may_mask == 0 {
         continue;
       }
 
@@ -61,7 +61,7 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
             }
             if let Some(did) = sim.lookup(r, sc) {
               for (l, dst_l) in sim.state.reg_tags[did].iter_mut().enumerate() {
-                if (mask & (1u32 << l)) != 0 {
+                if (must_mask & (1u32 << l)) != 0 {
                   *dst_l = [0u64; 8];
                   let base_off = addrs.0[l].wrapping_add((ri * elem_bytes) as u64);
                   for (bi, slot) in dst_l.iter_mut().enumerate().take(elem_bytes.min(8)) {
@@ -93,7 +93,7 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
               }
               if let Some(did) = sim.lookup(r, sc) {
                 for (l, dst_l) in sim.state.reg_tags[did].iter_mut().enumerate() {
-                  if (mask & (1u32 << l)) == 0 {
+                  if (must_mask & (1u32 << l)) == 0 {
                     continue;
                   }
                   *dst_l = [0u64; 8];
@@ -137,7 +137,7 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
             let aid = next_acc_id;
             next_acc_id = next_acc_id.saturating_add(1);
             for (l, dst_l) in sim.state.reg_tags[did].iter_mut().enumerate() {
-              if (mask & (1u32 << l)) != 0 {
+              if (must_mask & (1u32 << l)) != 0 {
                 *dst_l = [0u64; 8];
                 for (bi, slot) in dst_l.iter_mut().enumerate().take(4) {
                   *slot = make_acc_tag(l, aid, bi);
@@ -159,11 +159,11 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
           val_op.for_each_reg(|r| {
             if let Some(sid) = sim.lookup(r, sc) {
               for (l, src_l) in sim.state.reg_tags[sid].iter().enumerate() {
-                if (mask & (1u32 << l)) != 0 {
+                if (may_mask & (1u32 << l)) != 0 {
                   let base_off = addrs.0[l].wrapping_add((ri * elem_bytes) as u64);
                   for (bi, &tag) in src_l.iter().enumerate().take(elem_bytes.min(8)) {
                     let key = (base, base_off.wrapping_add(bi as u64) & 0xFFFF_FFFF);
-                    if tag != 0 {
+                    if tag != 0 && (must_mask & (1u32 << l)) != 0 {
                       smem_writes.insert(key, tag);
                     } else {
                       smem_writes.remove(&key);
@@ -198,22 +198,24 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
               if m < 4 {
                 if let Some(sid) = sim.lookup(r, sc) {
                   for (l, src_l) in sim.state.reg_tags[sid].iter().enumerate() {
-                    if (mask & (1u32 << l)) == 0 {
+                    if (may_mask & (1u32 << l)) == 0 {
                       continue;
                     }
+                    let sure = (must_mask & (1u32 << l)) != 0;
+                    let t = |tag: u64| if sure { tag } else { 0 };
                     let (row_in_m, col_pair) = (l / 4, l % 4);
                     if !trans {
                       let off = addrs.0[m * 8 + row_in_m].wrapping_add((col_pair * 4) as u64);
                       for (bi, &tag) in src_l.iter().enumerate().take(4) {
-                        write_or_clear(&mut smem_writes, (base, off.wrapping_add(bi as u64) & 0xFFFF_FFFF), tag);
+                        write_or_clear(&mut smem_writes, (base, off.wrapping_add(bi as u64) & 0xFFFF_FFFF), t(tag));
                       }
                     } else {
                       let r0 = addrs.0[m * 8 + col_pair * 2].wrapping_add((row_in_m * 2) as u64);
                       let r1 = addrs.0[m * 8 + col_pair * 2 + 1].wrapping_add((row_in_m * 2) as u64);
-                      write_or_clear(&mut smem_writes, (base, r0 & 0xFFFF_FFFF), src_l[0]);
-                      write_or_clear(&mut smem_writes, (base, r0.wrapping_add(1) & 0xFFFF_FFFF), src_l[1]);
-                      write_or_clear(&mut smem_writes, (base, r1 & 0xFFFF_FFFF), src_l[2]);
-                      write_or_clear(&mut smem_writes, (base, r1.wrapping_add(1) & 0xFFFF_FFFF), src_l[3]);
+                      write_or_clear(&mut smem_writes, (base, r0 & 0xFFFF_FFFF), t(src_l[0]));
+                      write_or_clear(&mut smem_writes, (base, r0.wrapping_add(1) & 0xFFFF_FFFF), t(src_l[1]));
+                      write_or_clear(&mut smem_writes, (base, r1 & 0xFFFF_FFFF), t(src_l[2]));
+                      write_or_clear(&mut smem_writes, (base, r1.wrapping_add(1) & 0xFFFF_FFFF), t(src_l[3]));
                     }
                   }
                 }

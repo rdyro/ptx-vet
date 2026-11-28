@@ -118,15 +118,16 @@ impl Rule for UnpipelinedAsyncWaitRule {
       let mut has_own_tma_store = false;
       let mut has_own_wgmma = false;
       let mut has_softmax_ops = false;
-      let mut has_global_release_signal = false;
+      let mut release_signals: Vec<(usize, usize)> = Vec::new();
       let mut pipelined_cp_wait_blocks: Vec<usize> = Vec::new();
-      let mut lp_waits: Vec<(&Instruction<'_>, WaitKind)> = Vec::new();
+      let mut lp_waits: Vec<(usize, &Instruction<'_>, WaitKind)> = Vec::new();
 
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
         }
-        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          let inst = &kernel.instructions[idx];
           if inst.is_cp_async() {
             has_own_cp_async = true;
           } else if inst.is_tma_smem_to_gmem() {
@@ -135,12 +136,16 @@ impl Rule for UnpipelinedAsyncWaitRule {
             has_own_wgmma = true;
           } else if inst.opcode == "ex2" {
             has_softmax_ops = true;
-          } else if (matches!(inst.opcode, "red" | "atom" | "st")
-            && matches!(inst.state_space, crate::ir::StateSpace::Global | crate::ir::StateSpace::Generic)
-            && (inst.has_mod("release") || inst.has_mod("acq_rel")))
-            || (inst.opcode == "fence" && inst.has_mod("acq_rel") && (inst.has_mod("gpu") || inst.has_mod("sys")))
-          {
-            has_global_release_signal = true;
+          } else {
+            let is_inter_cta_scope =
+              inst.has_exact_mod("gpu") || inst.has_exact_mod("sys") || inst.has_exact_mod("cluster");
+            let is_release_op = matches!(inst.opcode, "red" | "atom" | "st")
+              && matches!(inst.state_space, crate::ir::StateSpace::Global | crate::ir::StateSpace::Generic)
+              && (inst.has_exact_mod("release") || inst.has_exact_mod("acq_rel"));
+            let is_release_fence = inst.opcode == "fence" && inst.has_exact_mod("acq_rel");
+            if is_inter_cta_scope && (is_release_op || is_release_fence) {
+              release_signals.push((bid, idx));
+            }
           }
 
           let is_cp_bulk_wait_zero = inst.opcode == "cp"
@@ -156,12 +161,12 @@ impl Rule for UnpipelinedAsyncWaitRule {
             if n >= 1 {
               pipelined_cp_wait_blocks.push(inst.block_id);
             } else {
-              lp_waits.push((inst, WaitKind::CpAsync));
+              lp_waits.push((idx, inst, WaitKind::CpAsync));
             }
           } else if is_cp_bulk_wait_zero {
-            lp_waits.push((inst, WaitKind::TmaBulk));
+            lp_waits.push((idx, inst, WaitKind::TmaBulk));
           } else if is_wgmma_wait_zero {
-            lp_waits.push((inst, WaitKind::Wgmma));
+            lp_waits.push((idx, inst, WaitKind::Wgmma));
           }
         }
       }
@@ -170,7 +175,7 @@ impl Rule for UnpipelinedAsyncWaitRule {
       let inner_has_wgmma = has_nested_loop
         && nested_loop_has(kernel, lp, |i| i.opcode == "wgmma" && i.has_mod("mma_async"));
 
-      for (inst, kind) in lp_waits {
+      for (w_idx, inst, kind) in lp_waits {
         match kind {
           WaitKind::CpAsync => {
             if !inner_has_cp_async && has_own_cp_async {
@@ -187,8 +192,13 @@ impl Rule for UnpipelinedAsyncWaitRule {
           }
           WaitKind::TmaBulk => {
             // A full global-visibility TMA store drain (`cp.async.bulk.wait_group 0`, without `.read`)
-            // is required for memory ordering before an inter-SM release barrier arrival.
-            let is_publish_drain = has_global_release_signal && !inst.has_exact_mod("read");
+            // is required for memory ordering before a reachable inter-SM release barrier arrival.
+            let is_publish_drain = !inst.has_exact_mod("read")
+              && !release_signals.is_empty()
+              && (release_signals.iter().any(|&(sb, si)| sb == inst.block_id && si > w_idx) || {
+                let reach = reachable_within_loop(kernel, &lp.body, lp.header, inst.block_id);
+                release_signals.iter().any(|&(sb, _)| sb != inst.block_id && reach.contains(&sb))
+              });
             if !has_nested_loop && has_own_tma_store && !is_publish_drain {
               hits.push((inst, Severity::Reject));
             }

@@ -719,14 +719,14 @@ impl Rule for SerializingAtomicsRule {
       let is_leader_branched = |inst: &&Instruction<'_>, lp: &crate::ir::NaturalLoop| {
         inst.predicate.is_some()
           || (inst.block_id != lp.header
-            && kernel.blocks[inst.block_id]
-              .preds
-              .iter()
-              .any(|&p| lp.body.contains(&p) && kernel.blocks[p].succs.len() >= 2))
+            && kernel.blocks[inst.block_id].preds.iter().any(|&p| {
+              lp.body.contains(&p)
+                && kernel.blocks[p].succs.iter().filter(|s| lp.body.contains(s)).count() >= 2
+            }))
       };
       // Downgrade tile-scheduler atomics (predicated OR conditionally branched), Split-K epilogue
       // reductions in outer loops, and single-leader fire-and-forget inter-SM barrier arrivals
-      // (`if (tid == 0) red.release.gpu.global.add`).
+      // (`if (tid == 0) red.release.gpu.global.add.s32`).
       let is_downgradable_atomic = |inst: &&Instruction<'_>| {
         let Some(lp) = innermost_compute_loop(kernel, inst.block_id) else {
           return false;
@@ -736,7 +736,9 @@ impl Rule for SerializingAtomicsRule {
         }
         inst.opcode == "red"
           && inst.state_space == StateSpace::Global
-          && (inst.has_mod("release") || inst.has_mod("acq_rel"))
+          && (inst.has_exact_mod("release") || inst.has_exact_mod("acq_rel"))
+          && (inst.has_exact_mod("gpu") || inst.has_exact_mod("sys") || inst.has_exact_mod("cluster"))
+          && inst.dtype.is_some_and(crate::ir::DataType::is_int)
           && is_leader_branched(inst, lp)
       };
       let all_relaxed_red = bad.iter().all(|i| {

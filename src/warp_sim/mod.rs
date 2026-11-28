@@ -251,22 +251,72 @@ impl WarpState {
     }
   }
 
-  pub(super) fn merge_from(&mut self, other: &Self, pool: &[Lanes]) {
-    self.active_mask |= other.active_mask;
+  pub(super) fn merge_from(&mut self, other: &Self, pool: &mut Vec<Lanes>) {
+    let am = self.active_mask;
+    let bm = other.active_mask;
+    let only_a = am & !bm;
+    let only_b = bm & !am;
+    let both = am & bm;
+    self.active_mask = am | bm;
+
+    let expand = |v: RegVal, p: &[Lanes]| -> RegSlot {
+      match v {
+        RegVal::Unknown => RegSlot::default(),
+        RegVal::Uniform(x) => RegSlot { kind: ValKind::Concrete, lanes: Lanes::splat(x) },
+        RegVal::UniformBase(b, x) => RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(x) },
+        RegVal::LaneVec(idx) => RegSlot { kind: ValKind::Concrete, lanes: p[idx as usize] },
+        RegVal::LaneBase(b, idx) => RegSlot { kind: ValKind::BasePtr(b), lanes: p[idx as usize] },
+      }
+    };
+
     for (a, &b) in self.reg_vals.iter_mut().zip(other.reg_vals.iter()) {
       if *a == b {
         continue;
       }
-      let same = match (*a, b) {
-        (RegVal::LaneVec(ia), RegVal::LaneVec(ib)) => pool[ia as usize] == pool[ib as usize],
-        (RegVal::LaneBase(ba, ia), RegVal::LaneBase(bb, ib)) => {
-          ba == bb && pool[ia as usize] == pool[ib as usize]
-        }
-        _ => false,
-      };
-      if !same {
-        *a = RegVal::Unknown;
+      if only_a == 0 && both == 0 {
+        *a = b;
+        continue;
       }
+      if only_b == 0 && both == 0 {
+        continue;
+      }
+      let sa = expand(*a, pool);
+      let sb = expand(b, pool);
+      if sa.kind == sb.kind && sa.kind != ValKind::Unknown {
+        let mut ok = true;
+        let mut merged = sa.lanes;
+        for l in 0..32 {
+          let bit = 1u32 << l;
+          if (both & bit) != 0 && sa.lanes.0[l] != sb.lanes.0[l] {
+            ok = false;
+            break;
+          }
+          if (only_b & bit) != 0 {
+            merged.0[l] = sb.lanes.0[l];
+          }
+        }
+        if ok {
+          let v0 = merged.0[0];
+          let uniform = merged.0[1..].iter().all(|&x| x == v0);
+          *a = match (sa.kind, uniform) {
+            (ValKind::Concrete, true) => RegVal::Uniform(v0),
+            (ValKind::BasePtr(base), true) => RegVal::UniformBase(base, v0),
+            (ValKind::Concrete, false) => {
+              let idx = pool.len() as u32;
+              pool.push(merged);
+              RegVal::LaneVec(idx)
+            }
+            (ValKind::BasePtr(base), false) => {
+              let idx = pool.len() as u32;
+              pool.push(merged);
+              RegVal::LaneBase(base, idx)
+            }
+            (ValKind::Unknown, _) => RegVal::Unknown,
+          };
+          continue;
+        }
+      }
+      *a = RegVal::Unknown;
     }
     for ((ak, av), (&bk, &bv)) in self
       .pred_known
@@ -275,12 +325,17 @@ impl WarpState {
       .zip(other.pred_known.iter().zip(other.pred_val.iter()))
     {
       let agree = !(*av ^ bv);
-      *ak &= bk & agree;
-      *av &= *ak;
+      let new_k = (*ak & only_a) | (bk & only_b) | (*ak & bk & agree & both);
+      let new_v = ((*av & only_a) | (bv & only_b) | (*av & both)) & new_k;
+      *ak = new_k;
+      *av = new_v;
     }
     for (at, bt) in self.reg_tags.iter_mut().zip(other.reg_tags.iter()) {
-      for (al, bl) in at.iter_mut().zip(bt.iter()) {
-        if *al != *bl {
+      for (l, (al, bl)) in at.iter_mut().zip(bt.iter()).enumerate() {
+        let bit = 1u32 << l;
+        if (only_b & bit) != 0 {
+          *al = *bl;
+        } else if (both & bit) != 0 && *al != *bl {
           *al = [0u64; 8];
         }
       }
@@ -328,14 +383,11 @@ pub(crate) fn propagate_to_succs<'a>(
   let mut bra_split: Option<(&str, u32, u32)> = None;
   if let Some(last_idx) = b.inst_range.end.checked_sub(1).filter(|&i| i >= b.inst_range.start) {
     let last = &kernel.instructions[last_idx];
+    let sc = kernel.inst_scopes[last_idx];
     if matches!(last.opcode, "ret" | "exit" | "trap") {
       let must_exit = match &last.predicate {
         None => sim.state.active_mask,
-        Some(p) => sim.lookup(p.reg, kernel.inst_scopes[last_idx]).map_or(0, |pid| {
-          let k = sim.state.pred_known[pid];
-          let v = sim.state.pred_val[pid] & k;
-          if p.negated { k & !v } else { v }
-        }),
+        Some(p) => sim.pred_must_true_false(p, sc).0,
       };
       sim.state.active_mask &= !must_exit;
       if sim.state.active_mask == 0 {
@@ -343,14 +395,10 @@ pub(crate) fn propagate_to_succs<'a>(
       }
     }
     if last.opcode == "bra" {
-      if let (Some(p), Some(Operand::Ident(target))) = (&last.predicate, last.operands.first()) {
-        if let Some(pid) = sim.lookup(p.reg, kernel.inst_scopes[last_idx]) {
-          let k = sim.state.pred_known[pid];
-          if k != 0 {
-            let v = sim.state.pred_val[pid] & k;
-            let (must_taken, must_fall) = if p.negated { (k & !v, v) } else { (v, k & !v) };
-            bra_split = Some((*target, must_taken, must_fall));
-          }
+      if let (Some(p), Some(target)) = (&last.predicate, last.branch_target()) {
+        let (must_taken, must_fall) = sim.pred_must_true_false(p, sc);
+        if (must_taken | must_fall) != 0 {
+          bra_split = Some((target, must_taken, must_fall));
         }
       }
     }
@@ -371,7 +419,7 @@ pub(crate) fn propagate_to_succs<'a>(
       if let Some((tgt, must_taken, must_fall)) = bra_split {
         if kernel.blocks[s].label == Some(tgt) {
           edge_mask = base_active & !must_fall;
-        } else if forward_taken_exists || (base_active & !must_taken) != 0 {
+        } else if forward_taken_exists {
           edge_mask = base_active & !must_taken;
         }
       }
@@ -392,7 +440,7 @@ pub(crate) fn propagate_to_succs<'a>(
     };
     edge_state.active_mask = edge_mask;
     if let Some(existing) = &mut block_in[s] {
-      existing.merge_from(&edge_state, &sim.lane_pool);
+      existing.merge_from(&edge_state, &mut sim.lane_pool);
     } else {
       block_in[s] = Some(edge_state);
     }

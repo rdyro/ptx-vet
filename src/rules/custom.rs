@@ -302,7 +302,7 @@ impl CustomRuleSpec {
         GpuGen::Hopper => 90,
         GpuGen::BlackwellDc => 100,
         GpuGen::BlackwellConsumer => 120,
-        GpuGen::Rubin => 130,
+        GpuGen::Rubin => 107,
       })
       .min()
       .unwrap_or(0)

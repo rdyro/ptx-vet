@@ -1879,3 +1879,243 @@ L_skip_arr:
   let loc_f = rep_loc.findings.iter().find(|f| f.rule_id == "local-mem-spill").unwrap();
   assert!(loc_f.why_slow.contains("dynamically indexed stack array"));
 }
+
+#[test]
+fn audit_rigor_r1_regressions_warpsim_divrem_pipeline_atomics_and_rubin_custom() {
+  use ptx_vet::rules::custom::parse_rule_file;
+
+  // 1. Unknown-predicate write must NOT overwrite `reg_vals` to Uniform(0) (must collapse to Unknown).
+  let pred_clobber = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_pred_clobber(.param .u32 p_flag)
+.reqntid 32, 1, 1
+{
+  .shared .align 16 .b8 buf[4096];
+  .reg .pred %p<4>;
+  .reg .u32 %r<8>;
+  ld.param.u32 %r0, [p_flag];
+  mov.u32 %r1, %laneid;
+  setp.eq.u32 %p0, %r0, 0;
+  setp.ne.b32 %p1, %r1, 0;
+  and.pred %p2, %p0, %p1;
+  mov.u32 %r2, 2;
+  @%p2 mov.u32 %r2, 0;
+  mov.u32 %r3, buf;
+  add.u32 %r4, %r3, %r2;
+  st.shared.b32 [%r4], %r1;
+  ret;
+}
+"#;
+  let w_rep = ptx_vet::warp_sim::analyze_warp_smem(&ptx_vet::parser::parse_ptx(pred_clobber).unwrap().kernels[0], 0);
+  assert_eq!(w_rep.simulated_smem_ops, 0, "uncertain predicated overwrite must collapse to Unknown, not 0");
+
+  // 2. `elect.sync` inside narrowed active_mask (lanes 16..31) must NOT silently drop `@%p1` misaligned store.
+  let elect_narrow = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_elect_narrow()
+.reqntid 32, 1, 1
+{
+  .shared .align 16 .b8 buf[4096];
+  .reg .pred %p<3>;
+  .reg .u32 %r<6>;
+  mov.u32 %r0, %laneid;
+  setp.lt.u32 %p0, %r0, 16;
+  @%p0 bra L_skip;
+  elect.sync _|%p1, 0xffffffff;
+  mov.u32 %r1, buf;
+  add.u32 %r2, %r1, 2;
+  @%p1 st.shared.b32 [%r2], %r0;
+L_skip:
+  ret;
+}
+"#;
+  assert!(has_rule(elect_narrow, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 3. Disjoint-branch `merge_from` preserves lane-0 misalignment after one-sided `if (lane == 0) %r1 = 2;`.
+  let disjoint_merge = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_disjoint()
+.reqntid 32, 1, 1
+{
+  .shared .align 16 .b8 buf[4096];
+  .reg .pred %p<2>;
+  .reg .u32 %r<6>;
+  mov.u32 %r0, %laneid;
+  mov.u32 %r1, 0;
+  setp.ne.u32 %p0, %r0, 0;
+  @%p0 bra L_join;
+  mov.u32 %r1, 2;
+L_join:
+  mov.u32 %r2, buf;
+  add.u32 %r3, %r2, %r1;
+  st.shared.b32 [%r3], %r0;
+  ret;
+}
+"#;
+  assert!(has_rule(disjoint_merge, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 4. Backward branch with partial `must_taken` must NOT drop lanes from the fallthrough.
+  let backedge_partial = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_backedge()
+.reqntid 32, 1, 1
+{
+  .shared .align 16 .b8 buf[4096];
+  .reg .pred %p<3>;
+  .reg .u32 %r<8>;
+  mov.u32 %r0, %laneid;
+  mov.u32 %r4, %r0;
+L_loop:
+  setp.eq.u32 %p0, %r4, 0;
+  add.u32 %r4, %r4, 1;
+  @%p0 bra L_loop;
+  setp.eq.u32 %p1, %r0, 0;
+  selp.u32 %r5, 2, 16, %p1;
+  mov.u32 %r6, buf;
+  add.u32 %r7, %r6, %r5;
+  st.shared.b32 [%r7], %r0;
+  setp.lt.u32 %p2, %r4, 8;
+  @%p2 bra L_loop;
+  ret;
+}
+"#;
+  assert!(has_rule(backedge_partial, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 5a. Constant-divisor `x % 12` (`div + mul.lo + sub`) must NOT false-reject `u32-gmem-offset-overflow`.
+  let const_rem = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_crem(.param .u64 p_out, .param .u32 p_stride, .param .u32 p_iter)
+.reqntid 128, 1, 1
+{
+  .reg .u32 %r<12>;
+  .reg .u64 %rd<8>;
+  ld.param.u64 %rd0, [p_out];
+  ld.param.u32 %r2, [p_stride];
+  ld.param.u32 %r7, [p_iter];
+  mov.u32 %r8, %nctaid.x;
+  mov.u32 %r9, %ctaid.x;
+  mad.lo.s32 %r0, %r7, %r8, %r9;
+  div.s32 %r3, %r0, 12;
+  mul.lo.s32 %r4, %r3, 12;
+  sub.s32 %r5, %r0, %r4;
+  shl.b32 %r6, %r5, 7;
+  cvt.s64.s32 %rd1, %r6;
+  cvt.s64.s32 %rd2, %r2;
+  mul.lo.s64 %rd3, %rd1, %rd2;
+  shl.b64 %rd4, %rd3, 2;
+  add.s64 %rd5, %rd0, %rd4;
+  st.global.b32 [%rd5], %r0;
+  ret;
+}
+"#;
+  assert!(
+    !has_rule(const_rem, "u32-gmem-offset-overflow", Severity::Reject)
+      && !has_rule(const_rem, "u32-gmem-offset-overflow", Severity::Warn)
+  );
+
+  // 5b. Unrelated reverse-strided `mul.lo + sub` after `div` MUST STILL Reject `u32-gmem-offset-overflow`!
+  let reverse_stride_overflow = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_rev(.param .u64 p_out, .param .u32 p_blk, .param .u32 p_stride, .param .u32 p_end)
+.reqntid 128, 1, 1
+{
+  .reg .u32 %r<10>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_out];
+  ld.param.u32 %r1, [p_blk];
+  ld.param.u32 %r2, [p_stride];
+  ld.param.u32 %r7, [p_end];
+  mov.u32 %r0, %ctaid.x;
+  div.u32 %r3, %r0, %r1;
+  mul.lo.u32 %r4, %r3, %r2;
+  sub.u32 %r5, %r7, %r4;
+  shl.b32 %r6, %r5, 2;
+  cvt.u64.u32 %rd1, %r6;
+  add.u64 %rd2, %rd0, %rd1;
+  st.global.b32 [%rd2], %r0;
+  ret;
+}
+"#;
+  assert!(has_rule(reverse_stride_overflow, "u32-gmem-offset-overflow", Severity::Reject));
+
+  // 6. `UnpipelinedAsyncWaitRule` rejects `wait_group 0` when `red.release` precedes it or has `.cta` scope,
+  //    and `SerializingAtomicsRule` rejects unconditional `red.release.gpu.global.add` in top-tested loops.
+  let top_tested_bad = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_top(.param .u64 p_desc, .param .u64 p_bar, .param .u32 p_n)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[4096];
+  .reg .pred %p<2>;
+  .reg .u32 %r<6>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_desc];
+  ld.param.u64 %rd1, [p_bar];
+  ld.param.u32 %r0, [p_n];
+  mov.u32 %r2, 0;
+  mov.u32 %r3, smem;
+L_hdr:
+  setp.ge.u32 %p0, %r2, %r0;
+  @%p0 bra L_exit;
+  red.release.gpu.global.add.s32 [%rd1], 1;
+  cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd0, {%r2, %r2}], [%r3];
+  cp.async.bulk.commit_group;
+  cp.async.bulk.wait_group 0;
+  add.u32 %r2, %r2, 1;
+  bra L_hdr;
+L_exit:
+  ret;
+}
+"#;
+  assert!(has_rule(top_tested_bad, "unpipelined-async-wait", Severity::Reject));
+  assert!(has_rule(top_tested_bad, "serializing-atomics-in-loop", Severity::Reject));
+
+  // 7. Custom rule targeting `gen = ["rubin"]` runs on `sm_107a` (VR200).
+  let loaded = parse_rule_file(
+    r#"
+[[rule]]
+id = "rubin-only-check"
+gen = ["rubin"]
+severity = "reject"
+mode = "forbid"
+opcode = "mma"
+why = "test rubin on sm_107a"
+fix = "use tcgen05"
+"#,
+  )
+  .unwrap();
+  let mut vr_opts = VetOptions::default();
+  vr_opts.apply_rule_file(loaded);
+  let sm107_ptx = r#"
+.version 8.8
+.target sm_107a
+.address_size 64
+.visible .entry k_vr()
+.reqntid 128, 1, 1
+{
+  .reg .b32 %r<8>;
+  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%r6}, {%r0,%r1,%r2,%r3};
+  ret;
+}
+"#;
+  let rep_vr = vet_ptx(sm107_ptx, &vr_opts).unwrap();
+  assert!(
+    rep_vr.findings.iter().any(|f| f.rule_id == "rubin-only-check"),
+    "gen=[\"rubin\"] custom rule must fire on sm_107a: {:?}",
+    rep_vr.findings
+  );
+}
