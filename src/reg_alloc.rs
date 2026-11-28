@@ -606,20 +606,31 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
   kernels
 }
 
-fn resolve_decl_scope(
-  decls: &[ScannedRegDecl],
-  scope_parents: &[Option<usize>],
-  mut scope_id: usize,
-  canon: &str,
-) -> Option<(usize, RegClass)> {
-  let first_digit = canon.bytes().rposition(|b| !b.is_ascii_digit()).map_or(canon.len(), |i| i + 1);
-  loop {
+struct ScannedDeclIndex<'a> {
+  exact: crate::ir::FastHashMap<(usize, &'a str), Option<RegClass>>,
+  param: crate::ir::FastHashMap<(usize, &'a str), (u32, Option<RegClass>)>,
+}
+
+impl<'a> ScannedDeclIndex<'a> {
+  fn build(decls: &'a [ScannedRegDecl]) -> Self {
+    let mut exact = crate::ir::FastHashMap::default();
+    let mut param = crate::ir::FastHashMap::default();
     for d in decls {
-      if d.scope_id != scope_id {
-        continue;
+      for n in &d.exact_names {
+        exact.entry((d.scope_id, n.as_str())).or_insert(d.class);
       }
-      if d.exact_names.iter().any(|n| n == canon) {
-        return d.class.map(|c| (scope_id, c));
+      for (p, cnt) in &d.param_decls {
+        param.entry((d.scope_id, p.as_str())).or_insert((*cnt, d.class));
+      }
+    }
+    Self { exact, param }
+  }
+
+  fn resolve(&self, scope_parents: &[Option<usize>], mut scope_id: usize, canon: &str) -> Option<(usize, RegClass)> {
+    let first_digit = canon.bytes().rposition(|b| !b.is_ascii_digit()).map_or(canon.len(), |i| i + 1);
+    loop {
+      if let Some(&cls) = self.exact.get(&(scope_id, canon)) {
+        return cls.map(|c| (scope_id, c));
       }
       if first_digit < canon.len() {
         for cut in first_digit..canon.len() {
@@ -629,16 +640,18 @@ fn resolve_decl_scope(
           }
           if let Ok(idx) = suffix.parse::<u32>() {
             let prefix = &canon[..cut];
-            if d.param_decls.iter().any(|(p, cnt)| p == prefix && idx < *cnt) {
-              return d.class.map(|c| (scope_id, c));
+            if let Some(&(cnt, cls)) = self.param.get(&(scope_id, prefix)) {
+              if idx < cnt {
+                return cls.map(|c| (scope_id, c));
+              }
             }
           }
         }
       }
-    }
-    match scope_parents.get(scope_id).copied().flatten() {
-      Some(parent) => scope_id = parent,
-      None => return None,
+      match scope_parents.get(scope_id).copied().flatten() {
+        Some(parent) => scope_id = parent,
+        None => return None,
+      }
     }
   }
 }
@@ -703,13 +716,14 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
     );
     let entry_set: BTreeSet<&str> = kernel.entry_defined_regs.iter().copied().collect();
 
+    let decl_idx = ScannedDeclIndex::build(&sk.decls);
     // Map each liveness reg id -> `(decl_scope, name, RegClass)` for registers declared in body `.reg`.
     let mut id_meta: Vec<Option<(usize, String, RegClass)>> = vec![None; liv.num_regs];
     for (id, &(sc, name)) in liv.id_names.iter().enumerate() {
       if sc == 0 && entry_set.contains(name) {
         continue;
       }
-      if let Some((dsc, cls)) = resolve_decl_scope(&sk.decls, &sk.scope_parents, sc, name) {
+      if let Some((dsc, cls)) = decl_idx.resolve(&sk.scope_parents, sc, name) {
         if dsc == 0 && entry_set.contains(name) {
           continue;
         }
@@ -717,39 +731,45 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       }
     }
 
-    // Build per-class interference adjacency sets from backward liveness walk (fixing dead-def leak).
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); liv.num_regs];
-    let add_clique = |bits: &[u64], adj: &mut [BTreeSet<usize>]| {
-      let mut live_ids: Vec<usize> = Vec::new();
+    // Build per-class interference adjacency via O(N * L) def-vs-live edges (plus entry/live-in cliques).
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); liv.num_regs];
+    let add_edges_from = |d: usize, bits: &[u64], adj: &mut [Vec<usize>]| {
+      let Some((_, _, cls_d)) = id_meta[d] else {
+        return;
+      };
       for (w, &word) in bits.iter().enumerate() {
         let mut x = word;
         while x != 0 {
           let tz = x.trailing_zeros() as usize;
-          let id = w * 64 + tz;
-          if id_meta[id].is_some() {
-            live_ids.push(id);
+          let other = w * 64 + tz;
+          if other != d && id_meta[other].as_ref().is_some_and(|m| m.2 == cls_d) {
+            adj[d].push(other);
+            adj[other].push(d);
           }
           x &= x - 1;
         }
       }
-      for a_i in 0..live_ids.len() {
-        let a = live_ids[a_i];
-        let cls_a = id_meta[a].as_ref().unwrap().2;
-        for &b in &live_ids[a_i + 1..] {
-          if id_meta[b].as_ref().unwrap().2 == cls_a {
-            adj[a].insert(b);
-            adj[b].insert(a);
-          }
+    };
+
+    // Any two registers simultaneously live at kernel entry interfere (covers uninitialized reads).
+    if let Some(&entry_bid) = kernel.rpo.first() {
+      let erow = entry_bid * liv.words;
+      let entry_bits = &liv.live_in[erow..erow + liv.words];
+      for (w, &word) in entry_bits.iter().enumerate() {
+        let mut x = word;
+        while x != 0 {
+          let id = w * 64 + x.trailing_zeros() as usize;
+          add_edges_from(id, entry_bits, &mut adj);
+          x &= x - 1;
         }
       }
-    };
+    }
 
     let mut cur = vec![0u64; liv.words];
     let mut newly_added: Vec<usize> = Vec::new();
     for (bid, b) in kernel.blocks.iter().enumerate() {
       let row = bid * liv.words;
       cur.copy_from_slice(&liv.live_out[row..row + liv.words]);
-      add_clique(&cur, &mut adj);
       for idx in b.inst_range.clone().rev() {
         let dr = liv.def_offs[idx] as usize..liv.def_offs[idx + 1] as usize;
         newly_added.clear();
@@ -761,7 +781,9 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
             newly_added.push(d);
           }
         }
-        add_clique(&cur, &mut adj);
+        for &packed in &liv.def_data[dr.clone()] {
+          add_edges_from((packed >> 1) as usize, &cur, &mut adj);
+        }
         for &packed in &liv.def_data[dr] {
           if (packed & 1) != 0 {
             let d = (packed >> 1) as usize;
@@ -775,8 +797,11 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
           let u = u as usize;
           cur[u / 64] |= 1u64 << (u % 64);
         }
-        add_clique(&cur, &mut adj);
       }
+    }
+    for nbrs in &mut adj {
+      nbrs.sort_unstable();
+      nbrs.dedup();
     }
 
     // Greedy graph coloring per class (highest interference degree first, tie-break by name).
@@ -869,7 +894,7 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       if is_ptx_special_reg(canon) {
         continue;
       }
-      if let Some((dsc, _)) = resolve_decl_scope(&sk.decls, &sk.scope_parents, rref.scope_id, canon) {
+      if let Some((dsc, _)) = decl_idx.resolve(&sk.scope_parents, rref.scope_id, canon) {
         if dsc == 0 && entry_set.contains(canon) {
           continue;
         }

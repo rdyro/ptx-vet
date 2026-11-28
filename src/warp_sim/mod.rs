@@ -163,10 +163,13 @@ pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32)
     _ => 4,
   };
   let mut worst = 1u32;
-  let mut seen_words = [[0u64; 32]; 32];
+  let mut seen_words = [0u64; 128];
+  let mut next = [0xFFu8; 128];
   let mut phase_start = 0usize;
   while phase_start < 32 {
+    let mut bank_head = [0xFFu8; 32];
     let mut bank_counts = [0u8; 32];
+    let mut used = 0usize;
     for (lane, &addr) in offsets[phase_start..phase_start + phase_lanes].iter().enumerate() {
       if (active_mask & (1u32 << (phase_start + lane))) == 0 {
         continue;
@@ -176,22 +179,23 @@ pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32)
       let mut w = w_start;
       while w <= w_end {
         let bank = (w & 31) as usize;
-        let cnt = bank_counts[bank] as usize;
         let mut dup = false;
-        let lim = cnt.min(32);
-        let mut k = 0;
-        while k < lim {
-          if seen_words[bank][k] == w {
+        let mut idx = bank_head[bank];
+        while idx != 0xFF {
+          if seen_words[idx as usize] == w {
             dup = true;
             break;
           }
-          k += 1;
+          idx = next[idx as usize];
         }
         if !dup {
-          if cnt < 32 {
-            seen_words[bank][cnt] = w;
+          if used < 128 {
+            seen_words[used] = w;
+            next[used] = bank_head[bank];
+            bank_head[bank] = used as u8;
+            used += 1;
           }
-          let new_cnt = cnt + 1;
+          let new_cnt = (bank_counts[bank] as usize) + 1;
           bank_counts[bank] = new_cnt.min(255) as u8;
           if new_cnt as u32 > worst {
             worst = new_cnt as u32;
@@ -279,11 +283,20 @@ impl WarpState {
   }
 }
 
+/// Precomputed register compaction map for `!track_tags` warp simulations so registers that can
+/// never hold a non-`Unknown` value or known predicate (e.g. FP64/FP32 values) are excluded from `WarpState`.
+pub(crate) struct WarpCompactPlan {
+  pub(super) reg_map: Vec<u32>,
+  pub(super) num_slots: usize,
+  pub(super) rpo_pos: Vec<usize>,
+}
+
 /// Dense register-interned 32-lane evaluator state borrowing `kernel.scoped_regs` (zero re-interning).
 pub(crate) struct WarpSim<'a> {
   pub(super) warp_id: u64,
   pub(super) cta_dims: [u64; 3],
   pub(super) scoped_regs: &'a ScopedRegIndex<'a>,
+  pub(super) reg_map: Option<&'a [u32]>,
   pub(super) lane_pool: Vec<Lanes>,
   pub(crate) state: WarpState,
   pub(super) next_anon_base: u16,
@@ -387,21 +400,33 @@ pub(crate) fn build_rpo_pos(kernel: &KernelIr<'_>) -> Vec<usize> {
 /// Run a fast CFG-aware 32-lane warp simulation over `kernel` (RPO order) to compute exact
 /// SMEM bank-conflict wavefront counts and alignment for every analyzable SMEM instruction.
 pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
-  let mut report = WarpAnalysis {
-    kernel: kernel.name.to_string(),
-    warp_id,
-    ..WarpAnalysis::default()
-  };
   let has_smem_op = kernel.instructions.iter().any(|i| {
     (matches!(i.opcode, "ld" | "st") && i.state_space == StateSpace::Shared)
       || matches!(i.opcode, "ldmatrix" | "stmatrix")
   });
   if kernel.blocks.is_empty() || kernel.instructions.is_empty() || !has_smem_op {
-    return report;
+    return WarpAnalysis {
+      kernel: kernel.name.to_string(),
+      warp_id,
+      ..WarpAnalysis::default()
+    };
   }
+  let plan = WarpCompactPlan::build(kernel);
+  analyze_warp_smem_with_plan(kernel, &plan, warp_id, true)
+}
 
-  let mut sim = WarpSim::new(kernel, warp_id, false);
-  let rpo_pos = build_rpo_pos(kernel);
+pub(crate) fn analyze_warp_smem_with_plan(
+  kernel: &KernelIr<'_>,
+  plan: &WarpCompactPlan,
+  warp_id: u32,
+  collect_opcodes: bool,
+) -> WarpAnalysis {
+  let mut report = WarpAnalysis {
+    kernel: if collect_opcodes { kernel.name.to_string() } else { String::new() },
+    warp_id,
+    ..WarpAnalysis::default()
+  };
+  let mut sim = WarpSim::new_compact(kernel, plan, warp_id);
   let mut block_in: Vec<Option<WarpState>> = vec![None; kernel.blocks.len()];
   let entry_bid = kernel.rpo[0];
   block_in[entry_bid] = Some(std::mem::replace(&mut sim.state, WarpState::new(0, false)));
@@ -456,7 +481,7 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
               inst_idx: idx,
               line: inst.line,
               loop_depth: inst.loop_depth,
-              opcode: inst.raw_opcode.to_string(),
+              opcode: if collect_opcodes { inst.raw_opcode.to_string() } else { String::new() },
               bytes_per_lane: bytes,
               active_lanes: active_mask.count_ones(),
               bank_ways,
@@ -469,7 +494,7 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
       }
       sim.step_inst(inst, sc);
     }
-    propagate_to_succs(kernel, &rpo_pos, bid, &mut sim, &mut block_in);
+    propagate_to_succs(kernel, &plan.rpo_pos, bid, &mut sim, &mut block_in);
   }
   report
 }

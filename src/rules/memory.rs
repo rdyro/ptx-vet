@@ -371,101 +371,187 @@ impl Rule for ManualGmemToSmemRule {
     if !ctx.arch.has_cp_async() || kernel.scoped_regs.num_regs == 0 {
       return Vec::new();
     }
+    let has_gmem_ld = kernel
+      .instructions
+      .iter()
+      .any(|i| i.opcode == "ld" && i.state_space == StateSpace::Global);
+    let has_smem_st = kernel
+      .instructions
+      .iter()
+      .any(|i| (i.opcode == "st" && i.state_space == StateSpace::Shared) || i.opcode == "stmatrix");
+    if !has_gmem_ld || !has_smem_st {
+      return Vec::new();
+    }
 
     let num_regs = kernel.scoped_regs.num_regs;
-    let step_inst = |idx: usize, tainted: &mut [bool]| {
-      let inst = &kernel.instructions[idx];
+    let words = num_regs.div_ceil(64);
+    let nb = kernel.blocks.len();
+
+    // Pre-encode per-instruction transfers once (zero HashMap lookups during fixed-point).
+    #[derive(Clone, Copy)]
+    enum StepKind {
+      Noop,
+      SetDst,
+      Copy { clear_if_clean: bool },
+      ClearDst,
+    }
+    #[derive(Clone, Copy)]
+    struct EncInst {
+      kind: StepKind,
+      src_start: u32,
+      src_end: u32,
+      dst_start: u32,
+      dst_end: u32,
+    }
+    let mut enc: Vec<EncInst> = Vec::with_capacity(kernel.instructions.len());
+    let mut src_pool: Vec<u32> = Vec::new();
+    let mut dst_pool: Vec<u32> = Vec::new();
+    for (idx, inst) in kernel.instructions.iter().enumerate() {
       let sc = kernel.inst_scopes[idx];
-      if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
+      let src_start = src_pool.len() as u32;
+      let dst_start = dst_pool.len() as u32;
+      let kind = if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
         inst.for_each_dst_reg(|r| {
           if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-            tainted[id] = true;
+            dst_pool.push(id as u32);
           }
         });
-        return;
-      }
-      if inst.opcode == "mov" {
+        StepKind::SetDst
+      } else if inst.opcode == "mov" {
         if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-          let mut src_taint = false;
           src.for_each_reg(|r| {
             if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-              if tainted[id] {
-                src_taint = true;
-              }
+              src_pool.push(id as u32);
             }
           });
-          if src_taint {
-            dst.for_each_reg(|r| {
-              if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-                tainted[id] = true;
-              }
-            });
-            return;
-          }
+          dst.for_each_reg(|r| {
+            if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+              dst_pool.push(id as u32);
+            }
+          });
         }
+        StepKind::Copy { clear_if_clean: inst.predicate.is_none() }
       } else if inst.opcode == "selp" {
-        let mut src_taint = false;
         for oi in [1usize, 2usize] {
           if let Some(op) = inst.operands.get(oi) {
             op.for_each_reg(|r| {
               if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-                if tainted[id] {
-                  src_taint = true;
-                }
+                src_pool.push(id as u32);
               }
             });
           }
         }
-        if src_taint {
-          inst.for_each_dst_reg(|r| {
-            if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-              tainted[id] = true;
-            }
-          });
-          return;
-        }
-      }
-      if inst.predicate.is_none() {
         inst.for_each_dst_reg(|r| {
           if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-            tainted[id] = false;
+            dst_pool.push(id as u32);
           }
         });
+        StepKind::Copy { clear_if_clean: inst.predicate.is_none() }
+      } else if inst.predicate.is_none() {
+        inst.for_each_dst_reg(|r| {
+          if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+            dst_pool.push(id as u32);
+          }
+        });
+        if dst_pool.len() as u32 > dst_start {
+          StepKind::ClearDst
+        } else {
+          StepKind::Noop
+        }
+      } else {
+        StepKind::Noop
+      };
+      enc.push(EncInst {
+        kind,
+        src_start,
+        src_end: src_pool.len() as u32,
+        dst_start,
+        dst_end: dst_pool.len() as u32,
+      });
+    }
+
+    let step_enc = |e: &EncInst, tainted: &mut [u64]| match e.kind {
+      StepKind::Noop => {}
+      StepKind::SetDst => {
+        for &d in &dst_pool[e.dst_start as usize..e.dst_end as usize] {
+          let id = d as usize;
+          tainted[id / 64] |= 1u64 << (id % 64);
+        }
+      }
+      StepKind::ClearDst => {
+        for &d in &dst_pool[e.dst_start as usize..e.dst_end as usize] {
+          let id = d as usize;
+          tainted[id / 64] &= !(1u64 << (id % 64));
+        }
+      }
+      StepKind::Copy { clear_if_clean } => {
+        let src_taint = src_pool[e.src_start as usize..e.src_end as usize]
+          .iter()
+          .any(|&s| (tainted[(s as usize) / 64] & (1u64 << ((s as usize) % 64))) != 0);
+        if src_taint {
+          for &d in &dst_pool[e.dst_start as usize..e.dst_end as usize] {
+            let id = d as usize;
+            tainted[id / 64] |= 1u64 << (id % 64);
+          }
+        } else if clear_if_clean {
+          for &d in &dst_pool[e.dst_start as usize..e.dst_end as usize] {
+            let id = d as usize;
+            tainted[id / 64] &= !(1u64 << (id % 64));
+          }
+        }
       }
     };
 
-    let nb = kernel.blocks.len();
-    let mut out_states: Vec<Vec<bool>> = vec![vec![false; num_regs]; nb];
-    let mut cur = vec![false; num_regs];
+    let mut out_bits = vec![0u64; nb * words];
+    let mut cur = vec![0u64; words];
+    let mut dirty = vec![true; nb];
     let max_iters = nb.saturating_mul(2).max(32);
-    let mut changed = true;
     let mut iter = 0usize;
-    while changed && iter < max_iters {
-      changed = false;
+    while iter < max_iters {
+      let mut any_changed = false;
       iter += 1;
       for &bid in &kernel.rpo {
-        cur.fill(false);
+        if !dirty[bid] {
+          continue;
+        }
+        dirty[bid] = false;
+        cur.fill(0);
         for &p in &kernel.blocks[bid].preds {
-          for (c, &pv) in cur.iter_mut().zip(out_states[p].iter()) {
-            *c |= pv;
+          let prow = p * words;
+          for w in 0..words {
+            cur[w] |= out_bits[prow + w];
           }
         }
-        for idx in kernel.blocks[bid].inst_range.clone() {
-          step_inst(idx, &mut cur);
+        for e in &enc[kernel.blocks[bid].inst_range.clone()] {
+          step_enc(e, &mut cur);
         }
-        if out_states[bid] != cur {
-          out_states[bid].copy_from_slice(&cur);
-          changed = true;
+        let row = bid * words;
+        let mut blk_changed = false;
+        for w in 0..words {
+          if cur[w] != out_bits[row + w] {
+            out_bits[row + w] = cur[w];
+            blk_changed = true;
+          }
         }
+        if blk_changed {
+          any_changed = true;
+          for &s in &kernel.blocks[bid].succs {
+            dirty[s] = true;
+          }
+        }
+      }
+      if !any_changed {
+        break;
       }
     }
 
     let mut hits: Vec<&Instruction<'_>> = Vec::new();
     for &bid in &kernel.rpo {
-      cur.fill(false);
+      cur.fill(0);
       for &p in &kernel.blocks[bid].preds {
-        for (c, &pv) in cur.iter_mut().zip(out_states[p].iter()) {
-          *c |= pv;
+        let prow = p * words;
+        for w in 0..words {
+          cur[w] |= out_bits[prow + w];
         }
       }
       for idx in kernel.blocks[bid].inst_range.clone() {
@@ -478,7 +564,7 @@ impl Rule for ManualGmemToSmemRule {
             let mut hit = false;
             val_op.for_each_reg(|r| {
               if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-                if cur[id] {
+                if (cur[id / 64] & (1u64 << (id % 64))) != 0 {
                   hit = true;
                 }
               }
@@ -488,7 +574,7 @@ impl Rule for ManualGmemToSmemRule {
             }
           }
         } else {
-          step_inst(idx, &mut cur);
+          step_enc(&enc[idx], &mut cur);
         }
       }
     }

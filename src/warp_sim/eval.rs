@@ -3,8 +3,62 @@
 use crate::ir::{DataType, Instruction, KernelIr, Operand, StateSpace};
 
 use super::{
-  canonical_sym_base, Lanes, RegSlot, RegTags, RegVal, ValKind, WarpSim, WarpState, TAG_ACC_BIT,
+  build_rpo_pos, canonical_sym_base, Lanes, RegSlot, RegTags, RegVal, ValKind, WarpCompactPlan,
+  WarpSim, WarpState, TAG_ACC_BIT,
 };
+
+fn can_produce_non_unknown(inst: &Instruction<'_>) -> bool {
+  match inst.opcode {
+    "mov" | "cvta" | "not" | "lop3" | "prmt" | "selp" | "shfl" | "elect" => true,
+    "cvt" => {
+      let mut dt_first: Option<DataType> = None;
+      let mut dt_last: Option<DataType> = None;
+      for &m in &inst.modifiers {
+        if let Some(dt) = DataType::parse(m) {
+          if dt_first.is_none() {
+            dt_first = Some(dt);
+          }
+          dt_last = Some(dt);
+        }
+      }
+      let dst_dt = dt_first.or(inst.dtype);
+      let src_dt = dt_last.or(dst_dt);
+      !(dst_dt.is_some_and(DataType::is_float) || src_dt.is_some_and(DataType::is_float))
+    }
+    "add" | "sub" | "mul" | "and" | "or" | "xor" | "shl" | "shr" | "div" | "rem" => {
+      inst.dtype == Some(DataType::Pred)
+        || (!inst.dtype.is_some_and(DataType::is_float) && inst.dtype.map_or(32, DataType::bit_width) <= 64)
+    }
+    "mad" => !inst.dtype.is_some_and(DataType::is_float) && inst.dtype.map_or(32, DataType::bit_width) <= 64,
+    "setp" => {
+      inst.predicate.is_none() && inst.operands.len() == 3 && !inst.dtype.is_some_and(DataType::is_float)
+    }
+    "ld" => inst.state_space == StateSpace::Param,
+    _ => false,
+  }
+}
+
+impl WarpCompactPlan {
+  pub(crate) fn build(kernel: &KernelIr<'_>) -> Self {
+    let mut reg_map = vec![u32::MAX; kernel.scoped_regs.num_regs];
+    let mut num_slots = 0usize;
+    for (idx, inst) in kernel.instructions.iter().enumerate() {
+      if !can_produce_non_unknown(inst) {
+        continue;
+      }
+      let sc = kernel.inst_scopes[idx];
+      inst.for_each_dst_reg(|r| {
+        if let Some(raw_id) = kernel.scoped_regs.lookup(r, sc) {
+          if reg_map[raw_id] == u32::MAX {
+            reg_map[raw_id] = num_slots as u32;
+            num_slots += 1;
+          }
+        }
+      });
+    }
+    Self { reg_map, num_slots, rpo_pos: build_rpo_pos(kernel) }
+  }
+}
 
 impl<'a> WarpSim<'a> {
   pub(crate) fn new(kernel: &'a KernelIr<'a>, warp_id: u32, track_tags: bool) -> Self {
@@ -16,10 +70,28 @@ impl<'a> WarpSim<'a> {
       warp_id: u64::from(warp_id),
       cta_dims,
       scoped_regs: &kernel.scoped_regs,
+      reg_map: None,
       lane_pool: Vec::with_capacity(64),
       state: WarpState::new(kernel.scoped_regs.num_regs, track_tags),
       next_anon_base: 1,
       track_tags,
+    }
+  }
+
+  pub(crate) fn new_compact(kernel: &'a KernelIr<'a>, plan: &'a WarpCompactPlan, warp_id: u32) -> Self {
+    let cta_dims = match kernel.directives.reqntid.or(kernel.directives.maxntid) {
+      Some(d) => [u64::from(d[0].max(1)), u64::from(d[1].max(1)), u64::from(d[2].max(1))],
+      None => [u64::from(warp_id).saturating_add(1).saturating_mul(32).max(128), 1, 1],
+    };
+    Self {
+      warp_id: u64::from(warp_id),
+      cta_dims,
+      scoped_regs: &kernel.scoped_regs,
+      reg_map: Some(&plan.reg_map),
+      lane_pool: Vec::with_capacity(64),
+      state: WarpState::new(plan.num_slots, false),
+      next_anon_base: 1,
+      track_tags: false,
     }
   }
 
@@ -63,7 +135,14 @@ impl<'a> WarpSim<'a> {
 
   #[inline]
   pub(crate) fn lookup(&self, r: &str, sc: usize) -> Option<usize> {
-    self.scoped_regs.lookup(r, sc)
+    let raw = self.scoped_regs.lookup(r, sc)?;
+    match self.reg_map {
+      Some(map) => {
+        let m = map[raw];
+        (m != u32::MAX).then_some(m as usize)
+      }
+      None => Some(raw),
+    }
   }
 
   #[inline]

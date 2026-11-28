@@ -1,6 +1,6 @@
-use crate::ir::KernelIr;
+use crate::ir::{KernelIr, StateSpace};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
-use crate::warp_sim::{analyze_warp_smem, probe_warps};
+use crate::warp_sim::{analyze_warp_smem_with_plan, probe_warps, WarpCompactPlan};
 
 /// 32-lane warp address evaluator checking exact SMEM bank conflicts and vector/matrix alignment.
 pub struct SmemBankConflictSimRule;
@@ -20,11 +20,22 @@ impl Rule for SmemBankConflictSimRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
+      return Vec::new();
+    }
+    let has_smem_op = kernel.instructions.iter().any(|i| {
+      (matches!(i.opcode, "ld" | "st") && i.state_space == StateSpace::Shared)
+        || matches!(i.opcode, "ldmatrix" | "stmatrix")
+    });
+    if !has_smem_op {
+      return Vec::new();
+    }
+    let plan = WarpCompactPlan::build(kernel);
     let cta_threads = kernel.directives.threads_per_cta().unwrap_or(0);
     let (probes, n_probes) = probe_warps(cta_threads);
     let mut first_warn: Option<Vec<Finding>> = None;
     for &wid in &probes[..n_probes] {
-      let report = analyze_warp_smem(kernel, wid);
+      let report = analyze_warp_smem_with_plan(kernel, &plan, wid, false);
       let fs = findings_for_report(self.id(), kernel, &report);
       if fs.iter().any(|f| f.severity == Severity::Reject) {
         return fs;
@@ -45,18 +56,18 @@ fn findings_for_report(rule_id: &str, kernel: &KernelIr<'_>, report: &crate::war
   // 1. Misaligned matrix or vector SMEM access (always Reject).
   if let Some(bad) = report.accesses.iter().find(|a| a.misaligned_lanes > 0) {
     let align = bad.bytes_per_lane.min(16);
-    let inst_str = kernel.instructions[bad.inst_idx].format_short();
+    let inst = &kernel.instructions[bad.inst_idx];
     return vec![Finding {
       rule_id: rule_id.into(),
       severity: Severity::Reject,
       kernel: kernel.name.to_string(),
       line: bad.line,
       loop_depth: bad.loop_depth,
-      instruction: inst_str,
+      instruction: inst.format_short(),
       count: report.misaligned_ops,
       why_slow: format!(
         "32-lane warp simulation found {}/{} active lanes misaligned for {}-byte alignment on {}; misaligned shared-memory accesses trap or fault at runtime.",
-        bad.misaligned_lanes, bad.active_lanes, align, bad.opcode
+        bad.misaligned_lanes, bad.active_lanes, align, inst.raw_opcode
       ),
       mgpu_fix: format!(
         "Ensure SMEM base and per-lane offsets are multiples of {} bytes (e.g. 16-byte aligned row pointers for ldmatrix/stmatrix and v4 loads).",
@@ -69,17 +80,18 @@ fn findings_for_report(rule_id: &str, kernel: &KernelIr<'_>, report: &crate::war
   let severe: Vec<_> =
     report.accesses.iter().filter(|a| a.loop_depth >= 1 && a.bank_ways >= 8).collect();
   if let Some(worst) = severe.iter().max_by_key(|a| a.bank_ways) {
+    let inst = &kernel.instructions[worst.inst_idx];
     return vec![Finding {
       rule_id: rule_id.into(),
       severity: Severity::Reject,
       kernel: kernel.name.to_string(),
       line: worst.line,
       loop_depth: worst.loop_depth,
-      instruction: kernel.instructions[worst.inst_idx].format_short(),
+      instruction: inst.format_short(),
       count: severe.len(),
       why_slow: format!(
         "32-lane warp simulation measured a {}-way SMEM bank conflict inside a loop on {}, serializing shared-memory throughput by {}x.",
-        worst.bank_ways, worst.opcode, worst.bank_ways
+        worst.bank_ways, inst.raw_opcode, worst.bank_ways
       ),
       mgpu_fix: "Apply plgpu.SwizzleTransform(128/64/32) or pad/permute SMEM tile columns so the 32 lanes spread across distinct 32-bit banks.".into(),
     }];
@@ -88,17 +100,18 @@ fn findings_for_report(rule_id: &str, kernel: &KernelIr<'_>, report: &crate::war
   let moderate: Vec<_> =
     report.accesses.iter().filter(|a| a.loop_depth >= 1 && a.bank_ways >= 4).collect();
   if let Some(worst) = moderate.iter().max_by_key(|a| a.bank_ways) {
+    let inst = &kernel.instructions[worst.inst_idx];
     return vec![Finding {
       rule_id: rule_id.into(),
       severity: Severity::Warn,
       kernel: kernel.name.to_string(),
       line: worst.line,
       loop_depth: worst.loop_depth,
-      instruction: kernel.instructions[worst.inst_idx].format_short(),
+      instruction: inst.format_short(),
       count: moderate.len(),
       why_slow: format!(
         "32-lane warp simulation measured a {}-way SMEM bank conflict inside a loop on {}, reducing shared-memory bandwidth by {}x.",
-        worst.bank_ways, worst.opcode, worst.bank_ways
+        worst.bank_ways, inst.raw_opcode, worst.bank_ways
       ),
       mgpu_fix: "Adjust SMEM swizzle/padding or column permutation so adjacent warp lanes map to distinct 32-bit banks.".into(),
     }];
