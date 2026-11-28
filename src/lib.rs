@@ -1,6 +1,7 @@
 pub mod cfg;
 pub mod ir;
 pub mod lexer;
+pub mod liveness_report;
 pub mod parser;
 pub mod ptxas;
 pub mod report;

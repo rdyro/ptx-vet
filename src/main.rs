@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use ptx_vet::ir::Arch;
+use ptx_vet::liveness_report::{analyze_reg_pressure, RegPressureReport};
 use ptx_vet::parser::parse_ptx;
 use ptx_vet::report::{json_escape, VetReport};
 use ptx_vet::rules::custom::parse_rule_file;
@@ -28,6 +29,7 @@ fn print_usage() {
        --enable <r1,r2,...>      Opt into specific strict/ml rule IDs (comma-separated, repeatable)\n  \
        --only <r1,r2,...>        Run only specified rule IDs (comma-separated, repeatable)\n  \
        --ptxas                   Also run `ptxas -v` ground-truth pass (physical regs, real spills, SMEM, occupancy %)\n  \
+       --reg-report              Print per-line live-register heatmap, peak hotspots, and occupancy cliff hints\n  \
        --warp-report             Print 32-lane SMEM bank-conflict and alignment simulation summary and exit\n  \
        --diff-layout <file.ptx>  Compare 32-lane MMA input & SMEM store layouts of <orig.ptx> against <file.ptx>\n  \
        --warp <id>               Warp ID to simulate for --warp-report and --diff-layout (default: 0)\n  \
@@ -119,6 +121,7 @@ fn main() -> ExitCode {
   let mut json_out = false;
   let mut deny_warnings = false;
   let mut list_rules = false;
+  let mut reg_report = false;
   let mut warp_report = false;
   let mut diff_layout_path: Option<String> = None;
   let mut warp_id: u32 = 0;
@@ -199,6 +202,12 @@ fn main() -> ExitCode {
           return code;
         }
         opts.run_ptxas = true;
+      }
+      "--reg-report" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
+        reg_report = true;
       }
       "--warp-report" => {
         if let Err(code) = reject_val(flag, inline_val) {
@@ -411,14 +420,114 @@ fn main() -> ExitCode {
     return ExitCode::from(2);
   }
 
-  if diff_layout_path.is_some() && warp_report {
-    eprintln!("error: --diff-layout and --warp-report are mutually exclusive");
+  let report_modes = usize::from(diff_layout_path.is_some()) + usize::from(warp_report) + usize::from(reg_report);
+  if report_modes > 1 {
+    eprintln!("error: --diff-layout, --warp-report, and --reg-report are mutually exclusive");
     return ExitCode::from(2);
   }
 
   if input_paths.len() > 1 && input_paths.iter().any(|p| p == "-") {
     eprintln!("error: cannot combine stdin '-' with multiple input files");
     return ExitCode::from(2);
+  }
+
+  if reg_report {
+    if input_paths.len() <= 1 {
+      let src = match read_single_input(input_paths.first().map(String::as_str)) {
+        Ok(s) => s,
+        Err(msg) => {
+          eprintln!("{msg}");
+          return ExitCode::from(2);
+        }
+      };
+      let module = match parse_ptx(&src) {
+        Ok(m) => m,
+        Err(e) => {
+          eprintln!("error: {e}");
+          return ExitCode::from(2);
+        }
+      };
+      if module.kernels.is_empty() && module.version.is_none() {
+        eprintln!("error: input contains no PTX directives or kernels");
+        return ExitCode::from(2);
+      }
+      let arch = opts.arch_override.unwrap_or(module.arch);
+      let reports: Vec<RegPressureReport> = module
+        .kernels
+        .iter()
+        .filter(|k| k.is_entry || opts.check_device_funcs)
+        .map(|k| analyze_reg_pressure(k, arch))
+        .collect();
+      if json_out {
+        let mut s = String::from("[");
+        for (idx, r) in reports.iter().enumerate() {
+          if idx > 0 {
+            s.push(',');
+          }
+          s.push_str(&r.to_json());
+        }
+        s.push(']');
+        println!("{s}");
+      } else {
+        for r in &reports {
+          print!("{}", r.format_pretty());
+        }
+      }
+      return ExitCode::SUCCESS;
+    }
+
+    let results: Vec<Result<(String, Vec<RegPressureReport>), String>> =
+      parallel_map(&input_paths, jobs, |path| {
+        let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
+        let module = parse_ptx(&src).map_err(|e| format!("error in '{path}': {e}"))?;
+        if module.kernels.is_empty() && module.version.is_none() {
+          return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
+        }
+        let arch = opts.arch_override.unwrap_or(module.arch);
+        let reps = module
+          .kernels
+          .iter()
+          .filter(|k| k.is_entry || opts.check_device_funcs)
+          .map(|k| analyze_reg_pressure(k, arch))
+          .collect();
+        Ok((path.clone(), reps))
+      });
+    let mut all_ok = Vec::with_capacity(results.len());
+    for res in results {
+      match res {
+        Ok(pair) => all_ok.push(pair),
+        Err(msg) => {
+          eprintln!("{msg}");
+          return ExitCode::from(2);
+        }
+      }
+    }
+    if json_out {
+      let mut s = String::from("[");
+      for (idx, (path, reps)) in all_ok.iter().enumerate() {
+        if idx > 0 {
+          s.push(',');
+        }
+        s.push_str(&format!("{{\"file\":{},\"kernels\":[", json_escape(path)));
+        for (kidx, r) in reps.iter().enumerate() {
+          if kidx > 0 {
+            s.push(',');
+          }
+          s.push_str(&r.to_json());
+        }
+        s.push_str("]}");
+      }
+      s.push(']');
+      println!("{s}");
+    } else {
+      for (path, reps) in &all_ok {
+        println!("=== {path} ===");
+        for r in reps {
+          print!("{}", r.format_pretty());
+        }
+      }
+    }
+    return ExitCode::SUCCESS;
   }
 
   if let Some(edited_path) = diff_layout_path {
