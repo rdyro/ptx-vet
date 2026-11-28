@@ -4,6 +4,18 @@ Lightning-fast NVIDIA PTX correctness & performance spot-check for agentic workf
 
 Zero-dependency static verifier for raw PTX, NVCC PTX, ThunderKittens, and Mosaic GPU (Pallas) kernels targeting NVIDIA Turing (`sm_75`) through Blackwell (`sm_100a`/`sm_103a`/`sm_120a`) and Rubin (`sm_107a`/`sm_130a`). Builds a typed IR (CFG, dominators, natural loops, scoped register liveness) with 37 static rules, 32-lane warp SMEM simulation, symbolic Tensor Core fragment tracking, `cp.async`/barrier stage tracking, and an opt-in `ptxas -v` pass.
 
+## Interactive Guide
+
+**[PTX Verification in Practice (`docs/guide.html`)](docs/guide.html)**: a self-contained, single-file interactive handbook shipped directly in this repository:
+
+- **Architecture & Profiles**: IR pipeline, CFG/loop/liveness passes, verification profiles, and SM target matrix.
+- **Interactive Rule Explorer**: searchable, filterable reference for all 38 built-in rules (37 static + `ptxas-physical-spill`).
+- **32-Lane SMEM Bank Lab**: live bank-conflict and swizzle visualizer across all 32 warp lanes.
+- **Live Custom-Rule Workbench**: interactive declarative TOML rule builder and compiled Rust rule walkthrough.
+- **End-to-End Case Study**: step-by-step PTX verification walkthrough using `ptx-vet` diagnostics.
+
+Open it directly in any browser after cloning (`open docs/guide.html` on macOS, `xdg-open docs/guide.html` on Linux, or via `python3 -m http.server`).
+
 ## Build
 
 ```bash
@@ -197,6 +209,7 @@ reports = vet_mgpu_kernel(fn, x, y, profile="strict", rules_files=["rules/exampl
 
 ## Companion Files
 
+- `docs/guide.html`: self-contained interactive handbook (rule explorer, 32-lane SMEM bank lab, live TOML workbench, and case study).
 - `SKILL.md`: agent workflow reference for PTX editing and verification loops.
 - `rules/example.toml`: starter declarative rule and `[config]` override template.
 - `experiments/rms_norm_sm120a/` and `experiments/mma_gemm_sm120a/`: raw PTX 8.8 `sm_120a` example kernels.

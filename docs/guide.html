@@ -1,0 +1,2953 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PTX Verification in Practice: A Guide to ptx-vet</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Code+Pro:wght@400;500;600&family=Source+Sans+3:wght@400;500;600;700&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;0,8..60,700;1,8..60,400&display=swap" rel="stylesheet">
+<style>
+:root {
+  color-scheme: light;
+  --bg: #ffffff;
+  --bg-subtle: #f7f8fa;
+  --bg-code: #f6f8fa;
+  --bg-inline: rgba(15, 23, 42, 0.045);
+  --bg-elev: #ffffff;
+  --ink: #1f2328;
+  --ink-muted: #57606a;
+  --border: #dfe4ea;
+  --border-strong: #c5ced8;
+  --accent: #2251a3;
+  --accent-hover: #173b7a;
+  --accent-soft: #edf3ff;
+  --reject: #b42318;
+  --reject-bg: #fef2f2;
+  --reject-bd: #f5c2c0;
+  --warn: #92520b;
+  --warn-bg: #fffbeb;
+  --warn-bd: #f5d896;
+  --pass: #146c43;
+  --pass-bg: #ecfdf3;
+  --pass-bd: #a7e3c1;
+  --syn-kw: #7c2d8a;
+  --syn-op: #1d4e89;
+  --syn-reg: #0f6a56;
+  --syn-num: #9a4d12;
+  --syn-cm: #6b7683;
+  --syn-dir: #8c2d3e;
+  --shadow: 0 8px 26px rgba(15, 23, 42, 0.11);
+  --font-serif: "Source Serif 4", "Iowan Old Style", Charter, Georgia, serif;
+  --font-sans: "Source Sans 3", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Source Code Pro", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sidebar-w: 264px;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #13161b;
+  --bg-subtle: #191d24;
+  --bg-code: #1c2129;
+  --bg-inline: rgba(255, 255, 255, 0.065);
+  --bg-elev: #1e242e;
+  --ink: #e5e9f0;
+  --ink-muted: #97a3b3;
+  --border: #2a313d;
+  --border-strong: #3b4556;
+  --accent: #7da8ff;
+  --accent-hover: #a5c3ff;
+  --accent-soft: #1b2840;
+  --reject: #ff7b72;
+  --reject-bg: #2e1619;
+  --reject-bd: #6b2930;
+  --warn: #f0b849;
+  --warn-bg: #2c2312;
+  --warn-bd: #634c1c;
+  --pass: #4fd18b;
+  --pass-bg: #12291e;
+  --pass-bd: #21573c;
+  --syn-kw: #d29bfd;
+  --syn-op: #79b8ff;
+  --syn-reg: #56d3b4;
+  --syn-num: #f0a868;
+  --syn-cm: #7c8798;
+  --syn-dir: #f28b9c;
+  --shadow: 0 10px 30px rgba(0, 0, 0, 0.48);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; font-size: 16.5px; }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition-duration: 0.01ms !important; }
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-serif);
+  line-height: 1.66;
+  -webkit-font-smoothing: antialiased;
+}
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+
+/* Layout */
+.layout { display: flex; min-height: 100vh; }
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  width: var(--sidebar-w);
+  flex-shrink: 0;
+  background: var(--bg-subtle);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: 1.25rem 1rem 1rem;
+  overflow-y: auto;
+  font-family: var(--font-sans);
+  z-index: 40;
+}
+.sidebar-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 0.5rem; }
+.sidebar-close { display: none; }
+.sidebar-backdrop { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); z-index: 35; }
+.sidebar-backdrop.open { display: block; }
+
+.book-title {
+  font-family: var(--font-serif);
+  font-size: 1.04rem;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--ink);
+  text-decoration: none;
+  display: block;
+  margin-bottom: 0.2rem;
+}
+.book-sub {
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  margin: 0 0 0.95rem;
+  padding-bottom: 0.85rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.toc-list { list-style: none; margin: 0; padding: 0; flex: 1; }
+.toc-list li { margin: 0.12rem 0; }
+.toc-link {
+  display: flex;
+  gap: 0.45rem;
+  align-items: baseline;
+  padding: 0.34rem 0.55rem;
+  border-radius: 5px;
+  color: var(--ink-muted);
+  text-decoration: none;
+  font-size: 0.88rem;
+  line-height: 1.35;
+  transition: background 0.12s, color 0.12s;
+}
+.toc-link:hover { background: var(--accent-soft); color: var(--ink); }
+.toc-link.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.toc-num { font-variant-numeric: tabular-nums; opacity: 0.7; min-width: 1.1rem; }
+
+.sidebar-foot {
+  margin-top: 1rem;
+  padding-top: 0.8rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.77rem;
+  color: var(--ink-muted);
+}
+
+.topbar-mobile {
+  display: none;
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+  padding: 0.65rem 1rem;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-sans);
+}
+.topbar-mobile .brand { font-family: var(--font-serif); font-weight: 700; font-size: 0.98rem; }
+
+.content-wrap {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
+  padding: 2.4rem clamp(1.25rem, 4.5vw, 4rem) 4rem;
+}
+.book { max-width: 54rem; margin: 0 auto; min-width: 0; }
+
+/* Book Typography */
+h1, h2, h3 {
+  font-family: var(--font-serif);
+  color: var(--ink);
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+h1 { font-size: clamp(1.9rem, 3.2vw, 2.45rem); margin: 0 0 0.5rem; font-weight: 700; }
+.lead { font-size: 1.07rem; color: var(--ink-muted); margin: 0 0 1.2rem; }
+h2 {
+  font-size: 1.52rem;
+  margin: 3rem 0 0.75rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--border);
+}
+main section[id] { scroll-margin-top: 1.5rem; }
+h2 .ch-num { color: var(--accent); font-weight: 600; margin-right: 0.35rem; }
+h3 { font-size: 1.14rem; margin: 1.55rem 0 0.45rem; font-weight: 600; }
+p { margin: 0 0 0.9rem; text-wrap: pretty; }
+a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+a:hover { color: var(--accent-hover); }
+
+code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: var(--bg-inline);
+  padding: 0.04em 0.18em;
+  border-radius: 3px;
+}
+pre {
+  margin: 0;
+  padding: 0.8rem 0.95rem;
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.795rem;
+  line-height: 1.52;
+  tab-size: 2;
+}
+pre code { background: none; padding: 0; font-size: inherit; }
+
+/* Verso-style Interactive Term Footnotes */
+.term {
+  border-bottom: 1.5px dotted var(--accent);
+  cursor: pointer;
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 2px;
+  transition: background 0.12s;
+}
+.term:hover, .term.pinned { background: var(--accent-soft); }
+
+.popover {
+  position: fixed;
+  z-index: 100;
+  max-width: min(350px, calc(100vw - 24px));
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  box-shadow: var(--shadow);
+  padding: 0.65rem 0.82rem;
+  font-family: var(--font-sans);
+  font-size: 0.84rem;
+  line-height: 1.48;
+  display: none;
+}
+.popover.open { display: block; }
+.popover::before {
+  content: "";
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  background: var(--bg-elev);
+  border-left: 1px solid var(--border-strong);
+  border-top: 1px solid var(--border-strong);
+  left: var(--arrow-x, 20px);
+  transform: rotate(45deg);
+}
+.popover.below::before { top: -5.5px; }
+.popover.above::before { bottom: -5.5px; transform: rotate(225deg); }
+.popover-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.6rem; margin-bottom: 0.25rem; }
+.popover-title { font-family: var(--font-mono); font-weight: 600; color: var(--accent); font-size: 0.82rem; }
+.popover-tag { font-size: 0.69rem; color: var(--ink-muted); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+.popover-pin { font-size: 0.68rem; color: var(--ink-muted); margin-top: 0.35rem; }
+
+/* Callout & Disclosure */
+.note {
+  border-left: 3px solid var(--accent);
+  background: var(--bg-subtle);
+  padding: 0.75rem 1rem;
+  border-radius: 0 6px 6px 0;
+  margin: 1rem 0 1.2rem;
+  font-size: 0.94rem;
+}
+.note-title {
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--accent);
+  display: block;
+  margin-bottom: 0.25rem;
+}
+.ptx-key {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.15fr);
+  gap: 0.35rem 1rem;
+  margin-top: 0.45rem;
+  font-family: var(--font-sans);
+  font-size: 0.84rem;
+}
+
+details.aside {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  padding: 0.55rem 0.85rem;
+  margin: 0.9rem 0;
+}
+details.aside summary {
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: 0.88rem;
+  color: var(--accent);
+  list-style: none;
+}
+details.aside summary::before { content: "+ "; font-family: var(--font-mono); }
+details.aside[open] summary::before { content: "- "; }
+details.aside > div { margin-top: 0.55rem; font-size: 0.92rem; }
+
+/* Quiet Monograph Metadata Strip */
+.meta-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  margin: 1rem 0 1.25rem;
+  padding: 0.65rem 0;
+  font-family: var(--font-sans);
+}
+.meta-cell { padding: 0 0.75rem; border-left: 1px solid var(--border); }
+.meta-cell:first-child { padding-left: 0; border-left: none; }
+.meta-val { font-size: 1.05rem; font-weight: 700; color: var(--ink); line-height: 1.2; font-variant-numeric: tabular-nums; }
+.meta-lbl { font-size: 0.76rem; color: var(--ink-muted); margin-top: 0.1rem; }
+
+/* Buttons & Badges */
+.btn {
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  font-weight: 600;
+  padding: 0.34rem 0.68rem;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.btn:hover { background: var(--bg-subtle); border-color: var(--accent); }
+.btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+[data-theme="dark"] .btn.active { color: #0e131b; }
+.btn-sm { padding: 0.22rem 0.52rem; font-size: 0.77rem; }
+
+.badge {
+  display: inline-block;
+  font-family: var(--font-sans);
+  font-size: 0.71rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  padding: 0.1rem 0.42rem;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  vertical-align: middle;
+}
+.b-reject { color: var(--reject); background: var(--reject-bg); border-color: var(--reject-bd); }
+.b-warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-bd); }
+.b-pass { color: var(--pass); background: var(--pass-bg); border-color: var(--pass-bd); }
+.b-tier { color: var(--ink-muted); background: var(--bg-subtle); border-color: var(--border); }
+.b-sm { color: var(--accent); background: var(--accent-soft); font-family: var(--font-mono); text-transform: none; }
+
+/* Chapter 1: 6-stage Pipeline Grid */
+.pipe-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.45rem;
+  margin: 0.9rem 0 0.75rem;
+  font-family: var(--font-sans);
+}
+.pipe-node {
+  padding: 0.45rem 0.42rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 0.79rem;
+  font-weight: 600;
+  text-align: center;
+  transition: all 0.12s;
+}
+.pipe-node:hover { border-color: var(--accent); }
+.pipe-node.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+[data-theme="dark"] .pipe-node.active { color: #0e131b; }
+
+.panel {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  padding: 0.95rem 1.05rem;
+  margin: 0.75rem 0 1.25rem;
+}
+.panel-white { background: var(--bg); }
+
+/* Chapter 2: Profile & Arch Matrix */
+.control-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin-bottom: 0.65rem;
+  font-family: var(--font-sans);
+}
+.control-lbl {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  margin-right: 0.25rem;
+}
+.arch-meta { font-family: var(--font-sans); font-size: 0.83rem; margin-bottom: 0.45rem; }
+.arch-meta .arch-desc { color: var(--ink-muted); margin-top: 0.15rem; }
+.cmd-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  background: var(--bg-code);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.48rem 0.72rem;
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  margin: 0.6rem 0;
+  overflow-x: auto;
+}
+.cmd-bar code { background: none; padding: 0; }
+.legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.85rem;
+  align-items: center;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  margin: 0.35rem 0 0.5rem;
+}
+.leg-dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 0.28rem; }
+.matrix-grid { display: flex; flex-wrap: wrap; gap: 0.35rem; font-family: var(--font-mono); }
+.m-chip {
+  font-size: 0.73rem;
+  padding: 0.2rem 0.48rem;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--ink);
+  cursor: pointer;
+  transition: opacity 0.12s, border-color 0.12s;
+}
+.m-chip:hover { border-color: var(--accent); opacity: 1; }
+.m-chip.off { opacity: 0.45; border-style: dashed; background: transparent; color: var(--ink-muted); }
+.m-chip.on-reject { border-left: 3px solid var(--reject); }
+.m-chip.on-warn { border-left: 3px solid var(--warn); }
+
+/* Chapter 3: Rule Explorer */
+.rule-toolbar { display: flex; flex-direction: column; gap: 0.5rem; margin: 0.8rem 0; font-family: var(--font-sans); }
+.filter-row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; justify-content: space-between; }
+.filter-groups { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; }
+.match-count { font-size: 0.78rem; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.input-search {
+  width: 100%;
+  padding: 0.42rem 0.7rem;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 0.88rem;
+}
+
+.rule-split { display: grid; grid-template-columns: 268px minmax(0, 1fr); gap: 0.9rem; align-items: start; }
+.rule-list {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  max-height: 620px;
+  overflow-y: auto;
+  font-family: var(--font-sans);
+}
+.rule-item {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-left: 3px solid transparent;
+  background: transparent;
+  padding: 0.44rem 0.6rem;
+  cursor: pointer;
+  display: block;
+  color: var(--ink);
+}
+.rule-item.sev-reject { border-left-color: var(--reject); }
+.rule-item.sev-warn { border-left-color: var(--warn); }
+.rule-item:last-child { border-bottom: none; }
+.rule-item:hover { background: var(--accent-soft); }
+.rule-item.selected { background: var(--accent-soft); }
+.rule-item-id { font-family: var(--font-mono); font-size: 0.77rem; font-weight: 600; display: block; line-height: 1.3; }
+.rule-item-sub { font-size: 0.71rem; color: var(--ink-muted); display: block; margin-top: 0.1rem; font-variant-numeric: tabular-nums; }
+
+.study-card { border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 1rem 1.1rem; min-width: 0; }
+.study-head { display: flex; flex-wrap: wrap; gap: 0.45rem; align-items: center; margin-bottom: 0.45rem; }
+.study-id { font-family: var(--font-mono); font-size: 1rem; font-weight: 700; margin-right: auto; }
+.study-summary { font-size: 0.96rem; margin: 0 0 0.65rem; color: var(--ink); }
+.study-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+  margin-bottom: 0.8rem;
+  font-size: 0.85rem;
+  font-family: var(--font-sans);
+}
+.fact-box { background: var(--bg-subtle); border: 1px solid var(--border); border-radius: 5px; padding: 0.5rem 0.65rem; line-height: 1.5; }
+.fact-box b { display: block; font-size: 0.71rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-muted); margin-bottom: 0.15rem; }
+
+.study-nav {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 0.75rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
+.code-stack { display: flex; flex-direction: column; gap: 0.72rem; margin-top: 0.5rem; }
+.code-stack > *, .wb-grid > * { min-width: 0; }
+.code-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 600;
+  margin-bottom: 0.28rem;
+}
+.tab-group { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border-strong); border-radius: 5px; overflow: hidden; max-width: 100%; }
+.tab-btn {
+  border: none;
+  background: var(--bg);
+  color: var(--ink-muted);
+  font-family: var(--font-sans);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 0.22rem 0.52rem;
+  cursor: pointer;
+}
+.tab-btn + .tab-btn { border-left: 1px solid var(--border-strong); }
+.tab-btn.active { background: var(--accent); color: #fff; }
+[data-theme="dark"] .tab-btn.active { color: #0e131b; }
+
+.diag-box {
+  margin-top: 0.65rem;
+  padding: 0.52rem 0.72rem;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  border: 1px solid var(--reject-bd);
+  background: var(--reject-bg);
+  color: var(--reject);
+}
+.diag-box.warn { border-color: var(--warn-bd); background: var(--warn-bg); color: var(--warn); }
+.diag-box.pass { border-color: var(--pass-bd); background: var(--pass-bg); color: var(--pass); }
+
+/* Syntax Highlighting */
+.kw { color: var(--syn-kw); font-weight: 500; }
+.op { color: var(--syn-op); font-weight: 500; }
+.reg { color: var(--syn-reg); }
+.num { color: var(--syn-num); }
+.cm { color: var(--syn-cm); font-style: italic; }
+.dir { color: var(--syn-dir); }
+.code-line { display: block; padding: 0 0.25rem; margin: 0 -0.25rem; border-radius: 3px; }
+.code-line.hl-bad { background: var(--reject-bg); box-shadow: inset 2px 0 0 var(--reject); }
+.code-line.hl-good { background: var(--pass-bg); box-shadow: inset 2px 0 0 var(--pass); }
+
+/* Chapter 4: Bank Conflict Lab */
+.sim-controls {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.65rem;
+  font-family: var(--font-sans);
+  margin: 0.65rem 0;
+}
+.sim-field label { display: block; font-size: 0.74rem; font-weight: 600; color: var(--ink-muted); margin-bottom: 0.2rem; }
+.sim-field select {
+  width: 100%;
+  padding: 0.34rem 0.48rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.79rem;
+}
+.sim-field select:disabled { opacity: 0.45; cursor: not-allowed; }
+.sim-formula {
+  font-family: var(--font-mono);
+  font-size: 0.77rem;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 0.42rem 0.65rem;
+  margin-bottom: 0.5rem;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.35rem 0.9rem;
+}
+.sim-formula .f-note { font-family: var(--font-sans); color: var(--ink-muted); font-size: 0.8rem; }
+.bank-frame {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.bank-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  font-family: var(--font-sans);
+  font-size: 0.77rem;
+  color: var(--ink-muted);
+  padding: 0.48rem 0.62rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+}
+.bank-head strong { color: var(--ink); font-weight: 600; }
+.bank-wrap { overflow-x: auto; padding: 0.5rem 0.6rem 0.45rem; }
+.bank-matrix {
+  display: grid;
+  grid-template-columns: 108px repeat(32, minmax(14px, 1fr));
+  gap: 2px;
+  align-items: center;
+  min-width: 612px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.bm-hdr {
+  font-size: 0.6rem;
+  color: var(--ink-muted);
+  text-align: center;
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--border);
+}
+.bm-hdr.left, .bm-lane, .bm-hit.left {
+  position: sticky;
+  left: 0;
+  background: var(--bg);
+  z-index: 2;
+}
+.bm-hdr.left { text-align: left; font-family: var(--font-sans); font-weight: 600; font-size: 0.68rem; }
+.bm-lane {
+  font-size: 0.66rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  padding-right: 6px;
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+}
+.bm-lane b { color: var(--ink); font-weight: 600; }
+.bm-lane.mis, .bm-lane.mis b { color: var(--reject); font-weight: 600; }
+.bm-cell { height: 15px; border-radius: 2px; background: var(--bg-subtle); cursor: crosshair; }
+.bm-cell.alt { background: rgba(15, 23, 42, 0.045); }
+[data-theme="dark"] .bm-cell.alt { background: rgba(255, 255, 255, 0.04); }
+.bm-cell.hi { outline: 1.5px solid var(--ink); outline-offset: -1px; }
+.bank-matrix.compact .bm-cell { height: 7px; }
+.bank-matrix.compact .bm-lane { font-size: 0.56rem; line-height: 1; }
+.bm-chunk { box-shadow: inset 1.5px 0 0 var(--border-strong); }
+.bm-hit {
+  font-size: 0.62rem;
+  text-align: center;
+  padding-top: 3px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border);
+  color: var(--ink-muted);
+}
+.bm-hit.left { text-align: left; font-family: var(--font-sans); font-weight: 600; font-size: 0.68rem; color: var(--ink); }
+.bm-hit.hot { font-weight: 700; color: var(--reject); }
+.bm-hit.warn { font-weight: 700; color: var(--warn); }
+.bm-hit.ok { font-weight: 600; color: var(--pass); }
+.bank-inspect {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+  padding: 0.34rem 0.62rem;
+  border-top: 1px solid var(--border);
+  background: var(--bg-subtle);
+  min-height: 1.7rem;
+}
+.sim-metrics { display: flex; flex-wrap: wrap; gap: 0.9rem; align-items: center; margin-top: 0.6rem; font-family: var(--font-sans); font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+
+/* Chapter 5: Custom TOML Workbench */
+.wb-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; margin-top: 0.55rem; }
+.editor-ta {
+  width: 100%;
+  min-height: 235px;
+  resize: vertical;
+  padding: 0.68rem 0.78rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-code);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+.table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.schema-table { width: 100%; min-width: 520px; border-collapse: collapse; font-family: var(--font-sans); font-size: 0.83rem; margin: 0.5rem 0; }
+.schema-table th, .schema-table td { text-align: left; padding: 0.42rem 0.55rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+.schema-table th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-muted); background: var(--bg-subtle); }
+
+/* Chapter 6: Case Study Stepper */
+.step-tabs { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0.4rem; margin: 0.8rem 0; font-family: var(--font-sans); }
+.step-btn {
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  padding: 0.5rem 0.55rem;
+  cursor: pointer;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+.step-btn:hover { border-color: var(--accent); }
+.step-btn.active { border-color: var(--accent); background: var(--accent-soft); }
+.step-btn .sv { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; display: block; }
+.step-btn .sv.is-rej { color: var(--reject); }
+.step-btn .sv.is-pass { color: var(--pass); }
+.step-btn .st { font-size: 0.9rem; font-weight: 700; display: block; }
+.step-btn .sm { font-size: 0.72rem; color: var(--ink-muted); display: block; }
+
+.perf-row { display: flex; align-items: center; gap: 0.6rem; margin: 0.48rem 0 0.72rem; font-family: var(--font-sans); font-size: 0.76rem; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.perf-bar-track { flex: 1; height: 9px; background: var(--bg-code); border: 1px solid var(--border); border-radius: 99px; overflow: hidden; }
+.perf-bar-fill { height: 100%; background: var(--accent); transition: width 0.25s ease; }
+.verdict-chips { display: inline-flex; flex-wrap: wrap; gap: 0.3rem; vertical-align: middle; }
+
+.colophon {
+  margin-top: 3rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+/* Responsive */
+@media (max-width: 960px) {
+  .layout { flex-direction: column; }
+  .topbar-mobile { display: flex; }
+  main section[id] { scroll-margin-top: 3.8rem; }
+  .sidebar { position: fixed; left: 0; top: 0; transform: translateX(-105%); transition: transform 0.2s ease; box-shadow: var(--shadow); }
+  .sidebar.open { transform: translateX(0); }
+  .sidebar-close { display: inline-block; }
+  .content-wrap { padding: 1.4rem 1rem 3.5rem; }
+  .meta-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.65rem 0; }
+  .meta-cell:nth-child(3) { border-left: none; padding-left: 0; }
+  .pipe-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .rule-split { grid-template-columns: 1fr; }
+  .rule-list { max-height: 230px; }
+  .wb-grid, .study-facts, .ptx-key { grid-template-columns: 1fr; }
+  .sim-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .step-tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .pipe-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sim-controls, .step-tabs { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+
+<div class="topbar-mobile">
+  <button class="btn btn-sm" id="menuBtn" aria-label="Open chapters" aria-expanded="false">Chapters</button>
+  <span class="brand">PTX Verification in Practice</span>
+  <button class="btn btn-sm theme-toggle" aria-label="Toggle theme">Dark</button>
+</div>
+<div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+
+<div class="layout">
+  <nav class="sidebar" id="sidebar" aria-label="Table of contents">
+    <div class="sidebar-head">
+      <a class="book-title" href="#intro">PTX Verification in Practice</a>
+      <button class="btn btn-sm sidebar-close" id="closeMenuBtn" aria-label="Close chapters">Close</button>
+    </div>
+    <p class="book-sub">A concise guide to <code>ptx-vet</code>, its 38 rules, and analysis tools</p>
+    <ul class="toc-list">
+      <li><a class="toc-link active" href="#intro"><span class="toc-num">0.</span>Preface</a></li>
+      <li><a class="toc-link" href="#architecture"><span class="toc-num">1.</span>How ptx-vet Works</a></li>
+      <li><a class="toc-link" href="#profiles"><span class="toc-num">2.</span>Profiles &amp; Architectures</a></li>
+      <li><a class="toc-link" href="#rules"><span class="toc-num">3.</span>The 38 Built-In Rules</a></li>
+      <li><a class="toc-link" href="#warp-sim"><span class="toc-num">4.</span>32-Lane SMEM Bank Lab</a></li>
+      <li><a class="toc-link" href="#custom-rules"><span class="toc-num">5.</span>Adding New Rules</a></li>
+      <li><a class="toc-link" href="#case-study"><span class="toc-num">6.</span>Case Study: 6.32x GEMM</a></li>
+    </ul>
+    <div class="sidebar-foot">
+      <span>Turing to Rubin (sm_75..130a)</span>
+      <button class="btn btn-sm theme-toggle" aria-label="Toggle theme">Dark</button>
+    </div>
+  </nav>
+
+  <div class="content-wrap">
+    <main class="book">
+
+      <!-- 0. PREFACE -->
+      <section id="intro">
+        <h1>PTX Verification in Practice</h1>
+        <p class="lead">
+          <code>ptx-vet</code> is a zero-dependency Rust verifier that catches silent GPU performance cliffs,
+          synchronization races, and <span class="term" data-term="bank">SMEM bank conflicts</span> in raw PTX and
+          Mosaic GPU (Pallas) kernels in milliseconds.
+        </p>
+
+        <div class="meta-strip" aria-label="Tool summary">
+          <div class="meta-cell"><div class="meta-val">37 + 1 rules</div><div class="meta-lbl">Static IR + <span class="term" data-term="ptxas"><code>--ptxas</code></span></div></div>
+          <div class="meta-cell"><div class="meta-val">sm_75..130a</div><div class="meta-lbl">Turing through Rubin</div></div>
+          <div class="meta-cell"><div class="meta-val">6 CLI modes</div><div class="meta-lbl">Warp, reg, TC, stage, alloc, diff</div></div>
+          <div class="meta-cell"><div class="meta-val">0 crates</div><div class="meta-lbl">Zero-recompile TOML rules</div></div>
+        </div>
+
+        <p>
+          Fast GPU kernels fail silently: a missing <span class="term" data-term="swizzle">swizzle</span>,
+          an over-tight <span class="term" data-term="maxnreg"><code>.maxnreg</code></span>, or a synchronous
+          <span class="term" data-term="cp.async">staging copy</span> returns exact numerical answers while forfeiting
+          3x to 8x throughput. Instead of waiting for profiler traces on live silicon, <code>ptx-vet</code> checks emitted
+          PTX directly and proves structural invariants before launching a kernel.
+        </p>
+
+        <div class="note">
+          <span class="note-title">Reading PTX in 15 seconds</span>
+          Every rule below pairs failing and fixed PTX with rough <strong>Mosaic GPU (<code>plgpu</code>)</strong> and
+          <strong>Triton (<code>tl</code>)</strong> equivalents. Hover any dotted term (like <span class="term" data-term="lane">lane</span>,
+          <span class="term" data-term="tma">TMA</span>, <span class="term" data-term="mbarrier">mbarrier</span>, or
+          <span class="term" data-term="tcgen05">tcgen05</span>) for a footnote, or click to pin it open.
+          <div class="ptx-key">
+            <div><code>op.space.type dst, src;</code> destination comes first</div>
+            <div><code>%r</code> (32b int), <code>%rd</code> (64b ptr), <code>%f</code> (f32), <code>%p</code> (pred)</div>
+            <div><code>@%p1 inst;</code> <span class="term" data-term="predicated">predicated</span> per-<span class="term" data-term="lane">lane</span> execution</div>
+            <div><code>$L_k: ... @%p bra $L_k;</code> <span class="term" data-term="back-edge">back-edge loop</span>; <span class="term" data-term="arch-acc"><code>sm_90a</code></span> arch-accel</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 1. ARCHITECTURE -->
+      <section id="architecture">
+        <h2><span class="ch-num">1.</span>How ptx-vet Works</h2>
+        <p>
+          Regex linters break on PTX because instructions live inside nested scopes, <span class="term" data-term="predicated">predicated</span>
+          branches, and <span class="term" data-term="back-edge">back-edge loops</span>. <code>ptx-vet</code> builds a compact compiler IR and
+          runs six fast passes over every <code>.entry</code> kernel (plus device <code>.func</code> bodies with <code>--check-funcs</code>).
+        </p>
+
+        <div class="pipe-grid" id="pipeFlow" role="tablist" aria-label="Analysis pipeline stages"></div>
+        <div class="panel" id="pipeDetail" role="tabpanel"></div>
+
+        <details class="aside">
+          <summary>The inner loop &amp; analysis modes (CLI and JSON)</summary>
+          <div>
+            <p style="margin-bottom:0.5rem">Run static checks first, inspect live registers, <span class="term" data-term="fragment">TC fragments</span>, and <span class="term" data-term="stage-ring">async stage rings</span>, compact virtual regs via <span class="term" data-term="graph-coloring">graph coloring</span>, prove 32-<span class="term" data-term="lane">lane</span> layout equivalence across edits (accepts <code>-</code> stdin), and confirm zero physical <span class="term" data-term="spill">spills</span> with <span class="term" data-term="ptxas"><code>ptxas</code></span>:</p>
+            <pre><code>ptx-vet kernel.ptx                                     # 1. 37 sub-ms static rules (exit 0/1/2)
+ptx-vet --reg-report kernel.ptx                        # 2. Live-reg heatmap &amp; CTA/SM reg boundaries
+ptx-vet --alloc-regs kernel.ptx | ptx-vet --ptxas -    # 3. Graph-color named regs &amp; verify via ptxas
+ptx-vet --tc-report --warp 0 kernel.ptx                # 4. Symbolic ldmatrix/mma/stmatrix map
+ptx-vet --stage-report kernel.ptx                      # 5. SMEM cp.async/barrier stage-ring timeline
+ptx-vet --warp-report --warp 0 kernel.ptx              # 6. Exact 32-lane SMEM bank ways
+ptx-vet --diff-layout edited.ptx --warp 0 orig.ptx     # 7. Byte-level layout proof (or `-` stdin)
+ptx-vet -j 8 --ptxas --json kernels/*.ptx              # 8. Parallel sweep + overlapped ptxas JSON
+nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile scientific --ptxas solver.ptx</code></pre>
+          </div>
+        </details>
+      </section>
+
+      <!-- 2. PROFILES & ARCHITECTURES -->
+      <section id="profiles">
+        <h2><span class="ch-num">2.</span>Profiles &amp; Architectures</h2>
+        <p>
+          An FP64 scientific solver intentionally uses exact IEEE <code>div.rn.f64</code>, while a Hopper GEMM wants
+          <span class="term" data-term="wgmma">WGMMA</span>, <span class="term" data-term="tma">TMA</span>,
+          and <span class="term" data-term="setmaxnreg">register redistribution</span>.
+          Pick a profile and SM target below to see which rules activate.
+        </p>
+
+        <div class="panel">
+          <div class="control-row" id="profileBtns"></div>
+          <div class="control-row" id="archBtns"></div>
+          <div class="arch-meta" id="archCaps"></div>
+          <div class="cmd-bar">
+            <code id="cliPreview">ptx-vet --profile default --arch sm_90a kernel.ptx</code>
+            <button class="btn btn-sm" id="copyCliBtn">Copy</button>
+          </div>
+          <div class="legend-row">
+            <span id="matrixCount"></span>
+            <span><span class="leg-dot" style="background:var(--reject)"></span>Reject</span>
+            <span><span class="leg-dot" style="background:var(--warn)"></span>Warn</span>
+            <span><span class="leg-dot" style="background:transparent;border:1px dashed var(--border-strong)"></span>Inactive</span>
+          </div>
+          <div class="matrix-grid" id="matrixGrid"></div>
+        </div>
+      </section>
+
+      <!-- 3. THE 38 BUILT-IN RULES -->
+      <section id="rules">
+        <h2><span class="ch-num">3.</span>The 38 Built-In Rules</h2>
+        <p>
+          Each rule targets a concrete stall or race across <span class="term" data-term="ldmatrix">ldmatrix</span>,
+          <span class="term" data-term="tma">TMA</span>, <span class="term" data-term="wgmma">WGMMA</span>,
+          <span class="term" data-term="tcgen05">tcgen05</span>, and <span class="term" data-term="stage-ring">async stage rings</span>.
+          Filter by ID, opcode, or hardware concept, use arrow keys to skim,
+          and toggle between <strong>Failing</strong> and <strong>Fixed</strong> PTX plus Mosaic GPU / Triton equivalents.
+        </p>
+
+        <div class="rule-toolbar">
+          <input class="input-search" id="ruleSearch" type="search" placeholder="Filter all 38 rules by ID, opcode, or concept (e.g. wgmma, spill, barrier, clobber, fragment, stage, tcgen05)...">
+          <div class="filter-row">
+            <div class="filter-groups">
+              <div class="tab-group" id="catFilter"></div>
+              <div class="tab-group" id="tierFilter"></div>
+            </div>
+            <span class="match-count" id="matchCount"></span>
+          </div>
+        </div>
+
+        <div class="rule-split">
+          <div class="rule-list" id="ruleList" role="listbox" aria-label="Built-in rules"></div>
+          <div class="study-card" id="studyCard" aria-live="polite"></div>
+        </div>
+      </section>
+
+      <!-- 4. 32-LANE SMEM BANK LAB -->
+      <section id="warp-sim">
+        <h2><span class="ch-num">4.</span>32-Lane SMEM Bank Lab</h2>
+        <p>
+          Shared memory is striped across <span class="term" data-term="bank"><strong>32 banks</strong></span> of 4 bytes each
+          (128 bytes/cycle): byte address <code>a</code> maps to bank <code>(a / 4) mod 32</code>. A 16-byte load
+          (<code>ldmatrix</code> / <code>v4.b32</code>) touches <strong>4 adjacent banks per <span class="term" data-term="lane">lane</span></strong>,
+          so hardware issues a 32-lane <span class="term" data-term="warp">warp</span> in four
+          <span class="term" data-term="issue-phase"><strong>8-lane phases</strong></span> (8 &times; 16B = 128B).
+          Whenever lanes in one phase hit <em>distinct 4B words</em> in the same bank column (<span class="term" data-term="broadcast">identical words broadcast</span> in 1 cycle),
+          hardware serializes them into <span class="term" data-term="wavefront"><code>N-way</code> wavefronts</span>.
+        </p>
+
+        <div class="panel">
+          <div class="control-row" id="simPresets"></div>
+          <div class="sim-controls">
+            <div class="sim-field">
+              <label for="simBytes">Access width / lane</label>
+              <select id="simBytes">
+                <option value="4">4 B (ld.shared.b32)</option>
+                <option value="8">8 B (ld.shared.v2)</option>
+                <option value="16" selected>16 B (ldmatrix / v4)</option>
+              </select>
+            </div>
+            <div class="sim-field">
+              <label for="simStride">Row stride (bytes)</label>
+              <select id="simStride">
+                <option value="0">0 B (broadcast)</option>
+                <option value="4">4 B (linear f32)</option>
+                <option value="64">64 B (32 fp16)</option>
+                <option value="128" selected>128 B (64 fp16)</option>
+                <option value="144">144 B (128B + 16B pad)</option>
+              </select>
+            </div>
+            <div class="sim-field">
+              <label for="simSwizzle">XOR swizzle (16B chunks)</label>
+              <select id="simSwizzle">
+                <option value="0" selected>None (col_chunk)</option>
+                <option value="3">Swizzle 64B ((row&gt;&gt;1) &amp; 3)</option>
+                <option value="7">Swizzle 128B (row &amp; 7)</option>
+              </select>
+            </div>
+            <div class="sim-field">
+              <label for="simOffset">Base byte offset</label>
+              <select id="simOffset">
+                <option value="0" selected>0 B</option>
+                <option value="4">+4 B</option>
+                <option value="8">+8 B</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="sim-formula" id="simFormula"></div>
+          <div class="legend-row">
+            <span>Cell color = distinct words hitting that bank column in this phase:</span>
+            <span><span class="leg-dot" style="background:var(--pass)"></span>1 (1 cycle)</span>
+            <span><span class="leg-dot" style="background:var(--accent)"></span>2-3</span>
+            <span><span class="leg-dot" style="background:var(--warn)"></span>4-7 (warn)</span>
+            <span><span class="leg-dot" style="background:var(--reject)"></span>8+ (reject)</span>
+          </div>
+          <div class="bank-frame" role="region" aria-label="Lane-to-SMEM-bank collision matrix">
+            <div class="bank-head" id="bankHead"></div>
+            <div class="bank-wrap">
+              <div class="bank-matrix" id="bankMatrix"></div>
+            </div>
+            <div class="bank-inspect" id="bankInspect">Hover any cell to inspect lane address, 4B word index, and bank collision count.</div>
+          </div>
+          <div class="sim-metrics" id="simMetrics"></div>
+          <div class="diag-box" id="simDiag"></div>
+        </div>
+      </section>
+
+      <!-- 5. ADDING NEW RULES -->
+      <section id="custom-rules">
+        <h2><span class="ch-num">5.</span>Adding New Rules</h2>
+        <p>
+          <code>ptx-vet</code> offers two extension paths. For instruction patterns, loop-depth gates, or architecture
+          policies, write a zero-recompile <strong>declarative TOML rule</strong> loaded with <code>--rules</code>.
+          For <span class="term" data-term="cfg">CFG</span> <span class="term" data-term="dominator">dominance</span>,
+          <span class="term" data-term="liveness">live-register analysis</span>, or 32-lane simulation, implement Rust's <code>Rule</code> trait.
+        </p>
+
+        <h3>5.1 Live Declarative TOML Workbench</h3>
+        <p>
+          Edits evaluate live against the same schema validator and IR filter semantics as <code>src/rules/custom.rs</code>
+          (including <code>[config]</code> overrides, <code>::</code>-prefix modifiers, multi-dtype ops, transfer bits,
+          multi-line PTX instructions, <span class="term" data-term="back-edge">back-edge loops</span>, and kernel-only
+          <code>min_threads</code> / <code>min_live_regs</code> filters).
+        </p>
+
+        <div class="panel">
+          <div class="control-row" id="wbPresets"></div>
+          <div class="wb-grid">
+            <div>
+              <div class="code-pane-head">
+                <span>Custom Rule File (<code>rules.toml</code>)</span>
+                <button class="btn btn-sm" id="copyTomlBtn">Copy TOML</button>
+              </div>
+              <textarea class="editor-ta" id="tomlInput" spellcheck="false" aria-label="TOML custom rule editor"></textarea>
+            </div>
+            <div>
+              <div class="code-pane-head">
+                <span>Sample PTX Kernel</span>
+                <div style="display:flex;gap:0.35rem;align-items:center">
+                  <select id="wbArch" class="btn btn-sm" aria-label="Workbench target architecture"></select>
+                  <span class="badge b-pass" title="Updates automatically as you type">Live</span>
+                </div>
+              </div>
+              <textarea class="editor-ta" id="ptxInput" spellcheck="false" aria-label="Sample PTX editor"></textarea>
+            </div>
+          </div>
+          <div class="diag-box pass" id="wbOutput"></div>
+        </div>
+
+        <details class="aside">
+          <summary>Complete TOML schema reference (<code>[config]</code> and 28 <code>[[rule]]</code> keys)</summary>
+          <div class="table-wrap">
+            <table class="schema-table">
+              <thead><tr><th>Group</th><th>Keys</th><th>Semantics &amp; validation</th></tr></thead>
+              <tbody>
+                <tr><td><code>[config]</code></td><td><code>profile</code>, <code>allow</code>, <code>enable</code>, <code>reject</code>, <code>warn</code></td><td>Project defaults and rule severity/allow overrides; CLI flags always take precedence.</td></tr>
+                <tr><td>Identity</td><td><code>id</code>*, <code>why</code>*, <code>fix</code>, <code>summary</code>, <code>severity</code>, <code>tier</code>, <code>memory_or_pipeline</code>, <code>mode</code></td><td><code>mode</code> is <code>forbid</code> (default) or <code>require</code>. <code>id</code> cannot collide with built-in rules or contain whitespace/commas.</td></tr>
+                <tr><td>Arch gate</td><td><code>min_sm</code>, <code>max_sm</code>, <code>gen</code>, <code>require_accelerated</code></td><td><code>gen</code>: <code>turing</code>, <code>ampere</code>, <code>ada</code>, <code>hopper</code>, <code>blackwell-dc</code>, <code>blackwell-consumer</code>, <code>rubin</code>.</td></tr>
+                <tr><td>Instruction</td><td><code>opcode</code>, <code>mods_all</code>, <code>mods_any</code>, <code>mods_none</code>, <code>state_space</code>, <code>dtype</code>, <code>min_bits</code>, <code>max_bits</code>, <code>min_loop_depth</code>, <code>max_loop_depth</code>, <code>operand_contains</code>, <code>min_count</code></td><td><code>opcode</code> and modifiers cannot contain <code>.</code>. <code>min_count</code> (&gt;=1) requires at least one instruction filter.</td></tr>
+                <tr><td>Kernel</td><td><code>require_tensor_core</code>, <code>require_tma</code>, <code>min_live_regs</code>, <code>min_threads</code></td><td>Kernel-wide filters; <code>mode = "require"</code> still requires an instruction filter.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </details>
+
+        <h3>5.2 Adding a Compiled Rust Rule</h3>
+        <p>
+          When a check needs <span class="term" data-term="cfg">CFG</span> loop structure, 32-lane warp simulation, or
+          cross-block dataflow that TOML cannot express, implement <code>Rule</code> in <code>src/rules/</code> and
+          register it in <code>default_rules()</code> in <code>src/rules/mod.rs</code>:
+        </p>
+        <pre><code id="rustRuleSnippet"></code></pre>
+      </section>
+
+      <!-- 6. CASE STUDY -->
+      <section id="case-study">
+        <h2><span class="ch-num">6.</span>Case Study: 13.9 to 87.8 TFLOP/s (6.32x)</h2>
+        <p>
+          A real <code>4096^3</code> FP16 Tensor Core GEMM progression on RTX 5070 Ti (<code>sm_120a</code>, cuBLAS baseline
+          <strong>89.7 TFLOP/s</strong> at <code>1.533 ms</code>; <code>v4</code> also hits <strong>90.6 TFLOP/s</strong> /
+          100.6% cuBLAS at <code>8192^3</code>). Step through <code>v0</code> to <code>v4</code> to see each finding and fix.
+        </p>
+
+        <div class="step-tabs" id="stepTabs" role="tablist" aria-label="GEMM optimization stages"></div>
+        <div class="panel panel-white" id="stepDetail" role="tabpanel"></div>
+      </section>
+
+      <footer class="colophon">
+        <span>PTX Verification in Practice &middot; Companion guide to <code>ptx-vet</code> (37 static IR rules + <code>--ptxas</code>)</span>
+        <span>Hover or click any dotted term for a hardware footnote</span>
+      </footer>
+
+    </main>
+  </div>
+</div>
+
+<div class="popover" id="popover" role="tooltip"></div>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+  /* Rich text helper: converts `code` -> <code>code</code> and {term|label} -> dotted footnote .term */
+  function richText(str) {
+    return esc(str)
+      .replace(/\{([a-z0-9_.-]+)\|([^}]+)\}/gi, (_, k, lbl) =>
+        `<span class="term" data-term="${k}" tabindex="0" role="button">${lbl}</span>`)
+      .replace(/`([^`]+)`/g, '<code>$1</code>');
+  }
+
+  async function copyText(text, btn, origLabel) {
+    let ok = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      }
+    } catch (_) {}
+    if (!ok) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+      document.body.appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand('copy'); } catch (_) {}
+      ta.remove();
+    }
+    btn.textContent = ok ? 'Copied' : 'Select & copy';
+    setTimeout(() => { btn.textContent = origLabel; }, 1300);
+  }
+
+  /* ---------- Single-Pass Syntax Highlighters ---------- */
+  function tokenizeLine(raw, cmDelim, tokRe, classify) {
+    const cmIdx = raw.indexOf(cmDelim);
+    const body = cmIdx >= 0 ? raw.slice(0, cmIdx) : raw;
+    const cm = cmIdx >= 0 ? raw.slice(cmIdx) : '';
+    let out = '', last = 0, m;
+    tokRe.lastIndex = 0;
+    while ((m = tokRe.exec(body)) !== null) {
+      if (m.index > last) out += esc(body.slice(last, m.index));
+      const cls = classify(m[0]);
+      out += cls ? `<span class="${cls}">${esc(m[0])}</span>` : esc(m[0]);
+      last = m.index + m[0].length;
+    }
+    if (last < body.length) out += esc(body.slice(last));
+    if (cm) out += `<span class="cm">${esc(cm)}</span>`;
+    return out || ' ';
+  }
+
+  const PTX_OPS = new Set(['ld','st','cp','mma','wgmma','tcgen05','tcgen06','ldmatrix','stmatrix','bar','barrier','mbarrier','fence','shfl','prmt','div','rem','sqrt','rcp','rsqrt','ex2','lg2','sin','cos','fma','mad','mul','add','sub','and','or','xor','shl','shr','mov','cvt','selp','setp','bra','ret','exit','atom','red','elect','setmaxnreg','cvta']);
+  function highlightPtx(code, hlLines = [], hlKind = 'bad') {
+    const hlSet = new Set(Array.isArray(hlLines) ? hlLines : [hlLines]);
+    const re = /\.[a-zA-Z0-9_:]+|%[a-zA-Z0-9_.]+|\$[A-Za-z0-9_]+:?|\b0x[0-9a-fA-F]+\b|\b0[fd][0-9a-fA-F]+\b|\b\d+\b|\b[a-zA-Z_][a-zA-Z0-9_]*\b/g;
+    return code.split('\n').map((raw, idx) => {
+      const h = tokenizeLine(raw, '//', re, tok => {
+        if (tok[0] === '.') return 'dir';
+        if (tok[0] === '%') return 'reg';
+        if (tok[0] === '$') return 'kw';
+        if (tok[0] >= '0' && tok[0] <= '9') return 'num';
+        return PTX_OPS.has(tok) ? 'op' : '';
+      });
+      const cls = hlSet.has(idx + 1) ? (hlKind === 'good' ? 'code-line hl-good' : 'code-line hl-bad') : 'code-line';
+      return `<span class="${cls}">${h}</span>`;
+    }).join('');
+  }
+
+  const PY_KW = new Set(['def','return','for','in','if','else','with','as','import','from','True','False','None','lambda','assert']);
+  const PY_NS = new Set(['plgpu','tl','pl','jnp','lax','mgpu']);
+  function highlightPy(code) {
+    const re = /"[^"]*"|'[^']*'|\b\d+\b|\b[A-Za-z_][A-Za-z0-9_]*\b/g;
+    return code.split('\n').map(raw => {
+      const h = tokenizeLine(raw, '#', re, tok => {
+        if (tok[0] === '"' || tok[0] === "'") return 'reg';
+        if (tok[0] >= '0' && tok[0] <= '9') return 'num';
+        if (PY_KW.has(tok)) return 'kw';
+        return PY_NS.has(tok) ? 'op' : '';
+      });
+      return `<span class="code-line">${h}</span>`;
+    }).join('');
+  }
+
+  const RS_KW = new Set(['pub','struct','impl','fn','let','if','return','for','in','vec','true','false','use']);
+  const RS_TY = new Set(['Rule','Severity','KernelIr','ArchContext','Finding','RuleTier','Vec']);
+  function highlightRust(code) {
+    const re = /"[^"]*"|\b\d+\b|\b[A-Za-z_][A-Za-z0-9_]*\b/g;
+    return code.split('\n').map(raw => {
+      const h = tokenizeLine(raw, '//', re, tok => {
+        if (tok[0] === '"') return 'reg';
+        if (tok[0] >= '0' && tok[0] <= '9') return 'num';
+        if (RS_KW.has(tok)) return 'kw';
+        return RS_TY.has(tok) ? 'op' : '';
+      });
+      return `<span class="code-line">${h}</span>`;
+    }).join('');
+  }
+
+  /* ---------- Verso-Style Floating Footnote Glossary (40 terms) ---------- */
+  const GLOSSARY = {
+    lane: { title: 'Lane (%laneid 0..31)', tag: 'SIMT thread', text: 'One of 32 individual threads inside a warp. Each lane has its own registers and address calculation, indexed by `%laneid` (0..31).' },
+    warp: { title: 'Warp (32 lanes)', tag: 'Scheduling unit', text: 'Group of 32 lanes scheduled in lockstep on one SMSP. Warp shuffles (`shfl.sync`), `ldmatrix`, and SMEM bank conflicts happen at warp granularity.' },
+    cta: { title: 'CTA (Thread Block)', tag: 'Execution scope', text: 'Cooperative Thread Array: a block of warps (typically 128 or 256 threads) executing on one SM, sharing SMEM and `bar.sync` barriers.' },
+    smsp: { title: 'SMSP (SM Sub-Partition)', tag: 'SM hardware', text: 'Each SM splits into 4 sub-partitions, each with 1 warp scheduler and 16,384 32-bit registers (allocated in 8-reg/thread warp chunks).' },
+    lsu: { title: 'LSU (Load/Store Unit)', tag: 'Memory pipe', text: 'Hardware unit issuing global/shared/local loads and stores. Scalar 32-bit ops consume 4x as many LSU issue slots as 128-bit `.v4.b32` ops.' },
+    sfu: { title: 'SFU (Special Function Unit)', tag: 'Math pipe', text: 'Dedicated pipe executing single-issue `.approx.ftz` transcendentals (`rsqrt`, `ex2`, `rcp`), ~10x faster than exact IEEE Newton-Raphson loops.' },
+    cluster: { title: 'Thread Block Cluster', tag: 'Hopper+ ISA', text: 'Group of co-scheduled CTAs sharing distributed `shared::cluster` SMEM and hardware TMA multicast across neighboring SMs.' },
+    bank: { title: 'SMEM Bank (32 x 4B)', tag: 'SMEM hardware', text: 'Shared memory stripes 4-byte words across 32 banks: bank = `(addr / 4) mod 32`. Each bank serves one 4-byte word per cycle (128B/cycle total).' },
+    'issue-phase': { title: 'Issue Phase (8 / 16 / 32 lanes)', tag: 'SMEM bus', text: 'SMEM delivers 128B/cycle, so a 32-lane warp splits 16B loads into four 8-lane phases (`8 * 16B = 128B`) and 8B loads into two 16-lane phases.' },
+    wavefront: { title: 'Wavefront (N-way conflict)', tag: 'SMEM stall', text: 'Number of serialized SMEM cycles needed for one phase. If `N` distinct 4B words hit the same bank, throughput drops by `N`x (`1-way` = ideal).' },
+    broadcast: { title: 'Broadcast Coalescing', tag: 'SMEM hardware', text: 'When multiple lanes in a phase read the exact same 4-byte SMEM word, hardware broadcasts it in 1 cycle with zero bank conflict.' },
+    swizzle: { title: 'XOR Swizzle', tag: 'SMEM layout', text: 'Permutes 16-byte SMEM chunks via `col_chunk ^ (row & mask)` so warp lanes spread diagonally across all 32 banks instead of colliding.' },
+    'cp.async': { title: 'cp.async.cg.shared.global', tag: 'Ampere+ ISA', text: 'Hardware async copy from GMEM directly into SMEM, bypassing both the register file and L1 cache (`.cg` for 16-byte transfers).' },
+    ldmatrix: { title: 'ldmatrix / stmatrix', tag: 'Ampere+ / Hopper+', text: 'Warp-cooperative 8x8 matrix tile loads/stores between swizzled SMEM and MMA register fragments in a single instruction.' },
+    tma: { title: 'TMA (Tensor Memory Accelerator)', tag: 'Hopper+ ISA', text: 'Dedicated hardware engine (`cp.async.bulk.tensor`) copying 2D-5D tiles between GMEM and SMEM with automatic bounds checks and swizzling.' },
+    mbarrier: { title: 'mbarrier (Async Barrier)', tag: 'Hopper+ ISA', text: 'SMEM barrier tracking thread arrivals and TMA byte counts (`complete_tx::bytes`); consumers wait via `mbarrier.try_wait.parity`.' },
+    wgmma: { title: 'WGMMA (Warpgroup MMA)', tag: 'Hopper sm_90a', text: 'Asynchronous 128-thread warpgroup Tensor Core op reading A/B directly from swizzled SMEM descriptors (`wgmma.mma_async`).' },
+    tcgen05: { title: 'tcgen05 / tcgen06 UMMA', tag: 'Blackwell DC / Rubin', text: 'Fifth/sixth-gen async Tensor Core instruction whose accumulators live in dedicated Tensor Memory (TMEM) instead of the register file.' },
+    tmem: { title: 'TMEM (Tensor Memory)', tag: 'Blackwell DC+', text: 'Dedicated 256 KB/SM accumulator memory fed by `tcgen05.mma` and read/written asynchronously via `tcgen05.ld` + `wait::ld`.' },
+    setmaxnreg: { title: 'setmaxnreg.{inc,dec}', tag: 'Hopper+ ISA', text: 'Dynamically transfers registers from low-register TMA producer warps to compute warpgroups without spilling.' },
+    maxnreg: { title: '.maxnreg Directive', tag: 'Register cap', text: 'Hard per-thread register limit passed to `ptxas`. Setting it too low forces accumulator spills to `.local` even while raising theoretical occupancy.' },
+    spill: { title: 'Register Spill (.local)', tag: 'Perf cliff', text: 'When live values exceed physical registers (255/thread or `.maxnreg`), `ptxas` evicts them to `.local` (DRAM/L2/L1), costing 30-400 cycles.' },
+    occupancy: { title: 'SM Occupancy %', tag: 'Scheduling', text: 'Active warps per SM divided by hardware max, bounded by registers/warp (4-SMSP, 8-reg granularity), SMEM/CTA (128B+1KB), and max CTAs/SM.' },
+    ptxas: { title: 'ptxas Assembler', tag: 'NVIDIA toolchain', text: 'Compiles virtual PTX into native GPU SASS. Running `ptxas -v` reports true physical registers, spill bytes, and SMEM usage.' },
+    sass: { title: 'SASS (Native GPU ISA)', tag: 'Machine code', text: 'Hardware instruction set emitted by `ptxas`. A single PTX `div.s32` expands into 20-40 SASS instructions.' },
+    'warp-spec': { title: 'Warp Specialization', tag: 'Hopper+ pattern', text: 'Assigning dedicated producer warps (TMA loads, ~40 regs) and consumer warpgroups (MMA compute, ~232 regs) via `setmaxnreg`.' },
+    proxy: { title: 'Async vs Generic Proxy', tag: 'Memory model', text: 'Thread `st.shared` writes use the generic proxy; TMA reads use the async proxy. Crossing proxies requires `fence.proxy.async.shared::cta`.' },
+    'war-race': { title: 'WAR Race (Write-After-Read)', tag: 'Sync hazard', text: 'A fast warp enters loop iteration `k+1` and overwrites SMEM before a slower warp finishes reading iteration `k`.' },
+    predicated: { title: 'Predicated Execution (@%p)', tag: 'PTX ISA', text: 'Prefixing an instruction with `@%p1` executes it only on lanes where `%p1` is true, avoiding branch divergence on simple guards.' },
+    'arch-acc': { title: 'Arch-Accelerated (sm_90a)', tag: 'PTX target', text: 'The `a` suffix (e.g. `sm_90a`, `sm_100a`, `sm_107a`, `sm_120a`) unlocks generation-specific ISA (`wgmma`, `tcgen05`, `setmaxnreg`).' },
+    ftz: { title: '.ftz (Flush-To-Zero)', tag: 'FP32 fast path', text: 'Flushes subnormal FP32 inputs/outputs to zero, enabling single-issue SFU hardware without slow subnormal trap handling.' },
+    cfg: { title: 'CFG (Control-Flow Graph)', tag: 'Compiler IR', text: 'Directed graph of basic blocks linked by branches/fallthroughs, enabling exact loop detection and path-sensitive dataflow.' },
+    dominator: { title: 'Dominator / Post-Dominator', tag: 'CFG analysis', text: 'Block A dominates B if every path from entry to B passes through A (finds natural loops). Post-dominators find branch reconvergence points.' },
+    'back-edge': { title: 'Back-Edge Natural Loop', tag: 'CFG loops', text: 'A branch from block B back to a dominating header H defines a natural loop and exact nesting depth (`loop_depth`).' },
+    liveness: { title: 'Live-Register Analysis', tag: 'Dataflow pass', text: 'Backward bitset pass computing peak simultaneously live 32-bit registers (`max_live_32bit_regs`), ignoring dead SSA virtual regs.' },
+    rpo: { title: 'RPO (Reverse Post-Order)', tag: 'Graph order', text: 'Block ordering that visits loop headers and predecessors before successors so forward dataflow converges in minimal passes.' },
+    'named-barrier': { title: 'Named Barrier (bar.sync id, cnt)', tag: 'CTA sync', text: 'One of 16 hardware CTA barriers (`id` 0..15) synchronizing a warp-aligned subset of `cnt` threads (multiple of 32, `<=` CTA size), used in warp-specialized pipelines.' },
+    'graph-coloring': { title: 'Graph-Coloring Reg Alloc', tag: 'Compiler pass', text: 'Builds a per-type interference graph from CFG liveness and packs non-overlapping named/scoped virtual registers into minimal `.reg` pools (`--alloc-regs`).' },
+    fragment: { title: 'TC Register Fragment', tag: 'Tensor Core', text: 'Per-lane register tuple holding a warp-distributed 8x8 or 16x8 matrix subtile between `ldmatrix`, `mma.sync`, and `stmatrix`.' },
+    'stage-ring': { title: 'Async Stage Ring (FIFO)', tag: 'SMEM pipeline', text: 'Circular SMEM buffer fed by `cp.async` + `commit_group`; `wait_group N` retires oldest batches until `<= N` remain in flight.' },
+  };
+
+  /* Delegated Hover-Preview + Click-to-Pin Popover Engine */
+  const pop = $('#popover');
+  let activeTerm = null, pinned = false, hideTimer = null;
+
+  function positionPopover(el) {
+    if (!el || !el.isConnected) { hidePopover(); return; }
+    pop.style.left = '0px';
+    pop.style.top = '0px';
+    const r = el.getBoundingClientRect();
+    const pw = pop.offsetWidth, ph = pop.offsetHeight;
+    const maxLeft = Math.max(12, window.innerWidth - pw - 12);
+    const left = Math.max(12, Math.min(maxLeft, r.left + r.width / 2 - pw / 2));
+    const placeAbove = (r.bottom + 10 + ph > window.innerHeight - 10) && (r.top - 10 - ph >= 10);
+    const top = placeAbove ? Math.max(10, r.top - ph - 9) : Math.min(window.innerHeight - ph - 10, r.bottom + 9);
+    const arrowX = Math.max(14, Math.min(pw - 22, r.left + r.width / 2 - left - 4));
+    pop.classList.toggle('above', placeAbove);
+    pop.classList.toggle('below', !placeAbove);
+    pop.style.setProperty('--arrow-x', `${arrowX}px`);
+    pop.style.left = `${left}px`;
+    pop.style.top = `${top}px`;
+  }
+
+  function showPopover(el, pin = false) {
+    const item = GLOSSARY[el.dataset.term];
+    if (!item) return;
+    clearTimeout(hideTimer);
+    if (activeTerm && activeTerm !== el) {
+      activeTerm.classList.remove('pinned');
+      activeTerm.removeAttribute('aria-describedby');
+    }
+    activeTerm = el;
+    pinned = pin;
+    el.classList.toggle('pinned', pin);
+    el.setAttribute('aria-describedby', 'popover');
+    pop.innerHTML = `<div class="popover-head"><span class="popover-title">${esc(item.title)}</span><span class="popover-tag">${esc(item.tag)}</span></div><div>${richText(item.text)}</div>${pin ? '<div class="popover-pin">Pinned &middot; click outside or press Esc to close</div>' : ''}`;
+    pop.classList.add('open');
+    positionPopover(el);
+  }
+
+  function hidePopover() {
+    clearTimeout(hideTimer);
+    if (activeTerm) {
+      activeTerm.classList.remove('pinned');
+      activeTerm.removeAttribute('aria-describedby');
+    }
+    pop.classList.remove('open');
+    activeTerm = null;
+    pinned = false;
+  }
+
+  function scheduleHide() {
+    if (pinned) return;
+    clearTimeout(hideTimer);
+    hideTimer = setTimeout(hidePopover, 150);
+  }
+
+  // Ensure initial static .term elements are keyboard-accessible
+  $$('.term').forEach(el => { el.setAttribute('tabindex', '0'); el.setAttribute('role', 'button'); });
+
+  document.addEventListener('pointerover', e => {
+    const el = e.target.closest('.term');
+    if (el && e.pointerType !== 'touch') {
+      if (!pinned || activeTerm === el) showPopover(el, pinned);
+    } else if (pop.contains(e.target)) {
+      clearTimeout(hideTimer);
+    }
+  });
+  document.addEventListener('pointerout', e => {
+    const el = e.target.closest('.term');
+    if (el && !el.contains(e.relatedTarget) && !pop.contains(e.relatedTarget)) scheduleHide();
+  });
+  pop.addEventListener('pointerleave', () => scheduleHide());
+  document.addEventListener('click', e => {
+    const el = e.target.closest('.term');
+    if (el) {
+      e.stopPropagation();
+      if (activeTerm === el && pinned) hidePopover();
+      else showPopover(el, true);
+      return;
+    }
+    if (!pop.contains(e.target)) hidePopover();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { hidePopover(); setDrawer(false); return; }
+    const el = e.target.closest('.term');
+    if (el && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      if (activeTerm === el && pinned) hidePopover();
+      else showPopover(el, true);
+    }
+  });
+  window.addEventListener('resize', () => { if (activeTerm) positionPopover(activeTerm); });
+
+  /* ---------- Theme Toggle & Mobile Drawer ---------- */
+  const rootEl = document.documentElement;
+  if (localStorage.getItem('ptxvet-theme') === 'dark') rootEl.setAttribute('data-theme', 'dark');
+  function syncThemeBtns() {
+    const dark = rootEl.getAttribute('data-theme') === 'dark';
+    $$('.theme-toggle').forEach(b => { b.textContent = dark ? 'Light' : 'Dark'; });
+  }
+  syncThemeBtns();
+  $$('.theme-toggle').forEach(b => b.addEventListener('click', () => {
+    const next = rootEl.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    rootEl.setAttribute('data-theme', next);
+    localStorage.setItem('ptxvet-theme', next);
+    syncThemeBtns();
+  }));
+
+  const sidebar = $('#sidebar'), backdrop = $('#sidebarBackdrop'), menuBtn = $('#menuBtn');
+  function setDrawer(open) {
+    sidebar.classList.toggle('open', open);
+    backdrop.classList.toggle('open', open);
+    menuBtn.setAttribute('aria-expanded', String(open));
+  }
+  menuBtn.addEventListener('click', () => setDrawer(!sidebar.classList.contains('open')));
+  $('#closeMenuBtn').addEventListener('click', () => setDrawer(false));
+  backdrop.addEventListener('click', () => setDrawer(false));
+  $$('.toc-link').forEach(a => a.addEventListener('click', () => setDrawer(false)));
+
+  /* Reliable Scroll Spy (handles tall viewports + bottom-of-page Chapter 6 cleanly) */
+  const tocLinks = $$('.toc-link');
+  const secEls = $$('main section[id]');
+  function updateTocSpy() {
+    const nearBottom = window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 24;
+    let current = secEls[0].id;
+    if (nearBottom) {
+      current = secEls[secEls.length - 1].id;
+    } else {
+      for (const s of secEls) {
+        if (s.getBoundingClientRect().top <= 140) current = s.id;
+      }
+    }
+    tocLinks.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + current));
+    if (activeTerm) {
+      if (!activeTerm.isConnected) { hidePopover(); return; }
+      const r = activeTerm.getBoundingClientRect();
+      if (!pinned || r.bottom < 0 || r.top > window.innerHeight) hidePopover();
+      else positionPopover(activeTerm);
+    }
+  }
+  window.addEventListener('scroll', updateTocSpy, { passive: true });
+  updateTocSpy();
+
+  /* ---------- Chapter 1: Pipeline Explorer ---------- */
+  const PIPELINE_STAGES = [
+    { name: '1. Parse', title: '1. Lexer & Parser', file: 'src/lexer.rs, src/parser.rs',
+      out: 'Zero-copy AST of directives (`.target`, `.reqntid`, `.maxnreg`, `.shared`, `.local`), nested `{}` register scopes, and typed `Instruction` records.',
+      why: 'Splits dot-modifiers once so rules never run regexes over raw text. Preserves exact line numbers and lexical scopes for shadowed register names.' },
+    { name: '2. CFG & Loops', title: '2. CFG, Dominators & Natural Loops', file: 'src/cfg.rs',
+      out: 'Basic blocks, {rpo|reverse post-order (RPO)} dirty worklists, Cooper-Harvey-Kennedy {dominator|dominators}, and {back-edge|natural back-edge loops} with cached spin/nesting flags.',
+      why: 'Distinguishes hot inner compute loops from outer persistent tile loops, scalar remainder tails, and {mbarrier|mbarrier} spin-wait loops.' },
+    { name: '3. Liveness', title: '3. Scoped Regs, Liveness & Reg Alloc', file: 'src/cfg.rs, src/liveness_report.rs, src/reg_alloc.rs',
+      out: 'Unified `ScopedRegIndex` + {cfg|CFG} bitset {liveness|liveness} (`max_live_32bit_regs`), per-line heatmaps + CTA/SM reg boundaries (`--reg-report`), and `O(N*L)` {graph-coloring|graph-coloring} reg compaction (`--alloc-regs`).',
+      why: 'Catches uninitialized reads, helper register clobbers (`// @helper`), and occupancy cliffs while letting hand-written PTX use readable scoped register names.' },
+    { name: '4. Warp & TC Sim', title: '4. 32-Lane Warp, TC Fragment & Stage Sim', file: 'src/warp_sim/, src/tc_layout.rs, src/stage_timeline.rs',
+      out: 'Backward-sliced, 3-valued branch-narrowed 32-{lane|lane} SMEM evaluator (`--warp-report`, 2-thread `--diff-layout`), Tensor Core {fragment|fragment} provenance (`--tc-report`), and {stage-ring|async stage-ring} timelines (`--stage-report`).',
+      why: 'Tracks separate `may`/`must` lane execution masks across branches and `elect.sync` to prove exact SMEM {wavefront|bank wavefronts}, layout equivalence, `.trans`/subtile integrity, and `cp.async` ring safety.' },
+    { name: '5. Rules', title: '5. 37 Static + Declarative TOML Rules', file: 'src/rules/, reg_alloc, tc_layout, stage_timeline',
+      out: 'Deterministic findings sorted by severity, kernel, line, and rule ID. Zero-recompile `[[rule]]` TOML rules run on the exact same `KernelIr`.',
+      why: 'Separates universal bugs (`core`), ML defaults (`ml`), and Hopper+/Blackwell opinionated architecture rules (`strict`).' },
+    { name: '6. ptxas -v', title: '6. Optional ptxas -v Ground Truth', file: 'src/ptxas.rs',
+      out: 'Physical registers, real {spill|spill} store/load bytes, SMEM/CMEM bytes, active {cta|CTAs}/SM, and 4-{smsp|SMSP} hardware-accurate SM {occupancy|occupancy %}, overlapped in parallel with static vetting.',
+      why: 'Catches backend {ptxas|ptxas} CSE register spills that virtual PTX liveness cannot see, rejecting non-zero spills via `ptxas-physical-spill`.' },
+  ];
+  let activePipe = 0;
+  function renderPipe() {
+    $('#pipeFlow').innerHTML = PIPELINE_STAGES.map((s, i) =>
+      `<button class="pipe-node ${i === activePipe ? 'active' : ''}" data-i="${i}" role="tab" aria-selected="${i === activePipe}">${esc(s.name)}</button>`
+    ).join('');
+    const s = PIPELINE_STAGES[activePipe];
+    $('#pipeDetail').innerHTML = `
+      <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.35rem;font-family:var(--font-sans)">
+        <strong>${esc(s.title)}</strong><code>${esc(s.file)}</code>
+      </div>
+      <p style="margin:0 0 0.4rem;font-size:0.93rem"><strong>Produces:</strong> ${richText(s.out)}</p>
+      <p style="margin:0;font-size:0.93rem;color:var(--ink-muted)"><strong>Why it matters:</strong> ${richText(s.why)}</p>`;
+  }
+  $('#pipeFlow').addEventListener('click', e => {
+    const btn = e.target.closest('.pipe-node');
+    if (btn) { activePipe = +btn.dataset.i; renderPipe(); }
+  });
+  $('#pipeFlow').addEventListener('keydown', e => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+    e.preventDefault();
+    activePipe = (activePipe + (e.key === 'ArrowRight' ? 1 : -1) + PIPELINE_STAGES.length) % PIPELINE_STAGES.length;
+    renderPipe();
+    $('#pipeFlow .pipe-node.active')?.focus();
+  });
+
+  /* ---------- Complete 38-Rule Ground Truth Catalog ---------- */
+  const RULES = [
+    /* Correctness & Warp Layout (11) */
+    { id: 'reg-def-use-safety', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Rejects undeclared/out-of-bounds registers, vector arity or width mismatches, and uninitialized reads',
+      why: 'Out-of-range `%rN` indices, shadowed special regs (`%pm0..%pm7` read back as 0), or mismatched `.v4`/`mma` arities fail {ptxas|ptxas} or silently corrupt math.',
+      proof: 'Checks lexical scoped `.reg` tables, vector arity (including numeric literals like `{0,0,0,0}` without false def-use hits), scalar widths, and forward {rpo|RPO} reaching-definition bitsets.',
+      badLines: [4], diag: 'REJECT [reg-def-use-safety] L4: Register %r9 is read with no reaching definition from kernel entry.',
+      badPtx: `.reg .b32 %r<10>;  .reg .b64 %rd<2>;\nld.param.u64 %rd0, [in_ptr];\nld.global.b32 %r1, [%rd0];\nadd.s32 %r2, %r1, %r9; // %r9 never initialized!`,
+      goodLines: [4], goodPtx: `.reg .b32 %r<10>;  .reg .b64 %rd<2>;\nld.param.u64 %rd0, [in_ptr];\nld.global.b32 %r1, [%rd0];\nmov.u32 %r9, 1;\nadd.s32 %r2, %r1, %r9;`,
+      mgpuBad: `# Bad: inline_asm operand mismatch ($2 never bound)\nllvm.inline_asm(i32, [x], "add.s32 $0, $1, $2;", "=r,r")`,
+      mgpuGood: `# Good: every placeholder matches a typed operand\nllvm.inline_asm(i32, [x], "add.s32 $0, $1, 1;", "=r,r")`,
+      tritonBad: `# Bad: inline_asm placeholder $2 has no input arg\ntl.inline_asm_elementwise("add.s32 $0, $1, $2;", "=r,r", [x])`,
+      tritonGood: `# Good: operands and constraints match 1-to-1\ntl.inline_asm_elementwise("add.s32 $0, $1, 1;", "=r,r", [x])` },
+
+    { id: 'divergent-sync-hazard', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Rejects warp/CTA collective sync instructions predicated on a lane-divergent predicate',
+      why: 'If only a subset of {lane|lanes} reaches `bar.sync`, {ldmatrix|ldmatrix.sync}, or full-mask `shfl.sync` (`0xffffffff`), the {warp|warp} or {cta|CTA} deadlocks.',
+      proof: 'Propagates lane-divergence taint from `%tid.x`/`%laneid`/`elect.sync` across {cfg|CFG} blocks and computes {dominator|post-dominators} to flag syncs inside divergent branches.',
+      badLines: [3], diag: 'REJECT [divergent-sync-hazard] L3: Collective sync bar.sync predicated on lane-divergent %p1.',
+      badPtx: `mov.u32 %r0, %tid.x;\nsetp.lt.u32 %p1, %r0, 16; // splits warp 0!\n@%p1 bar.sync 0;`,
+      goodLines: [3], goodPtx: `mov.u32 %r0, %tid.x;\nsetp.lt.u32 %p1, %r0, 32; // warp-uniform boundary\nbar.sync 0;               // all CTA threads participate`,
+      mgpuBad: `# Bad: barrier_wait nested inside lane-divergent branch\nwith pl.when(tid < 16):\n  plgpu.barrier_wait(bar)`,
+      mgpuGood: `# Good: guard producer by warp_idx, wait uniformly\nwith pl.when(plgpu.warp_idx() == 0):\n  plgpu.copy_gmem_to_smem(g, s, bar)\nplgpu.barrier_wait(bar)`,
+      tritonBad: `# Bad: barrier inside lane-masked branch\nif lane_id < 16:\n  tl.debug_barrier()`,
+      tritonGood: `# Good: keep loads masked, barrier outside branch\nx = tl.load(ptr + offs, mask=offs < N)\ntl.debug_barrier()` },
+
+    { id: 'tma-store-ordering-hazard', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 90, memPipe: true,
+      summary: 'Rejects TMA SMEM->GMEM stores reached from st.shared/stmatrix without an intervening fence.proxy.async',
+      why: '{tma|TMA} executes in the {proxy|async proxy}. Without `fence.proxy.async.shared::cta`, TMA can read stale SMEM bytes written by the generic proxy.',
+      proof: 'Forward {cfg|CFG} may-dataflow tracks dirty SMEM writes (`st.shared`/`stmatrix`) cleared only by unpredicated `fence.proxy.async`.',
+      badLines: [2], diag: 'REJECT [tma-store-ordering-hazard] L2: TMA SMEM->GMEM store reached after stmatrix without fence.proxy.async.',
+      badPtx: `stmatrix.sync.aligned.m8n8.x4.shared.b16 [%r0], {%r1,%r2,%r3,%r4};\ncp.async.bulk.tensor.2d.global.shared::cta.bulk_group\n  [%rd0, {%r5,%r6}], [%r0];`,
+      goodLines: [2], goodPtx: `stmatrix.sync.aligned.m8n8.x4.shared.b16 [%r0], {%r1,%r2,%r3,%r4};\nfence.proxy.async.shared::cta;\nbar.sync 0;\ncp.async.bulk.tensor.2d.global.shared::cta.bulk_group\n  [%rd0, {%r5,%r6}], [%r0];`,
+      mgpuBad: `# Bad: missing plgpu.commit_smem() before TMA store\nc_smem[...] = acc.astype(jnp.float16)\nplgpu.copy_smem_to_gmem(c_smem, c_gmem)`,
+      mgpuGood: `# Good: commit_smem() emits fence.proxy.async.shared::cta\nc_smem[...] = acc.astype(jnp.float16)\nplgpu.commit_smem()\nplgpu.copy_smem_to_gmem(c_smem, c_gmem)`,
+      tritonBad: `# Triton emits the proxy fence automatically; raw PTX\n# inline_asm TMA stores without fence.proxy.async race.`,
+      tritonGood: `# Good: descriptor store inserts fence.proxy.async\ntl._experimental_descriptor_store(c_desc, acc, [m, n])` },
+
+    { id: 'smem-static-oob', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Rejects constant-offset [sym+off] shared-memory accesses (including cp.async) exceeding a static .shared declaration',
+      why: 'Reading or writing past a static `.shared` buffer corrupts neighboring SMEM tiles/{mbarrier|mbarriers} or traps with an illegal address.',
+      proof: 'Tracks direct `[sym + off]` and intra-block constant-offset symbolic SMEM pointers (`mov`/`cvta`/`add`/`sub`) across `ld`/`st.shared`, `ldmatrix`/`stmatrix` (16B), and `cp.async` destinations against declared `.shared` sizes.',
+      badLines: [2], diag: 'REJECT [smem-static-oob] L2: [buf + 4096] (16B) exceeds .shared buf (4096 bytes).',
+      badPtx: `.shared .align 16 .b8 buf[4096];\nld.shared.v4.b32 {%r0,%r1,%r2,%r3}, [buf+4096];`,
+      goodLines: [2], goodPtx: `.shared .align 16 .b8 buf[4096];\nld.shared.v4.b32 {%r0,%r1,%r2,%r3}, [buf+4080];`,
+      mgpuBad: `# Bad: indexing stage 2 of a 2-stage SMEM ring buffer\ns_buf = plgpu.SMEM((2, 64, 64), jnp.float16)\nval = s_buf.at[2][...]`,
+      mgpuGood: `# Good: keep stage index inside declared SMEM shape\ns_buf = plgpu.SMEM((2, 64, 64), jnp.float16)\nval = s_buf.at[stage & 1][...]`,
+      tritonBad: `# Bad: pointer offset exceeds tile bounds without check\nval = tl.load(tile_ptr + 4096)`,
+      tritonGood: `# Good: enforce block pointer boundary checks\nval = tl.load(tile_ptr, boundary_check=(0, 1))` },
+
+    { id: 'smem-loop-barrier-hazard', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Rejects CTA bar.sync loops where a loop-tail SMEM read reaches a loop-head SMEM write across the back-edge without a barrier (WAR race)',
+      why: 'Creates a {war-race|WAR race}: a fast {warp|warp} enters iteration `k+1` (or exits to a post-loop epilogue) and overwrites SMEM while a slower warp is still reading iteration `k`.',
+      proof: 'In multi-warp `bar.sync` loops, propagates unbarriered SMEM reads across both the loop {back-edge|back-edge} into loop-head writes and loop exit edges into post-loop writes on a single shared buffer (including `.extern .shared`).',
+      badLines: [2], diag: 'REJECT [smem-loop-barrier-hazard] L2: Loop-tail SMEM read reaches loop-head write across back-edge with no bar.sync.',
+      badPtx: `$L_k:\n  st.shared.v4.b32 [%r_s], {%r0,%r1,%r2,%r3}; // WAR race!\n  bar.sync 0;\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r4,%r5,%r6,%r7}, [%r_a];\n  @%p0 bra $L_k; // missing tail bar.sync`,
+      goodLines: [5], goodPtx: `$L_k:\n  st.shared.v4.b32 [%r_s], {%r0,%r1,%r2,%r3};\n  bar.sync 0;\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r4,%r5,%r6,%r7}, [%r_a];\n  bar.sync 0; // wait for all warps to finish reading\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: reusing single SMEM slot without consumed barrier\nplgpu.copy_gmem_to_smem(a_tile, a_s, bar)\nplgpu.barrier_wait(bar); acc = plgpu.mma(acc, a_s[...], b_s[...])`,
+      mgpuGood: `# Good: wait for consumer before overwriting next stage\nplgpu.barrier_wait(consumed_bar.at[nxt])\nplgpu.copy_gmem_to_smem(a_tile, a_s.at[nxt], ready_bar.at[nxt])`,
+      tritonBad: `# Bad: single-stage reuse (num_stages=1) serializes/risks WAR\nfor k in tl.range(0, K, BK, num_stages=1):\n  a = tl.load(a_ptrs); acc = tl.dot(a, b, acc)`,
+      tritonGood: `# Good: multi-stage circular buffer inserts sync barriers\nfor k in tl.range(0, K, BK, num_stages=3):\n  a = tl.load(a_ptrs); acc = tl.dot(a, b, acc)` },
+
+    { id: 'unguarded-gmem-tail-oob', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Rejects unguarded global memory reads/cp.async/tiled stores along a CTA axis that is bounds-checked elsewhere in the kernel',
+      why: 'When a kernel bounds-checks a {cta|CTA} axis (`%ctaid.x/y/z`) on one global op (e.g. store) yet leaves another read or {cp.async|`cp.async`} unguarded, non-tile-multiple shapes read or write out of bounds.',
+      proof: 'Propagates `%ctaid.{x,y,z}` taint (including L2 CTA swizzle `div`/`rem`) across {cfg|CFG} {dominator|dominators}/post-dominators; flags unguarded tiled global ops or `cp.async` lacking a {predicated|predicate}, dominating branch, clamp (`min`/`selp`), or 4th `cp.async` `src-size`.',
+      badLines: [4], diag: 'REJECT [unguarded-gmem-tail-oob] L4: Unguarded global access along %ctaid.x while other global ops bounds-check %ctaid.x.',
+      badPtx: `mad.lo.u32 %r_idx, %r_ctaid_x, 128, %r_tid;\nsetp.lt.u32 %p_in, %r_idx, %r_n;\nmad.wide.u32 %rd_x, %r_idx, 4, %rd_in;\nld.global.f32 %f0, [%rd_x];      // unguarded tail read!\n@%p_in st.global.f32 [%rd_out], %f0;`,
+      goodLines: [4], goodPtx: `mad.lo.u32 %r_idx, %r_ctaid_x, 128, %r_tid;\nsetp.lt.u32 %p_in, %r_idx, %r_n;\nmad.wide.u32 %rd_x, %r_idx, 4, %rd_in;\n@%p_in ld.global.f32 %f0, [%rd_x]; // guarded on %ctaid.x\n@%p_in st.global.f32 [%rd_out], %f0;`,
+      mgpuBad: `# Bad: guarding only the output store on non-tile-multiple N\nx = x_gmem[pl.ds(bid * 128, 128)]  # OOB on tail CTA\nwith pl.when(idx < N): o_gmem[...] = x`,
+      mgpuGood: `# Good: guard both load & store (or use TMA hardware zero-fill)\nplgpu.copy_gmem_to_smem(x_gmem.at[pl.ds(bid * 128, 128)], xs, bar)`,
+      tritonBad: `# Bad: tl.load omits mask=offs < N while tl.store checks it\nx = tl.load(x_ptr + offs)               # OOB tail read!\ntl.store(y_ptr + offs, x, mask=offs < N)`,
+      tritonGood: `# Good: pass mask=offs < N to both load and store\nx = tl.load(x_ptr + offs, mask=offs < N, other=0.0)\ntl.store(y_ptr + offs, x, mask=offs < N)` },
+
+    { id: 'u32-gmem-offset-overflow', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Flags 32-bit dynamic mul.lo/mad.lo global pointer offset arithmetic that wraps at 4 GB / 2^32 elements',
+      why: 'Computing dynamic `row * stride` and byte-scaling (`shl.b32`) in 32-bit before widening to 64-bit silently wraps modulo 4 GB (or 2^32 elements), corrupting large tensors.',
+      proof: 'Forward {cfg|CFG} bitset taint tracks 32-bit dynamic `mul.lo`/`mad.lo` (exempting CTA-small `%tid`/`%ntid` math and exact NVCC `div`/`mul.lo`/`sub` `x % d` remainders) widened to 64-bit: Rejects 32-bit byte-scaled offsets (4 GB wrap) and Warns on 32-bit element products (2^32 wrap).',
+      badLines: [1, 2, 3], diag: 'REJECT [u32-gmem-offset-overflow] L5: Global pointer computes row*stride + byte scale in 32-bit before widening (wraps at 4 GB).',
+      badPtx: `mul.lo.u32 %r_off, %r_row, %r_stride;\nshl.b32 %r_bytes, %r_off, 2;      // wraps at 4 GB!\ncvt.u64.u32 %rd_off, %r_bytes;\nadd.u64 %rd_ptr, %rd_base, %rd_off;\nld.global.f32 %f0, [%rd_ptr];`,
+      goodLines: [1, 2], goodPtx: `mul.wide.u32 %rd_off, %r_row, %r_stride;\nshl.b64 %rd_bytes, %rd_off, 2;    // full 64-bit byte offset\nadd.u64 %rd_ptr, %rd_base, %rd_bytes;\nld.global.f32 %f0, [%rd_ptr];`,
+      mgpuBad: `# Bad: 32-bit index * stride * 4 overflows 4 GB tensors\nbyte_off = jnp.uint32(row * stride * 4)`,
+      mgpuGood: `# Good: keep row * stride index arithmetic in 64-bit\nbyte_off = jnp.int64(row) * jnp.int64(stride) * 4`,
+      tritonBad: `# Bad: int32 row * stride wraps on large (>2^31 elem) tensors\nptrs = base + (row * stride + col)  # row, stride are int32`,
+      tritonGood: `# Good: promote index to tl.int64 before multiplying stride\nptrs = base + (row.to(tl.int64) * stride + col)` },
+
+    { id: 'named-barrier-invalid', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Rejects invalid named bar.sync/bar.arrive barrier IDs (>= 16) or thread counts (0, non-multiple of 32, or > CTA threads)',
+      why: 'Hardware provides only 16 {named-barrier|named CTA barriers} (`0..15`), and arrival counts must be warp-aligned (`32*k <=` CTA size); invalid IDs or counts trap or deadlock immediately.',
+      proof: 'Inspects constant barrier IDs (`0..=15`) and thread arrival counts (`>0`, `% 32 == 0`, and `<= .reqntid/.maxntid`) on every CTA `bar.sync`/`bar.arrive` (exempting `bar.warp` and `barrier.cluster`).',
+      badLines: [2, 3], diag: 'REJECT [named-barrier-invalid] L2: Named barrier waits for 256 threads, exceeding declared CTA size (128 threads).',
+      badPtx: `.visible .entry ws_gemm() .reqntid 128, 1, 1 {\n  bar.sync 1, 256; // > 128 CTA threads -> deadlock!\n  bar.sync 16, 64; // barrier ID 16 out of 0..=15!\n}`,
+      goodLines: [2, 3], goodPtx: `.visible .entry ws_gemm() .reqntid 128, 1, 1 {\n  bar.sync 1, 128; // valid ID 0..15 and <= CTA threads\n  bar.sync 2, 64;  // warp-aligned 2-warp subset\n}`,
+      mgpuBad: `# Bad: named barrier count exceeds CTA thread count\nllvm.inline_asm(..., "bar.sync 1, 256;") # CTA has 128 threads`,
+      mgpuGood: `# Good: use valid barrier ID 0..15 and warp-aligned <= CTA count\nllvm.inline_asm(..., "bar.sync 1, 128;")`,
+      tritonBad: `# Hand-written PTX inline_asm with bar.sync ID >= 16 or\n# non-multiple-of-32 thread count deadlocks on silicon.`,
+      tritonGood: `# Good: keep named bar.sync IDs in 0..15 and count = 32 * warps\n# (or let Triton manage CTA sync automatically)` },
+
+    { id: 'loop-ptr-reg-clobber', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Rejects overwriting a loop-live-in memory pointer register with unrelated bit/FP arithmetic that reaches the loop backedge',
+      why: 'Hand-edited PTX easily reuses a live loop base pointer (e.g. `%r_smem`) as scratch for `ldmatrix`, `shfl`, FP math, or `lop3`; the next iteration silently dereferences garbage.',
+      proof: 'Finds pre-loop registers read as memory bases inside a {back-edge|natural loop} and overwritten by unrelated non-pointer ops (`ldmatrix`/`shfl`/`prmt`/FP/`lop3`/`cvt`/`mul`/`shr`/non-ring `and`) reaching the back-edge un-restored.',
+      badLines: [4], diag: 'REJECT [loop-ptr-reg-clobber] L4: Loop-live-in pointer %r_sa overwritten by unrelated ldmatrix and reaches backedge un-restored.',
+      badPtx: `mov.u32 %r_sa, smem_a;\n$L_k:\n  ld.shared.v4.b32 {%r0,%r1,%r2,%r3}, [%r_sa];\n  ldmatrix.sync.aligned.x1.m8n8.shared.b16 {%r_sa}, [%r_sb]; // clobbers %r_sa!\n  @%p0 bra $L_k;`,
+      goodLines: [4], goodPtx: `mov.u32 %r_sa, smem_a;\n$L_k:\n  ld.shared.v4.b32 {%r0,%r1,%r2,%r3}, [%r_sa];\n  ldmatrix.sync.aligned.x1.m8n8.shared.b16 {%r_tmp}, [%r_sb]; // fresh scratch\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: reusing a live loop SMEM pointer register in inline PTX\n# (or manual PTX editing without --alloc-regs)`,
+      mgpuGood: `# Good: give scratch distinct named regs and compact via --alloc-regs\n# ptx-vet --alloc-regs kernel.ptx`,
+      tritonBad: `# Triton SSA prevents accidental pointer clobbers; this catches\n# hand-written PTX register reuse across loop back-edges.`,
+      tritonGood: `# Good: declare scoped scratch regs or run ptx-vet --alloc-regs\n# to pack non-overlapping lifetimes safely` },
+
+    { id: 'scoped-reg-collision', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Rejects inline `// @helper` blocks that overwrite a live outer register not listed in `out:`',
+      why: 'Copy-pasted PTX helper snippets often clobber a caller register (like a loop counter or base pointer) that is still live after the helper finishes, causing subtle data corruption.',
+      proof: 'Runs unified {cfg|CFG} {liveness|liveness} to compute exact registers live on any exit edge leaving `// @helper <name> [out:%r0,...]` .. `// @endhelper`, rejecting writes to unlisted live outer regs.',
+      badLines: [4], diag: 'REJECT [scoped-reg-collision] L4: Inline helper \'swizzle_addr\' overwrites outer register \'%r_k\' live after @endhelper.',
+      badPtx: `// @helper swizzle_addr out:%r_off\n  and.b32 %r_tmp, %r_row, 7;\n  xor.b32 %r_off, %r_col, %r_tmp;\n  shl.b32 %r_k, %r_off, 4; // clobbers outer loop counter %r_k!\n// @endhelper\nadd.s32 %r_k, %r_k, 1;`,
+      goodLines: [2, 5], goodPtx: `// @helper swizzle_addr out:%r_off\n{ .reg .b32 %r_s;\n  and.b32 %r_s, %r_row, 7;\n  xor.b32 %r_off, %r_col, %r_s;\n  shl.b32 %r_off, %r_off, 4; }\n// @endhelper\nadd.s32 %r_k, %r_k, 1;`,
+      mgpuBad: `# Bad: inline PTX macro clobbers an undeclared caller register\n# outside its documented out: register contract`,
+      mgpuGood: `# Good: isolate helper locals in { .reg ...; } + compact with --alloc-regs\n# or list every mutated output in // @helper name out:%r_off`,
+      tritonBad: `# Triton compiles helpers in SSA; raw PTX helper macros need\n# // @helper ... out:... annotations to guard caller live regs.`,
+      tritonGood: `# Good: wrap PTX macro temps in lexical { .reg ...; } scopes\n# and run ptx-vet --alloc-regs to eliminate name collisions` },
+
+    { id: 'smem-bank-conflict-sim', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Simulates 32-lane SMEM addresses to reject misaligned ldmatrix/stmatrix/vector ops and flag >=4-way bank conflicts',
+      why: 'Misaligned 16B SMEM ops fault at runtime; 8-way {bank|bank conflicts} serialize every SMEM load by 8x inside the MMA loop.',
+      proof: 'Backward-sliced, 3-valued branch-narrowed 32-{lane|lane} evaluator (separate `may`/`must` lane masks; auto-probes warps 0/1/4/8 by CTA size) computes exact {wavefront|wavefronts} (`>=8-way` Reject, `4..7-way` Warn).',
+      badLines: [3], diag: 'REJECT [smem-bank-conflict-sim] L3: 8-way SMEM bank conflict on ldmatrix inside loop.',
+      badPtx: `shl.b32 %r_row, %r_lane, 7;   // 128B row stride -> bank 0!\nadd.u32 %r_ptr, %r_base, %r_row;\nldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r0,%r1,%r2,%r3}, [%r_ptr];`,
+      goodLines: [2], goodPtx: `and.b32 %r_sw, %r_lane, 7;    // XOR 16B chunk with (row & 7)\nxor.b32 %r_col, %r_col, %r_sw;\nldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r0,%r1,%r2,%r3}, [%r_ptr];`,
+      mgpuBad: `# Bad: unswizzled SMEM hits 8-way bank conflicts on ldmatrix\na_smem = plgpu.SMEM((2, 64, 64), jnp.float16)`,
+      mgpuGood: `# Good: attach TilingTransform + SwizzleTransform(128)\ntr = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))\na_smem = plgpu.SMEM((2, 64, 64), jnp.float16, transforms=tr)`,
+      tritonBad: `# Bad: non-power-of-2 inner dim prevents swizzled SMEM\na = tl.load(a_ptr + rows[:, None] * 66 + cols[None, :])`,
+      tritonGood: `# Good: power-of-2 tile stride enables Triton XOR swizzle\na = tl.load(a_ptr + rows[:, None] * 64 + cols[None, :])\nacc = tl.dot(a, b, acc)` },
+
+    /* Memory & Staging (8) */
+    { id: 'local-mem-spill', cat: 'memory', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Rejects .local allocations and ld.local/st.local register spills',
+      why: 'Local memory lives in global DRAM/L2/L1. {spill|Spilling} register tiles turns 1-cycle register reads into 30-400 cycle memory traffic.',
+      proof: 'Rejects any `.local` stack declaration or `ld.local` / `st.local` instruction anywhere in the kernel (emitting a distinct stack-array fix hint when `local_bytes <= 32` and live regs `< 200`).',
+      badLines: [2], diag: 'REJECT [local-mem-spill] L2: Local memory spill detected (256 bytes, ld/st.local).',
+      badPtx: `.local .align 16 .b8 __local_depot0[256];\nst.local.v4.f32 [__local_depot0+0], {%f0,%f1,%f2,%f3};\nld.local.v4.f32 {%f4,%f5,%f6,%f7}, [__local_depot0+0];`,
+      goodLines: [2], goodPtx: `// Keep accumulator tile within 255 physical regs/thread\nfma.rn.f32 %f0, %f4, %f5, %f0;`,
+      mgpuBad: `# Bad: 128x128 FP32 tile per warpgroup overflows registers\nacc = jnp.zeros((128, 128), jnp.float32)`,
+      mgpuGood: `# Good: 64x64 register tile (or stage in SMEM/TMEM)\nacc = jnp.zeros((64, 64), jnp.float32)`,
+      tritonBad: `# Bad: huge tile on 4 warps spills accumulators to .local\nacc = tl.zeros((256, 256), dtype=tl.float32) # num_warps=4`,
+      tritonGood: `# Good: shrink tile or raise num_warps to stay in regs\nacc = tl.zeros((128, 128), dtype=tl.float32) # num_warps=8` },
+
+    { id: 'narrow-smem-store', cat: 'memory', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Flags narrow scalar st.shared stores in loops instead of stmatrix or vectorized stores',
+      why: 'Scalar 16-bit/32-bit `st.shared` burns 4x {lsu|LSU} issue slots and invites SMEM bank conflicts vs {ldmatrix|stmatrix} or `st.shared.v4.b32`.',
+      proof: 'Counts unpredicated `<=32-bit` `st.shared` inside inner loops (Reject `>=2`, or `>=4` if kernel already uses `stmatrix`; Warn in outer loops).',
+      badLines: [2, 3], diag: 'REJECT [narrow-smem-store] L2: Narrow 16-bit st.shared inside loop wastes 4x LSU slots.',
+      badPtx: `$L_epi:\n  st.shared.b16 [%r0], %rs0;\n  st.shared.b16 [%r0+2], %rs1;\n  @%p0 bra $L_epi;`,
+      goodLines: [2], goodPtx: `$L_epi:\n  stmatrix.sync.aligned.m8n8.x4.shared.b16 [%r0], {%r1,%r2,%r3,%r4};\n  @%p0 bra $L_epi;`,
+      mgpuBad: `# Bad: unswizzled SMEM forces scalar st.shared epilogue\nc_smem = plgpu.SMEM((64, 64), jnp.float16)\nc_smem[...] = acc.astype(jnp.float16)`,
+      mgpuGood: `# Good: tiled + swizzled SMEM lowers store to stmatrix\nc_smem = plgpu.SMEM((64, 64), jnp.float16, transforms=tr16)\nc_smem[...] = acc.astype(jnp.float16)`,
+      tritonBad: `# Bad: element-by-element scattered store in loop\nfor j in range(16): tl.store(c_ptr + j * stride, acc[:, j])`,
+      tritonGood: `# Good: contiguous 2D block store lowers to stmatrix/v4\ntl.store(c_ptrs, acc.to(tl.float16))` },
+
+    { id: 'narrow-gmem-in-loop', cat: 'memory', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Rejects unvectorized scalar ld.global/st.global inside loops',
+      why: 'Scalar 16-bit/32-bit global loads issue 4x more {lsu|LSU} instructions than 128-bit `.v4.b32` and risk wasting 32B cache sectors.',
+      proof: 'Flags `<=32-bit` `ld`/`st.global` in inner loops (exempts small top-level scalar remainder tail loops paired with a vectorized main loop; warns on 64-bit).',
+      badLines: [2, 3], diag: 'REJECT [narrow-gmem-in-loop] L2: Unvectorized 16-bit ld.global inside loop.',
+      badPtx: `$L_loop:\n  ld.global.u16 %rs0, [%rd0];\n  ld.global.u16 %rs1, [%rd0+2];\n  @%p0 bra $L_loop;`,
+      goodLines: [2], goodPtx: `$L_loop:\n  ld.global.v4.b32 {%r0,%r1,%r2,%r3}, [%rd0]; // 128-bit\n  @%p0 bra $L_loop;`,
+      mgpuBad: `# Bad: direct unaligned bf16 slice inside fori_loop\na = a + xg[pl.ds(i * 64, 64), :].astype(jnp.float32)`,
+      mgpuGood: `# Good: stage 16B-aligned tiles via TMA copy_gmem_to_smem\nplgpu.copy_gmem_to_smem(xg.at[pl.ds(i*64, 64), :], xs, bar)`,
+      tritonBad: `# Bad: unaligned dynamic stride prevents 128-bit vectorizing\nx = tl.load(ptr + offs * dyn_stride)`,
+      tritonGood: `# Good: contiguous + multiple_of(8) emits ld.global.v4\nptr = tl.multiple_of(ptr, 8)\nx = tl.load(ptr + tl.arange(0, 128))` },
+
+    { id: 'manual-gmem-to-smem-staging', cat: 'memory', sev: 'reject', tier: 'core', minSm: 80, memPipe: true,
+      summary: 'Rejects ld.global -> reg -> st.shared staging chains instead of cp.async or TMA',
+      why: 'Routing GMEM tiles through registers doubles register pressure, burns {lsu|LSU} slots, and blocks async overlap via {cp.async|cp.async} or {tma|TMA}.',
+      proof: '{cfg|CFG} taint analysis tracks registers defined by `ld.global` (through `mov`/`selp`) flowing into `st.shared` or `stmatrix` in loops (or `>=4` in prologue).',
+      badLines: [3], diag: 'REJECT [manual-gmem-to-smem-staging] L3: Manual ld.global -> reg -> st.shared staging in loop.',
+      badPtx: `$L_k:\n  ld.global.v4.b32 {%r0,%r1,%r2,%r3}, [%rd0];\n  st.shared.v4.b32 [%r_s], {%r0,%r1,%r2,%r3};\n  @%p0 bra $L_k;`,
+      goodLines: [2], goodPtx: `$L_k:\n  cp.async.cg.shared.global [%r_s], [%rd0], 16;\n  cp.async.commit_group;\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: synchronous register staging into SMEM inside loop\nsmem[...] = gmem[pl.ds(i * 64, 64), :]`,
+      mgpuGood: `# Good: hardware TMA / cp.async directly into SMEM\nplgpu.copy_gmem_to_smem(gmem.at[pl.ds(i*64, 64), :], smem, bar)`,
+      tritonBad: `# Bad: num_stages=1 disables async software staging\nfor k in tl.range(0, K, BK, num_stages=1):\n  a = tl.load(a_ptrs)`,
+      tritonGood: `# Good: num_stages >= 2 lowers loads to cp.async / TMA\nfor k in tl.range(0, K, BK, num_stages=3):\n  a = tl.load(a_ptrs)` },
+
+    { id: 'cp-async-l1-pollution', cat: 'memory', sev: 'reject', tier: 'core', minSm: 80, memPipe: true,
+      summary: 'Flags cp.async.ca on 16-byte global-to-shared copies that should use .cg to bypass L1',
+      why: '16-byte streaming tiles copied into SMEM already cache in SMEM; `.ca` pollutes L1 capacity while {cp.async|`.cg`} streams cleanly from L2.',
+      proof: 'Matches `cp.async` with exact modifier `.ca` and byte count `== 16` (Reject in loop, Warn in prologue).',
+      badLines: [2], diag: 'REJECT [cp-async-l1-pollution] L2: cp.async.ca on 16-byte tile pollutes L1; use .cg.',
+      badPtx: `$L_k:\n  cp.async.ca.shared.global [%r_s], [%rd0], 16;\n  @%p0 bra $L_k;`,
+      goodLines: [2], goodPtx: `$L_k:\n  cp.async.cg.shared.global [%r_s], [%rd0], 16;\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: unaligned tile or inline cp.async.ca 16B copy\nllvm.inline_asm(..., "cp.async.ca.shared.global [$0],[$1],16;")`,
+      mgpuGood: `# Good: 16B-aligned copy_gmem_to_smem emits .cg or TMA\nplgpu.copy_gmem_to_smem(a_tile, a_smem, bar)`,
+      tritonBad: `# Bad: cache_modifier=".ca" on 16B async SMEM staging\na = tl.load(a_ptrs, cache_modifier=".ca")`,
+      tritonGood: `# Good: 16B alignment + .cg bypasses L1 into SMEM\na = tl.load(tl.multiple_of(a_ptrs, 8), cache_modifier=".cg")` },
+
+    { id: 'streaming-gmem-l1-policy', cat: 'memory', sev: 'warn', tier: 'core', minSm: 80, memPipe: true,
+      summary: 'Warns when wide 256-bit (.v8) or dense TC streaming ld.global loops lack L1 bypass/evict hints (.L1::no_allocate/.cs/.cg)',
+      why: 'Wide streaming reads with no temporal reuse thrash L1 cache; adding `.L1::no_allocate` or `.cs` preserves L1 for weights/metadata.',
+      proof: 'In high-SMEM (`>=16KB`) or Tensor Core inner loops, warns when `.v8` (256-bit) or `>=4` wide `ld.global` ops omit `.cs`/`.cg`/`.lu`/`.L1::no_allocate`/`.L1::evict_first`.',
+      badLines: [2], diag: 'WARN [streaming-gmem-l1-policy] L2: 256-bit ld.global.v8 loop omits L1 streaming hint.',
+      badPtx: `$L_row:\n  ld.global.v8.b32 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd0];\n  @%p0 bra $L_row;`,
+      goodLines: [2], goodPtx: `$L_row:\n  ld.global.L1::no_allocate.v8.b32\n    {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd0];\n  @%p0 bra $L_row;`,
+      mgpuBad: `# Bad: raw wide streaming load without L1 policy hint\nllvm.inline_asm(..., "ld.global.v8.b32 {...}, [$0];")`,
+      mgpuGood: `# Good: add .L1::no_allocate (or use TMA copy_gmem_to_smem)\nllvm.inline_asm(..., "ld.global.L1::no_allocate.v8.b32 {...}, [$0];")`,
+      tritonBad: `# Bad: default L1 caching on one-shot streaming activation rows\nx = tl.load(x_ptr + offs)`,
+      tritonGood: `# Good: mark streaming reads evict_first or .cg\nx = tl.load(x_ptr + offs, eviction_policy="evict_first")` },
+
+    { id: 'serializing-atomics-in-loop', cat: 'memory', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Rejects global or shared atomics executed inside inner loops',
+      why: 'Global or shared atomics inside loops serialize contending threads on L2/SMEM banks every iteration.',
+      proof: 'Flags `atom` / synchronous `red` in loops on global/shared/generic memory (downgrades outer tile-scheduler atomics, Split-K `red`, `<4` relaxed `red`, and single-leader inter-SM `red.release`/`.acq_rel` signals to Warn).',
+      badLines: [2], diag: 'REJECT [serializing-atomics-in-loop] L2: atom.global inside inner loop serializes threads.',
+      badPtx: `$L_k:\n  atom.global.add.f32 %f1, [%rd_out], %f0;\n  @%p0 bra $L_k;`,
+      goodLines: [4], goodPtx: `$L_k:\n  add.f32 %f_acc, %f_acc, %f0;\n  @%p0 bra $L_k;\natom.global.add.f32 %f1, [%rd_out], %f_acc; // once in epilogue`,
+      mgpuBad: `# Bad: atomic_add executed every iteration of fori_loop\nlax.fori_loop(0, 8, lambda i, _: plgpu.atomic_add(o, x[i]), None)`,
+      mgpuGood: `# Good: reduce in registers, emit one atomic_add after loop\nacc = lax.fori_loop(0, 8, lambda i, a: a + x[i], z)\nplgpu.atomic_add(o, acc)`,
+      tritonBad: `# Bad: atomic_add inside K-loop contends on L2 every step\nfor k in range(0, K, BK): tl.atomic_add(out_ptr, load_tile(k))`,
+      tritonGood: `# Good: accumulate in regs, single tl.atomic_add in epilogue\nfor k in range(0, K, BK): acc += load_tile(k)\ntl.atomic_add(out_ptr + offs, acc)` },
+
+    { id: 'generic-addr-space-in-loop', cat: 'memory', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Flags generic-address-space ld/st inside loops lacking explicit .global/.shared qualifier',
+      why: 'Generic `ld`/`st` forces dynamic address-aperture checks (global vs shared vs local) and blocks {ptxas|ptxas} alias analysis and vectorization.',
+      proof: 'Counts in-loop non-async `ld`/`st` whose state space is Generic (Reject `>=4`, Warn `1..3`).',
+      badLines: [2, 3, 4, 5], diag: 'REJECT [generic-addr-space-in-loop] L2: 4 generic-space ld/st ops inside loop lack .global/.shared.',
+      badPtx: `$L_k:\n  ld.f32 %f0, [%rd0];      // generic address space!\n  ld.f32 %f1, [%rd0+4];\n  st.f32 [%rd1], %f0;\n  st.f32 [%rd1+4], %f1;\n  @%p0 bra $L_k;`,
+      goodLines: [2, 3], goodPtx: `$L_k:\n  ld.global.v2.f32 {%f0, %f1}, [%rd0];\n  st.global.v2.f32 [%rd1], {%f0, %f1};\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: direct GMEM epilogue inside persistent outer loop\ncg[pl.ds(tile_i * 64, 64), :] = acc`,
+      mgpuGood: `# Good: stage via explicit SMEM ref + TMA copy_smem_to_gmem\nc_s[...] = acc; plgpu.commit_smem()\nplgpu.copy_smem_to_gmem(c_s, cg.at[pl.ds(tile_i*64, 64), :])`,
+      tritonBad: `# Bad: casting pointer through raw int64 loses address space\np = (base_int + offs).to(tl.pointer_type(tl.float32))`,
+      tritonGood: `# Good: keep typed global tensor pointer arithmetic\ntl.store(c_ptr + offs, acc)` },
+
+    /* Async Pipelines (4) */
+    { id: 'unpipelined-async-wait', cat: 'pipeline', sev: 'reject', tier: 'core', minSm: 80, memPipe: true,
+      summary: 'Rejects wait_all or wait_group 0 inside innermost/producer loops (draining the async pipeline every iteration)',
+      why: 'Waiting for 0 in-flight groups drains {cp.async|cp.async}, {tma|TMA} bulk stores, or {wgmma|WGMMA} every iteration, exposing full memory/MMA latency.',
+      proof: 'Inspects innermost loops for `wait_all` or `wait_group 0`; exempts sibling-block final-iteration drain branches when `wait_group N>=1` is present, valid 2-stage ping-pong / back-edge `cp.async`, and TMA store publish-drains (`wait_group 0` without `.read`) before an inter-SM/cluster release signal, while warning on FlashAttention QK softmax drains.',
+      badLines: [4], diag: 'REJECT [unpipelined-async-wait] L4: cp.async.wait_group 0 drains pipeline every iteration.',
+      badPtx: `$L_k:\n  cp.async.cg.shared.global [%r_s], [%rd0], 16;\n  cp.async.commit_group;\n  cp.async.wait_group 0; // stalls for full DRAM latency!\n  bar.sync 0;\n  @%p0 bra $L_k;`,
+      goodLines: [5], goodPtx: `// Prologue prefetches stage 0 & 1 before loop\n$L_k:\n  cp.async.cg.shared.global [%r_nxt], [%rd0], 16;\n  cp.async.commit_group;\n  cp.async.wait_group 1; // keep 1 stage in flight\n  bar.sync 0;\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: single-step pipeline drains TMA every iteration\nplgpu.emit_pipeline(body, grid=(8,), max_concurrent_steps=1)(x, o)`,
+      mgpuGood: `# Good: >=2 concurrent steps overlaps load with compute\nplgpu.emit_pipeline(body, grid=(8,), max_concurrent_steps=2)(x, o)`,
+      tritonBad: `# Bad: num_stages=1 waits for every copy before dot\nfor k in tl.range(0, K, BK, num_stages=1):\n  a = tl.load(a_ptrs); acc = tl.dot(a, b, acc)`,
+      tritonGood: `# Good: num_stages=3 keeps 2 copies in flight\nfor k in tl.range(0, K, BK, num_stages=3):\n  a = tl.load(a_ptrs); acc = tl.dot(a, b, acc)` },
+
+    { id: 'unpipelined-tma-loop', cat: 'pipeline', sev: 'reject', tier: 'core', minSm: 90, memPipe: true,
+      summary: 'Rejects single-stage TMA global->shared load immediately followed by mbarrier.try_wait in the same loop with no prologue prefetch',
+      why: 'Issuing {tma|TMA} and immediately spinning on the same {mbarrier|mbarrier} serializes every tile load behind HBM latency.',
+      proof: 'Checks loops lacking an unawaited prologue TMA prefetch where an intra-iteration TMA load reaches an `mbarrier.try_wait` on the same (alias-tracked) barrier.',
+      badLines: [4], diag: 'REJECT [unpipelined-tma-loop] L4: TMA load immediately awaited in same loop with zero prologue prefetch.',
+      badPtx: `$L_k:\n  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes\n    [%r4], [%rd1, {%r5,%r6}], [%r7];\n  mbarrier.try_wait.parity.shared.b64 %p1, [%r7], %r8;\n  @%p0 bra $L_k;`,
+      goodLines: [1, 2], goodPtx: `cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes\n  [%r4], [%rd1, {%r5,%r6}], [%r7]; // prologue stage 0\n$L_k:\n  mbarrier.try_wait.parity.shared.b64 %p1, [%r_cur], %r8;\n  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes\n    [%r_nxt], [%rd1, {%r5,%r6}], [%r_nxt_b];\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: copy + immediate wait on single SMEM buffer in loop\nplgpu.copy_gmem_to_smem(a.at[:, pl.ds(i*64, 64)], a_s, bar)\nplgpu.barrier_wait(bar); acc = plgpu.mma(acc, a_s[...], b_s[...])`,
+      mgpuGood: `# Good: prefetch stage 0 before loop; double-buffer cur/nxt\nplgpu.copy_gmem_to_smem(a.at[:, pl.ds(0, 64)], a_s.at[0], bars.at[0])\n# in loop: copy nxt, barrier_wait(cur), mma(cur)`,
+      tritonBad: `# Bad: num_stages=1 descriptor load waits every step\nfor k in tl.range(0, K, BK, num_stages=1):\n  a = tl._experimental_descriptor_load(a_desc, [m, k], [BM, BK], tl.float16)`,
+      tritonGood: `# Good: num_stages=3 emits prologue prefetch + ring buffer\nfor k in tl.range(0, K, BK, num_stages=3):\n  a = tl._experimental_descriptor_load(a_desc, [m, k], [BM, BK], tl.float16)` },
+
+    { id: 'excessive-bar-sync', cat: 'pipeline', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Flags back-to-back redundant bar.sync or excessive CTA barriers inside loops',
+      why: 'Full-{cta|CTA} `bar.sync` stalls every {warp|warp} on the SM; redundant or `>=3` barriers per loop iteration collapse latency hiding.',
+      proof: 'Rejects back-to-back same-ID `bar.sync` with no intervening memory/async op, or `>=3` effective CTA barriers along any acyclic loop path (Warns at 2 without async overlap).',
+      badLines: [3], diag: 'REJECT [excessive-bar-sync] L3: Back-to-back CTA bar.sync inside loop with no intervening memory op.',
+      badPtx: `$L_k:\n  bar.sync 0;\n  bar.sync 0; // redundant full-CTA stall!\n  @%p0 bra $L_k;`,
+      goodLines: [5], goodPtx: `$L_k:\n  cp.async.cg.shared.global [%r_nxt], [%rd0], 16;\n  cp.async.commit_group;\n  cp.async.wait_group 1;\n  bar.sync 0; // single barrier per double-buffered step\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: extra manual barrier on top of auto-inserted barrier\nplgpu.barrier_wait(bar); plgpu.barrier_wait(bar)`,
+      mgpuGood: `# Good: double-buffered SMEM + explicit barrier control\nplgpu.kernel(fn, ..., compiler_params=plgpu.CompilerParams(\n  unsafe_no_auto_barriers=True))`,
+      tritonBad: `# Bad: redundant tl.debug_barrier() inside inner K-loop\nfor k in tl.range(0, K, BK): tl.debug_barrier(); tl.debug_barrier()`,
+      tritonGood: `# Good: let multi-stage pipeline manage SMEM barriers\nfor k in tl.range(0, K, BK, num_stages=3):\n  acc = tl.dot(tl.load(a_ptrs), tl.load(b_ptrs), acc)` },
+
+    { id: 'smem-stage-race', cat: 'pipeline', sev: 'reject', tier: 'core', minSm: 80, memPipe: true,
+      summary: 'Rejects uncommitted cp.async batches or no-op wait_group N exceeding in-flight ring stages; warns on missing bar.sync after wait',
+      why: 'Omitting `commit_group` leaves {cp.async|`cp.async`} invisible to the {stage-ring|group FIFO}, while `wait_group N` with `<= N` in-flight stages is a hardware NO-OP that reads unready SMEM (RAW race).',
+      proof: 'Simulates prologue + 2 steady-state loop passes of committed in-flight groups (`--stage-report`), rejecting uncommitted batches or no-op `wait_group N` and warning on cross-warp SMEM reads without `bar.sync`.',
+      badLines: [3], diag: 'REJECT [smem-stage-race] L3: cp.async.wait_group 2 executes with only 1 committed group in flight (NO-OP RAW race).',
+      badPtx: `// Prologue prefetched only 1 stage (in_flight=1)\n$L_k:\n  cp.async.wait_group 2; // 1 <= 2 -> NO-OP! Reads unready SMEM!\n  bar.sync 0;\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r0,%r1,%r2,%r3}, [%r_a];\n  cp.async.cg.shared.global [%r_nxt], [%rd0], 16;\n  cp.async.commit_group;\n  @%p0 bra $L_k;`,
+      goodLines: [3, 4, 5], goodPtx: `// Prologue prefetches 2 stages (in_flight=2)\n$L_k:\n  cp.async.cg.shared.global [%r_nxt], [%rd0], 16;\n  cp.async.commit_group; // in_flight=3\n  cp.async.wait_group 2; // retires oldest stage -> live=2\n  bar.sync 0;\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r0,%r1,%r2,%r3}, [%r_a];\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: wait_group count mismatches prologue prefetch depth\n# (in_flight <= N retires zero stages before SMEM read)`,
+      mgpuGood: `# Good: let emit_pipeline balance prologue + ring depth\nplgpu.emit_pipeline(body, grid=(K,), max_concurrent_steps=3)(a, b)`,
+      tritonBad: `# Triton balances cp.async FIFO depth automatically; hand-edited\n# PTX rings with off-by-one wait_group N trigger this race.`,
+      tritonGood: `# Good: verify steady-state ring depth with --stage-report\n# ptx-vet --stage-report kernel.ptx` },
+
+    /* Tensor Cores (6) */
+    { id: 'tc-fragment-mismatch', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Verifies ldmatrix/mma.sync/stmatrix fragment provenance, .trans consistency, and distinct subtile mapping',
+      why: 'Copy-pasted {fragment|fragment} registers, mixed `.trans` polarity in one `mma.sync` operand, or duplicate 8x8 {ldmatrix|ldmatrix/stmatrix} subtiles silently corrupt GEMM outputs with zero runtime traps.',
+      proof: 'Runs 32-{lane|lane} symbolic provenance (`--tc-report`; auto-probes warps 0/1/4/8 by CTA size) across `ldmatrix -> mma.sync -> cvt -> stmatrix`, catching duplicate regs, mixed `.trans`, and overlapping 8-row subtiles.',
+      badLines: [3, 4], diag: 'REJECT [tc-fragment-mismatch] L3: mma.sync A operand repeats register %r1 and mixes .trans polarity.',
+      badPtx: `ldmatrix.sync.aligned.x2.m8n8.shared.b16 {%r0,%r1}, [%r_a0];\nldmatrix.sync.aligned.x2.m8n8.trans.shared.b16 {%r2,%r3}, [%r_a1];\nmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n  {%f0,%f1,%f2,%f3}, {%r0,%r1,%r1,%r2}, {%r4,%r5}, {%f0,%f1,%f2,%f3};`,
+      goodLines: [1, 3], goodPtx: `ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r0,%r1,%r2,%r3}, [%r_a];\nmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n  {%f0,%f1,%f2,%f3}, {%r0,%r1,%r2,%r3}, {%r4,%r5}, {%f0,%f1,%f2,%f3};`,
+      mgpuBad: `# Bad: hand-assembling ldmatrix/mma fragments with duplicate regs\n# or mismatched .trans polarity across A/B operands`,
+      mgpuGood: `# Good: use plgpu.mma / inspect raw PTX with --tc-report\n# ptx-vet --tc-report --warp 0 kernel.ptx`,
+      tritonBad: `# Triton tracks MMA fragments in MLIR; raw PTX inline MMA\n# typos (repeated frag reg or duplicate 8x8 subtile) fail here.`,
+      tritonGood: `# Good: verify distinct 8x8 subtiles & .trans polarity via --tc-report\n# ptx-vet --tc-report --warp 0 kernel.ptx` },
+
+    { id: 'scalar-smem-for-mma', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Rejects scalar ld.shared in Tensor Core kernels instead of ldmatrix or WGMMA descriptors',
+      why: 'Feeding MMA via scalar `ld.shared` wastes 4x-8x {lsu|LSU} slots and triggers bank conflicts instead of warp-cooperative {ldmatrix|ldmatrix} or SMEM descriptors.',
+      proof: 'In Tensor Core kernels, rejects narrow `<=32-bit` `ld.shared` floods per loop (aware of sub-byte INT4/FP8 weight dequantization loops).',
+      badLines: [2, 3], diag: 'REJECT [scalar-smem-for-mma] L2: Narrow 16-bit ld.shared in Tensor Core loop.',
+      badPtx: `$L_k:\n  ld.shared.u16 %rs0, [%r_a];\n  ld.shared.u16 %rs1, [%r_a+2];\n  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {...};\n  @%p0 bra $L_k;`,
+      goodLines: [2], goodPtx: `$L_k:\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r0,%r1,%r2,%r3}, [%r_a];\n  mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {...};\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: untiled SMEM prevents ldmatrix / WGMMA descriptor feed\na_s = plgpu.SMEM((2, 64, 64), jnp.float16)`,
+      mgpuGood: `# Good: TilingTransform + SwizzleTransform feeds ldmatrix/WGMMA\na_s = plgpu.SMEM((2, 64, 64), jnp.float16, transforms=tr16)`,
+      tritonBad: `# Bad: tiny K=8 tile falls back to scalar SMEM loads\nacc = tl.dot(a_64x8, b_8x64, acc)`,
+      tritonGood: `# Good: K>=16 power-of-2 tile lowers cleanly to ldmatrix/WGMMA\nacc = tl.dot(a_64x64, b_64x64, acc)` },
+
+    { id: 'hot-loop-layout-relayout', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Rejects dynamic-lane shfl.sync.idx or flags dense prmt.b32 floods inside loops (silent layout relayout)',
+      why: 'Dynamic-{lane|lane} `shfl.sync.idx` inside loops signals a hidden register-layout conversion between producer and consumer, stalling on shuffle bandwidth.',
+      proof: 'Rejects `>=2` in-loop dynamic `shfl.sync.idx` (or `>=1` in an inner Tensor Core loop); warns on `>=4` `prmt.b32` inside one loop.',
+      badLines: [2, 3], diag: 'REJECT [hot-loop-layout-relayout] L2: 2 dynamic shfl.sync.idx ops inside loop signal layout relayout.',
+      badPtx: `$L_k:\n  shfl.sync.idx.b32 %f1, %f0, %r_lane, 31, 0xffffffff;\n  shfl.sync.idx.b32 %f2, %f1, %r_lane, 31, 0xffffffff;\n  @%p0 bra $L_k;`,
+      goodLines: [2], goodPtx: `$L_k:\n  shfl.sync.bfly.b32 %f1, %f0, 1, 31, 0xffffffff; // static reduction\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: mismatched register layout triggers hidden shfl relayout\nscale = plgpu.layout_cast(s, plgpu.Layout.WGMMA_COL) # mismatch`,
+      mgpuGood: `# Good: match operand layout directly (WGMMA / WGMMA_ROW)\nscale = plgpu.layout_cast(s, plgpu.Layout.WGMMA_ROW)`,
+      tritonBad: `# Bad: inner-loop transpose forces cross-lane shuffle relayout\nfor k in range(0, K, BK): acc = tl.dot(tl.trans(a), b, acc)`,
+      tritonGood: `# Good: load transposed from memory instead of in-reg relayout\na = tl.load(a_t_ptrs); acc = tl.dot(a, b, acc)` },
+
+    { id: 'f32-fma-loop-missed-tc', cat: 'tensor', sev: 'reject', tier: 'ml', minSm: 0, memPipe: false,
+      summary: 'Rejects dense inner-loop floating-point FMA accumulation that missed Tensor Cores',
+      why: 'Running matrix-like high-reuse FMA loops on CUDA cores forfeits 8x-32x Tensor Core throughput.',
+      proof: 'Counts reg-reg FP FMAs vs loaded lanes (recognizing BF16/FP16 and INT4 nibble unpack via `prmt` + `lop3`/`shr 4`); requires `>1` FMA/load reuse so 1D RMSNorm, INT4 weight-only GEMV, and bs=1 FlashDecoding never false-trigger. Disabled in `--profile scientific`.',
+      badLines: [2, 3], diag: 'REJECT [f32-fma-loop-missed-tc] L2: Inner loop executes 16 accumulating FMA lanes with zero Tensor Core ops.',
+      badPtx: `$L_k:\n  fma.rn.f32 %f0, %f8, %f9, %f0;   // x16 matrix-like FMAs\n  fma.rn.f32 %f1, %f8, %f10, %f1;  // >2 FMAs per loaded elem\n  @%p0 bra $L_k;`,
+      goodLines: [2, 3], goodPtx: `$L_k:\n  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32\n    {%f0,%f1,%f2,%f3},{%r0,%r1,%r2,%r3},{%r4,%r5},{%f0,%f1,%f2,%f3};\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: high-reuse manual outer products on FP32 cores\nreturn acc + a * b + a * b2 + a2 * b + a2 * b2`,
+      mgpuGood: `# Good: lower contraction via plgpu.mma / wgmma / tcgen05_mma\nreturn plgpu.mma(acc, a_s.at[cur][...], b_s.at[cur][...])`,
+      tritonBad: `# Bad: manual broadcasted FMA loop misses Tensor Cores\nacc += tl.sum(a[:, :, None] * b[None, :, :], axis=1)`,
+      tritonGood: `# Good: tl.dot targets Tensor Cores (bf16/fp16/tf32)\nacc = tl.dot(a, b, acc=acc, input_precision="tf32")` },
+
+    { id: 'wgmma-sync-hazard', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 90, memPipe: false,
+      summary: 'Detects missing/unordered wgmma fence/commit/wait or back-to-back over-fenced wgmma.fence per MMA',
+      why: 'Missing `wgmma.fence` or trailing `commit_group` + `wait_group 0` causes async register races; fencing every {wgmma|WGMMA} blocks group pipelining.',
+      proof: '{cfg|CFG} reachability verifies fence before every `wgmma.mma_async`, forward bitmask dataflow verifies commit + `wait_group 0` before exit, and loop ratio warns on `>=3` over-fenced MMAs.',
+      badLines: [2, 5], diag: 'REJECT [wgmma-sync-hazard] L2: wgmma.mma_async missing preceding wgmma.fence and trailing wait_group 0.',
+      badPtx: `$L_k:\n  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16\n    {%f0,%f1,%f2,%f3}, %rd0, %rd1, 1,1,1,0,0;\n  @%p0 bra $L_k;\n  ret; // undrained wgmma!`,
+      goodLines: [2, 5, 6, 8], goodPtx: `$L_k:\n  wgmma.fence.sync.aligned;\n  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16\n    {%f0,%f1,%f2,%f3}, %rd0, %rd1, 1,1,1,0,0;\n  wgmma.commit_group.sync.aligned;\n  wgmma.wait_group.sync.aligned 1;\n  @%p0 bra $L_k;\n  wgmma.wait_group.sync.aligned 0;`,
+      mgpuBad: `# Bad: reading accumulator before plgpu.wgmma_wait(0)\nplgpu.wgmma(acc_ref, a_smem, b_smem)\nout[...] = acc_ref[...]`,
+      mgpuGood: `# Good: drain async WGMMA group before reading acc_ref\nplgpu.wgmma(acc_ref, a_smem, b_smem)\nplgpu.wgmma_wait(0)\nout[...] = acc_ref[...]`,
+      tritonBad: `# Triton handles WGMMA sync on tl.dot; hand-written inline\n# wgmma without fence/commit/wait triggers this hazard.`,
+      tritonGood: `# Good: tl.dot emits fence + commit_group + wait_group\nacc = tl.dot(a, b, acc)` },
+
+    { id: 'tcgen05-sync-hazard', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 100, memPipe: false,
+      summary: 'Detects Blackwell/Rubin tcgen05/tcgen06 MMA kernels missing commit/mbarrier or wait::ld synchronization',
+      why: 'Async {tcgen05|UMMA} writes {tmem|TMEM}; reading TMEM before `tcgen05.commit` + {mbarrier|mbarrier} wait or releasing TMEM before `wait::ld`/`wait::st` races with hardware.',
+      proof: 'Backward {cfg|CFG} reachability checks MMA -> commit + `mbarrier` wait; forward may-dataflow verifies `tcgen05.ld` -> `wait::ld` and `tcgen05.st` -> `wait::st`.',
+      badLines: [4], diag: 'REJECT [tcgen05-sync-hazard] L4: tcgen05.ld lacks tcgen05.wait::ld before TMEM release or exit.',
+      badPtx: `tcgen05.mma.cta_group::1.kind::f16 [%r2], %rd2, %rd3, %r3, %p2;\ntcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];\nmbarrier.try_wait.parity.shared.b64 %p1, [%r10], %r11;\ntcgen05.ld.sync.aligned.32x32b.x4.b32 {%r16,%r17,%r18,%r19}, [%r2]; // no wait::ld!`,
+      goodLines: [5], goodPtx: `tcgen05.mma.cta_group::1.kind::f16 [%r2], %rd2, %rd3, %r3, %p2;\ntcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];\nmbarrier.try_wait.parity.shared.b64 %p1, [%r10], %r11;\ntcgen05.ld.sync.aligned.32x32b.x4.b32 {%r16,%r17,%r18,%r19}, [%r2];\ntcgen05.wait::ld.sync.aligned;`,
+      mgpuBad: `# Bad: async_load_tmem without wait_load_tmem before reuse\nacc = plgpu.async_load_tmem(acc_tmem)\nplgpu.barrier_arrive(tmem_free_bar)`,
+      mgpuGood: `# Good: call wait_load_tmem() before releasing TMEM\nplgpu.tcgen05_mma(acc_tmem, a_s, b_s, bar)\nplgpu.barrier_wait(bar)\nacc = plgpu.async_load_tmem(acc_tmem)\nplgpu.wait_load_tmem()`,
+      tritonBad: `# Bad (Gluon / Blackwell TMEM): reading TMEM before wait\nacc = tmem_acc.load()  # missing mbarrier_wait(mma_bar)`,
+      tritonGood: `# Good (Triton/Gluon sm_100a): wait mbarrier then TMEM load\ntcgen05_mma(a, b, tmem_acc, mbar=bar)\nmbarrier_wait(bar); acc = tmem_acc.load()` },
+
+    /* Compute & ALU (3) */
+    { id: 'accidental-fp64', cat: 'compute', sev: 'reject', tier: 'ml', minSm: 0, memPipe: false,
+      summary: 'Rejects any .f64 arithmetic, comparison, or conversion instruction (disabled under --profile scientific)',
+      why: 'FP64 runs at 1/64th throughput on consumer GeForce GPUs and halves register capacity on datacenter GPUs. Usually caused by uncast Python float literals or `jax_enable_x64`.',
+      proof: 'Flags any non-`mov`/`ld`/`st` instruction with `.f64` dtype (Warn if only prologue `cvt`, Reject otherwise). Disabled under `--profile scientific`.',
+      badLines: [2], diag: 'REJECT [accidental-fp64] L2: FP64 mul.f64 runs at 1/64th rate on consumer GPUs.',
+      badPtx: `cvt.f64.f32 %fd0, %f0;\nmul.f64 %fd1, %fd0, 0d3FF8000000000000;\ncvt.rn.f32.f64 %f1, %fd1;`,
+      goodLines: [1], goodPtx: `mul.f32 %f1, %f0, 0f3FC00000; // keep scalar constant in FP32`,
+      mgpuBad: `# Bad: jax_enable_x64 promotes bare Python float to f64\ny = x[...] * 1.5`,
+      mgpuGood: `# Good: cast literal explicitly (or use --profile scientific)\ny = x[...] * jnp.float32(1.5)`,
+      tritonBad: `# Bad: explicit float64 upcast inside ML kernel\ny = x.to(tl.float64) * 1.5`,
+      tritonGood: `# Good: keep arithmetic in float32 / bfloat16\ny = x * tl.full([], 1.5, tl.float32)` },
+
+    { id: 'int-divrem-in-loop', cat: 'compute', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
+      summary: 'Rejects integer div/rem inside loops (~20-40 SASS instructions per op)',
+      why: 'GPUs lack native integer divider pipelines; {ptxas|ptxas} expands each `div`/`rem` into ~20-40 {sass|SASS} instructions (reciprocal + Newton-Raphson + fixup).',
+      proof: 'Flags integer `div`/`rem` inside loops (Reject in inner loops, Warn if only in an outer loop enclosing a nested compute loop).',
+      badLines: [2], diag: 'REJECT [int-divrem-in-loop] L2: Integer rem.s32 inside inner loop expands to ~30 SASS ops.',
+      badPtx: `$L_k:\n  rem.s32 %r2, %r0, %r_dyn_d; // slow software division!\n  add.s32 %r0, %r0, 1;\n  @%p0 bra $L_k;`,
+      goodLines: [2], goodPtx: `$L_k:\n  and.b32 %r2, %r0, 7; // power-of-2 mask (1 cycle)\n  add.s32 %r0, %r0, 1;\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad: runtime modulo by dynamic divisor inside fori_loop\nidx = (i * 3) % d_runtime`,
+      mgpuGood: `# Good: power-of-2 bitmask or hoisted pointer increment\nstage = i & 1`,
+      tritonBad: `# Bad: runtime divisor % N inside inner loop\nfor k in range(K): idx = k % dyn_stages`,
+      tritonGood: `# Good: constexpr power-of-2 compiles to single AND\nfor k in range(K): idx = k & (NUM_STAGES - 1)` },
+
+    { id: 'unapprox-fp32-in-loop', cat: 'compute', sev: 'reject', tier: 'ml', minSm: 0, memPipe: false,
+      summary: 'Flags exact IEEE div.rn.f32 / sqrt.rn.f32 or non-.ftz transcendentals in hot loops (disabled under --profile scientific)',
+      why: 'Exact IEEE `div.rn.f32`/`sqrt.rn.f32` expands into ~15-25 cycle Newton-Raphson sequences instead of single-issue {sfu|SFU} `.approx.{ftz|ftz}` instructions.',
+      proof: 'Rejects exact `div`/`sqrt`/`rcp.f32` in inner loops (Warn in outer loop); warns on SFU transcendentals (`ex2`/`lg2`/`sin`/`cos`/`rsqrt`) missing `.ftz`.',
+      badLines: [2, 3], diag: 'REJECT [unapprox-fp32-in-loop] L2: Exact IEEE sqrt.rn.f32 (and div.rn.f32) in hot loop; use .approx.ftz.',
+      badPtx: `$L_norm:\n  sqrt.rn.f32 %f1, %f0;\n  div.rn.f32 %f2, %f3, %f1;\n  @%p0 bra $L_norm;`,
+      goodLines: [2, 3], goodPtx: `$L_norm:\n  rsqrt.approx.ftz.f32 %f1, %f0;\n  mul.ftz.f32 %f2, %f3, %f1;\n  @%p0 bra $L_norm;`,
+      mgpuBad: `# Bad: default approx_math=False emits exact IEEE div.rn/sqrt.rn\nplgpu.kernel(fn, ..., compiler_params=plgpu.CompilerParams(approx_math=False))`,
+      mgpuGood: `# Good: enable fast SFU .approx.ftz instructions\nplgpu.kernel(fn, ..., compiler_params=plgpu.CompilerParams(approx_math=True))`,
+      tritonBad: `# Bad: exact sqrt + division inside reduction loop\ny = x / tl.sqrt(mean_sq + eps)`,
+      tritonGood: `# Good: single-issue SFU rsqrt + multiply\ny = x * tl.math.rsqrt(mean_sq + eps)` },
+
+    /* Occupancy, Strict & ptxas (6) */
+    { id: 'register-pressure-cliff', cat: 'occupancy', sev: 'warn', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Flags extreme peak live register pressure or maxnreg settings that hit SM occupancy cliffs',
+      why: 'Exceeding 255 physical registers/thread or 65,536 regs/SM forces {spill|spills} or launch failure; `>=192` live regs collapses non-TC {occupancy|occupancy}.',
+      proof: 'Rejects {maxnreg|`.maxnreg`} `>255`, `threads*maxnreg > 65536`, invalid {setmaxnreg|`setmaxnreg`} (not mult-of-8 in `24..256`), or {liveness|live regs} `>=256` (`360` with TC/TMA/UR0..63).',
+      badLines: [1], diag: 'REJECT [register-pressure-cliff] L1: .maxnreg 280 exceeds 255 physical regs/thread SM limit.',
+      badPtx: `.visible .entry big_tile() .reqntid 256, 1, 1 .maxnreg 280 {\n  // 256 * 280 = 71,680 > 65,536 SM register file!\n}`,
+      goodLines: [1], goodPtx: `.visible .entry big_tile() .reqntid 256, 1, 1 .maxnreg 128 {\n  // 256 * 128 = 32,768 regs -> 2 CTAs/SM fit cleanly\n}`,
+      mgpuBad: `# Bad: 256 threads with oversized 128x128 live tile\nplgpu.kernel(big_add, ..., num_threads=256)`,
+      mgpuGood: `# Good: shrink tile or donate regs via set_max_registers\nplgpu.set_max_registers(40, action="decrease")  # producer\nplgpu.set_max_registers(232, action="increase") # consumer`,
+      tritonBad: `# Bad: 4 warps with huge tile hits 255-reg cliff\ntriton.Config({'BM': 256, 'BN': 128}, num_warps=4)`,
+      tritonGood: `# Good: balance tile size and num_warps for SM reg file\ntriton.Config({'BM': 128, 'BN': 128}, num_warps=8)` },
+
+    { id: 'missing-launch-bounds', cat: 'occupancy', sev: 'warn', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Warns when an .entry kernel omits .reqntid/.maxntid launch bounds directives',
+      why: 'Without `.reqntid`/`.maxntid` or `.maxnreg`, {ptxas|ptxas} assumes worst-case {cta|CTA} thread counts and makes conservative register allocation choices.',
+      proof: 'Checks every non-empty `.entry` kernel for at least one of `.reqntid`, `.maxntid`, or `.maxnreg`.',
+      badLines: [1], diag: 'WARN [missing-launch-bounds] L1: .entry my_kern omits .reqntid/.maxntid/.maxnreg.',
+      badPtx: `.visible .entry my_kern(.param .u64 p) {\n  ld.param.u64 %rd0, [p];\n  ret;\n}`,
+      goodLines: [2], goodPtx: `.visible .entry my_kern(.param .u64 p)\n.reqntid 128, 1, 1 {\n  ld.param.u64 %rd0, [p];\n  ret;\n}`,
+      mgpuBad: `# Raw PTX kernels without .reqntid/.maxntid trigger this;\n# always declare fixed CTA size in plgpu.kernel.`,
+      mgpuGood: `# Good: plgpu.kernel emits .maxntid from num_threads\nplgpu.kernel(fn, out_type=..., grid=(1,), num_threads=128)`,
+      tritonBad: `# Hand-edited PTX without .reqntid triggers this warn.`,
+      tritonGood: `# Good: Triton emits .reqntid from num_warps * 32\nmy_kernel[grid](x, y, num_warps=4)` },
+
+    { id: 'legacy-mma-on-hopper-plus', cat: 'occupancy', sev: 'warn', tier: 'strict', minSm: 90, memPipe: false,
+      summary: 'Opt-in (strict): flags warp-level mma.sync on Hopper/Blackwell-DC/Rubin where wgmma/tcgen05 is faster',
+      why: 'On {arch-acc|`sm_90a`} (H100) and `sm_100a+` (B200/Rubin), synchronous warp `mma.sync` leaves major Tensor Core throughput unused vs async {wgmma|wgmma}/{tcgen05|tcgen05}.',
+      proof: 'Strict tier. Fires on Hopper/Blackwell-DC/Rubin accelerated targets when `mma.sync` is used without `wgmma`/`tcgen05` (exempts `f64`/`s4`/`u4`/`b1` and `sm_120a` consumer).',
+      badLines: [3], diag: 'WARN [legacy-mma-on-hopper-plus] L3: sm_90a kernel uses Ampere mma.sync instead of wgmma.',
+      badPtx: `.target sm_90a\n// inside loop:\nmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {...};`,
+      goodLines: [2, 3], goodPtx: `.target sm_90a\nwgmma.fence.sync.aligned;\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {...};`,
+      mgpuBad: `# Bad on H100/B200: Ampere warp-level plgpu.mma\nacc = plgpu.mma(acc, a_s[...], b_s[...])`,
+      mgpuGood: `# Good: plgpu.wgmma (H100) or plgpu.tcgen05_mma (B200)\nplgpu.wgmma(acc_ref, a_smem, b_smem)`,
+      tritonBad: `# Bad on H100: BM=16 forces legacy mma.sync lowering\ntriton.Config({'BM': 16, 'BN': 64}, num_warps=2)`,
+      tritonGood: `# Good on H100: BM>=64 + num_warps=4/8 lowers to WGMMA\ntriton.Config({'BM': 128, 'BN': 128}, num_warps=8)` },
+
+    { id: 'missing-tma-on-hopper-plus', cat: 'occupancy', sev: 'warn', tier: 'strict', minSm: 90, memPipe: false,
+      summary: 'Opt-in (strict): flags Tensor Core kernels on sm_90+ streaming from GMEM without TMA',
+      why: 'On `sm_90+`, streaming tiles with per-thread {cp.async|cp.async} or `ld.global` burns thread address-gen and issue slots that hardware {tma|TMA} handles in silicon.',
+      proof: 'Strict tier. Fires on `sm_90+` Tensor Core kernels with in-loop `ld.global`/`cp.async` and zero TMA global->shared transfers.',
+      badLines: [3], diag: 'WARN [missing-tma-on-hopper-plus] L3: sm_90a Tensor Core loop streams GMEM without TMA.',
+      badPtx: `.target sm_90a\n$L_k:\n  cp.async.cg.shared.global [%r_s], [%rd0], 16;\n  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {...};\n  @%p0 bra $L_k;`,
+      goodLines: [3, 4], goodPtx: `.target sm_90a\n$L_k:\n  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes\n    [%r_s], [%rd_tm, {%r0,%r1}], [%r_bar];\n  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {...};\n  @%p0 bra $L_k;`,
+      mgpuBad: `# Bad on sm_90+: direct GMEM slice reads inside MMA loop\na = a_gmem[pl.ds(k, 64), :]`,
+      mgpuGood: `# Good: hardware TMA via copy_gmem_to_smem / emit_pipeline\nplgpu.copy_gmem_to_smem(a_g.at[...], a_s.at[nxt], bar.at[nxt])`,
+      tritonBad: `# Bad on Hopper+: per-thread pointer loads inside GEMM loop\na = tl.load(a_ptrs)`,
+      tritonGood: `# Good: TMA tensor descriptor loads on Hopper/Blackwell\na = tl._experimental_descriptor_load(a_desc, [m, k], [BM, BK], tl.bfloat16)` },
+
+    { id: 'missing-warp-specialization', cat: 'occupancy', sev: 'warn', tier: 'strict', minSm: 90, memPipe: false,
+      summary: 'Opt-in (strict): flags >=256-thread TMA+Tensor Core kernels on sm_90+ lacking setmaxnreg redistribution',
+      why: 'Without {warp-spec|warp specialization} (`setmaxnreg`), lightweight TMA producer warps hold the same register quota as compute warpgroups, starving accumulators.',
+      proof: 'Strict tier. Fires on `sm_90a+` `>=256`-thread TMA+TC kernels lacking {setmaxnreg|`setmaxnreg`} (exempts low-register Blackwell `tcgen05`/{tmem|TMEM} kernels `<=49,152` regs/CTA).',
+      badLines: [1], diag: 'WARN [missing-warp-specialization] L1: 256-thread TMA+TC kernel lacks setmaxnreg redistribution.',
+      badPtx: `.visible .entry gemm_256() .reqntid 256, 1, 1 {\n  // Producer and consumer warps share one uniform register budget\n}`,
+      goodLines: [2, 3], goodPtx: `.visible .entry gemm_256() .reqntid 256, 1, 1 {\n  @%p_prod setmaxnreg.dec.sync.aligned.u32 40;\n  @%p_cons setmaxnreg.inc.sync.aligned.u32 232;\n}`,
+      mgpuBad: `# Bad: 256-thread GEMM with uniform emit_pipeline\nplgpu.emit_pipeline(body, ..., num_threads=256)`,
+      mgpuGood: `# Good: warp-specialized pipeline donates producer regs\nplgpu.emit_pipeline_warp_specialized(body, ...)`,
+      tritonBad: `# Bad on Hopper+: warp_specialize disabled on 8-warp GEMM\nfor k in tl.range(0, K, BK, num_stages=3): ...`,
+      tritonGood: `# Good: enable warp_specialize=True to emit setmaxnreg\nfor k in tl.range(0, K, BK, num_stages=3, warp_specialize=True): ...` },
+
+    { id: 'ptxas-physical-spill', cat: 'occupancy', sev: 'reject', tier: 'strict', minSm: 0, memPipe: false,
+      summary: 'Opt-in `ptxas -v` ground-truth pass rejecting real physical spills and reporting regs/SMEM/occupancy (--ptxas)',
+      why: 'Backend {ptxas|ptxas} CSE and scheduling can create real physical {spill|spills} even when PTX has zero `.local` declarations. Any spill byte wrecks inner-loop throughput.',
+      proof: 'Runs `ptxas -v -O3 -arch=<target>` (via `--ptxas`), parses physical regs/spills/SMEM, computes active {cta|CTAs}/SM and 4-{smsp|SMSP} {occupancy|occupancy %}, and rejects `spill_stores > 0 || spill_loads > 0`.',
+      badLines: [1], diag: 'REJECT [ptxas-physical-spill] L1: ptxas -v (64 regs, 756B spill stores, 740B spill loads, 3 CTAs/SM, 50% occ).',
+      badPtx: `.visible .entry gemm() .reqntid 256, 1, 1 .maxnreg 64 {\n  // Over-tight .maxnreg forces ptxas to spill 64 f32 accumulators!\n}`,
+      goodLines: [1], goodPtx: `.visible .entry gemm() .reqntid 256, 1, 1 {\n  // ptxas allocates 126 regs, 0B/0B spills -> 3.79x faster!\n}`,
+      mgpuBad: `# Bad: shipping without checking ptxas physical spill bytes\nrep = vet_ptx(ptx_str, arch="sm_120a", ptxas=False)`,
+      mgpuGood: `# Good: gate CI/benchmarks on zero physical spill bytes\nrep = vet_ptx(ptx_str, arch="sm_120a", ptxas=True)\nassert rep["kernels"][0]["ptxas"]["spill_stores"] == 0`,
+      tritonBad: `# Bad: chasing maxnreg=64 on a 128x128 GEMM tile\nkernel[grid](..., maxnreg=64)  # triggers 756B ptxas spills`,
+      tritonGood: `# Good: inspect compiled .ptx with ptx-vet --ptxas\nkernel[grid](..., maxnreg=128) # 0B/0B spill` },
+  ];
+  const BUILTIN_IDS = new Set(RULES.map(r => r.id));
+
+  /* ---------- Chapter 2: Profile & Arch Matrix ---------- */
+  const PROFILES = [
+    { id: 'default', label: 'default (core + ml)', desc: 'Mosaic GPU & ML default. Catches universal perf/safety bugs plus accidental FP64, exact IEEE FP32, and missed Tensor Cores.' },
+    { id: 'scientific', label: 'scientific (core)', desc: 'Allows intentional FP64, exact IEEE div/sqrt, and scalar FMA solvers while enforcing spills, bank conflicts, sync hazards, and int div/rem.' },
+    { id: 'memory', label: 'memory (mem/pipe)', desc: 'Memory, pipeline, spill, bank-conflict, and occupancy rules only for bandwidth-bound elementwise and reduction kernels.' },
+    { id: 'strict', label: 'strict (all + opt-in)', desc: 'Enables opt-in Hopper+/Blackwell architecture rules (legacy mma.sync, missing TMA, missing warp specialization) plus --ptxas when requested.' },
+  ];
+  const ARCHS = [
+    { id: 'sm_75', name: 'Turing', sm: 75, acc: false, gen: 'turing', label: 'Turing', smem: '64 KB', caps: '`mma.sync`, {ldmatrix|ldmatrix}' },
+    { id: 'sm_80', name: 'A100', sm: 80, acc: false, gen: 'ampere', label: 'Ampere', smem: '164 KB', caps: '{cp.async|cp.async}, `mma.sync`, {ldmatrix|ldmatrix}' },
+    { id: 'sm_89', name: 'Ada', sm: 89, acc: false, gen: 'ada', label: 'Ada Lovelace', smem: '100 KB', caps: '{cp.async|cp.async}, FP8 `mma.sync`' },
+    { id: 'sm_90a', name: 'H100', sm: 90, acc: true, gen: 'hopper', label: 'Hopper', smem: '228 KB', caps: '{tma|TMA}, {wgmma|WGMMA}, {ldmatrix|stmatrix}, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
+    { id: 'sm_100a', name: 'B200', sm: 100, acc: true, gen: 'blackwell-dc', label: 'Blackwell DC', smem: '228 KB', caps: '{tma|TMA}, {tcgen05|tcgen05} + {tmem|TMEM}, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
+    { id: 'sm_107a', name: 'VR200', sm: 107, acc: true, gen: 'rubin', label: 'Vera Rubin', smem: '327 KB', caps: '{tma|TMA}, {tcgen05|tcgen05/06} + {tmem|TMEM}, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
+    { id: 'sm_120a', name: 'RTX 50', sm: 120, acc: true, gen: 'blackwell-consumer', label: 'Blackwell Consumer', smem: '100 KB', caps: '{tma|TMA}, {ldmatrix|stmatrix}, `.v8` 256-bit (32B) loads, {setmaxnreg|setmaxnreg}, `mma.sync`' },
+    { id: 'sm_130a', name: 'Rubin', sm: 130, acc: true, gen: 'rubin', label: 'Rubin', smem: '327 KB', caps: '{tma|TMA}, {tcgen05|tcgen06} + {tmem|TMEM}, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
+  ];
+
+  let selProfile = 'default';
+  let selArch = 'sm_90a';
+
+  function ruleActiveFor(rule, prof, archObj) {
+    if (archObj.sm < rule.minSm) return false;
+    // Matches LegacyMmaOnHopperPlusRule (src/rules/tensor_core.rs) & Arch caps (src/ir.rs)
+    if (rule.id === 'wgmma-sync-hazard' && !(archObj.sm === 90 && archObj.acc)) return false;
+    if (rule.id === 'legacy-mma-on-hopper-plus' && !(['hopper', 'blackwell-dc', 'rubin'].includes(archObj.gen) && archObj.acc)) return false;
+    if (rule.id === 'tcgen05-sync-hazard' && !(['blackwell-dc', 'rubin'].includes(archObj.gen) && archObj.acc)) return false;
+    if (rule.id === 'missing-warp-specialization' && !archObj.acc) return false;
+    if (rule.id === 'ptxas-physical-spill') return prof === 'strict';
+    if (prof === 'default') return rule.tier === 'core' || rule.tier === 'ml';
+    if (prof === 'scientific') return rule.tier === 'core';
+    if (prof === 'memory') return rule.tier === 'core' && rule.memPipe;
+    return true;
+  }
+
+  function jumpToRule(ruleId) {
+    selectedRuleId = ruleId;
+    ptxView = 'bad';
+    catFilter = 'all'; tierFilter = 'all'; $('#ruleSearch').value = '';
+    renderRuleFilters();
+    renderRuleList();
+    renderStudyCard();
+    const list = $('#ruleList');
+    const sel = $('.rule-item.selected', list);
+    if (sel) list.scrollTop = Math.max(0, sel.offsetTop - list.clientHeight / 3);
+    $('#rules').scrollIntoView({ behavior: 'smooth' });
+  }
+
+  function renderMatrix() {
+    const archObj = ARCHS.find(a => a.id === selArch);
+    const profObj = PROFILES.find(p => p.id === selProfile);
+    $('#profileBtns').innerHTML = `<span class="control-lbl">Profile</span>` + PROFILES.map(p =>
+      `<button class="btn btn-sm ${p.id === selProfile ? 'active' : ''}" data-p="${p.id}">${esc(p.label)}</button>`
+    ).join('');
+    $('#archBtns').innerHTML = `<span class="control-lbl">Target SM</span>` + ARCHS.map(a =>
+      `<button class="btn btn-sm ${a.id === selArch ? 'active' : ''}" data-a="${a.id}">${esc(a.id)} (${esc(a.name)})</button>`
+    ).join('');
+    $('#archCaps').innerHTML = `
+      <div><strong>${esc(archObj.label)}</strong> &middot; Max SMEM <code>${esc(archObj.smem)}</code> &middot; ${richText(archObj.caps)}</div>
+      <div class="arch-desc">${esc(profObj.desc)}</div>`;
+    $('#cliPreview').textContent = `ptx-vet --profile ${selProfile} --arch ${selArch}${selProfile === 'strict' ? ' --ptxas' : ''} kernel.ptx`;
+
+    let nRej = 0, nWarn = 0;
+    $('#matrixGrid').innerHTML = RULES.map(r => {
+      const on = ruleActiveFor(r, selProfile, archObj);
+      if (on) { if (r.sev === 'reject') nRej++; else nWarn++; }
+      const cls = on ? (r.sev === 'reject' ? 'm-chip on-reject' : 'm-chip on-warn') : 'm-chip off';
+      return `<button class="${cls}" data-jump="${r.id}" title="${esc(r.summary)}">${esc(r.id)}</button>`;
+    }).join('');
+    const activeCount = nRej + nWarn;
+    $('#matrixCount').textContent = `${activeCount} of ${RULES.length} rules active (${nRej} reject, ${nWarn} warn, ${RULES.length - activeCount} off) on ${selArch}. Click any chip to inspect:`;
+  }
+
+  $('#profileBtns').addEventListener('click', e => {
+    const b = e.target.closest('button[data-p]');
+    if (b) { selProfile = b.dataset.p; renderMatrix(); }
+  });
+  $('#archBtns').addEventListener('click', e => {
+    const b = e.target.closest('button[data-a]');
+    if (b) { selArch = b.dataset.a; renderMatrix(); }
+  });
+  $('#matrixGrid').addEventListener('click', e => {
+    const b = e.target.closest('.m-chip');
+    if (b) jumpToRule(b.dataset.jump);
+  });
+  $('#copyCliBtn').addEventListener('click', () => copyText($('#cliPreview').textContent, $('#copyCliBtn'), 'Copy'));
+
+  /* ---------- Chapter 3: Interactive 38-Rule Explorer ---------- */
+  const CATS = [
+    ['all', 'All (38)'],
+    ['correctness', 'Safety (11)'],
+    ['memory', 'Memory (8)'],
+    ['pipeline', 'Pipeline (4)'],
+    ['tensor', 'Tensor (6)'],
+    ['compute', 'Compute (3)'],
+    ['occupancy', 'Occ/Strict (6)'],
+  ];
+  const TIERS = [['all', 'Any tier'], ['core', 'core'], ['ml', 'ml'], ['strict', 'strict']];
+  let catFilter = 'all';
+  let tierFilter = 'all';
+  let filteredRules = RULES;
+  let selectedRuleId = RULES[0].id;
+  let ptxView = 'bad';
+  let hlView = 'mgpu';
+
+  function renderRuleFilters() {
+    $('#catFilter').innerHTML = CATS.map(([id, lbl]) =>
+      `<button class="tab-btn ${catFilter === id ? 'active' : ''}" data-cat="${id}">${esc(lbl)}</button>`
+    ).join('');
+    $('#tierFilter').innerHTML = TIERS.map(([id, lbl]) =>
+      `<button class="tab-btn ${tierFilter === id ? 'active' : ''}" data-tier="${id}">${esc(lbl)}</button>`
+    ).join('');
+  }
+
+  function renderRuleList() {
+    const q = ($('#ruleSearch').value || '').trim().toLowerCase();
+    filteredRules = RULES.filter(r => {
+      if (catFilter !== 'all' && r.cat !== catFilter) return false;
+      if (tierFilter !== 'all' && r.tier !== tierFilter) return false;
+      if (q) {
+        const hay = `${r.id} ${r.summary} ${r.why} ${r.proof} ${r.badPtx} ${r.goodPtx} ${r.mgpuGood} ${r.tritonGood}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    if (filteredRules.length && !filteredRules.some(r => r.id === selectedRuleId)) selectedRuleId = filteredRules[0].id;
+    $('#matchCount').textContent = `Showing ${filteredRules.length} of ${RULES.length}`;
+
+    $('#ruleList').innerHTML = filteredRules.length ? filteredRules.map(r => `
+      <button class="rule-item sev-${r.sev} ${r.id === selectedRuleId ? 'selected' : ''}" data-rid="${r.id}" role="option" aria-selected="${r.id === selectedRuleId}">
+        <span class="rule-item-id">${esc(r.id)}</span>
+        <span class="rule-item-sub">${r.sev} &middot; ${r.tier}${r.minSm ? ` &middot; sm>=${r.minSm}` : ''}</span>
+      </button>`).join('') : `<div style="padding:0.9rem;color:var(--ink-muted);font-size:0.86rem">No matching rules.</div>`;
+  }
+
+  function syncListSelection() {
+    $$('#ruleList .rule-item').forEach(el => {
+      const sel = el.dataset.rid === selectedRuleId;
+      el.classList.toggle('selected', sel);
+      el.setAttribute('aria-selected', String(sel));
+    });
+  }
+
+  function renderStudyCard() {
+    if (!filteredRules.length) {
+      $('#studyCard').innerHTML = `<div style="padding:1.2rem 0.4rem;color:var(--ink-muted);font-family:var(--font-sans);font-size:0.9rem">No rules match the current filter. Clear the search box or switch category/tier above.</div>`;
+      return;
+    }
+    const idx = Math.max(0, filteredRules.findIndex(x => x.id === selectedRuleId));
+    const r = filteredRules[idx];
+    const ptxCode = ptxView === 'bad' ? highlightPtx(r.badPtx, r.badLines, 'bad') : highlightPtx(r.goodPtx, r.goodLines, 'good');
+    const hlRaw = hlView === 'mgpu' ? (ptxView === 'bad' ? r.mgpuBad : r.mgpuGood) : (ptxView === 'bad' ? r.tritonBad : r.tritonGood);
+    const hlCode = highlightPy(hlRaw);
+    const diagCls = ptxView === 'good' ? 'diag-box pass' : (r.diag.startsWith('WARN') ? 'diag-box warn' : 'diag-box');
+    const diagText = ptxView === 'good' ? `PASS [${r.id}] 0 rejections, 0 warnings.` : r.diag;
+
+    $('#studyCard').innerHTML = `
+      <div class="study-head">
+        <span class="study-id">${esc(r.id)}</span>
+        <span class="badge ${r.sev === 'reject' ? 'b-reject' : 'b-warn'}">${r.sev}</span>
+        <span class="badge b-tier">${r.tier}</span>
+        <span class="badge b-sm">${r.minSm ? 'sm>=' + r.minSm : 'any-sm'}</span>
+      </div>
+      <p class="study-summary">${richText(r.summary)}.</p>
+      <div class="study-facts">
+        <div class="fact-box"><b>Why hardware stalls / fails</b>${richText(r.why)}</div>
+        <div class="fact-box"><b>How ptx-vet proves it</b>${richText(r.proof)}</div>
+      </div>
+      <div class="code-stack">
+        <div>
+          <div class="code-pane-head">
+            <span>PTX Assembly (${ptxView === 'bad' ? 'Failing' : 'Fixed'})</span>
+            <div class="tab-group">
+              <button class="tab-btn ${ptxView === 'bad' ? 'active' : ''}" data-pv="bad">Failing</button>
+              <button class="tab-btn ${ptxView === 'good' ? 'active' : ''}" data-pv="good">Fixed</button>
+            </div>
+          </div>
+          <pre><code>${ptxCode}</code></pre>
+        </div>
+        <div>
+          <div class="code-pane-head">
+            <span>High-Level Equivalent (${hlView === 'mgpu' ? 'Mosaic GPU' : 'Triton'}, ${ptxView === 'bad' ? 'Failing' : 'Fixed'})</span>
+            <div class="tab-group">
+              <button class="tab-btn ${hlView === 'mgpu' ? 'active' : ''}" data-hv="mgpu">Mosaic GPU</button>
+              <button class="tab-btn ${hlView === 'triton' ? 'active' : ''}" data-hv="triton">Triton</button>
+            </div>
+          </div>
+          <pre><code>${hlCode}</code></pre>
+        </div>
+      </div>
+      <div class="${diagCls}">${esc(diagText)}</div>
+      <div class="study-nav">
+        <button class="btn btn-sm" data-step="-1" ${idx === 0 ? 'disabled' : ''}>&larr; Prev rule</button>
+        <span>Rule ${idx + 1} of ${filteredRules.length}</span>
+        <button class="btn btn-sm" data-step="1" ${idx >= filteredRules.length - 1 ? 'disabled' : ''}>Next rule &rarr;</button>
+      </div>`;
+  }
+
+  $('#catFilter').addEventListener('click', e => {
+    const b = e.target.closest('button[data-cat]');
+    if (b) { catFilter = b.dataset.cat; renderRuleFilters(); renderRuleList(); renderStudyCard(); }
+  });
+  $('#tierFilter').addEventListener('click', e => {
+    const b = e.target.closest('button[data-tier]');
+    if (b) { tierFilter = b.dataset.tier; renderRuleFilters(); renderRuleList(); renderStudyCard(); }
+  });
+  $('#ruleSearch').addEventListener('input', () => { renderRuleList(); renderStudyCard(); });
+  $('#ruleList').addEventListener('click', e => {
+    const b = e.target.closest('.rule-item');
+    if (!b) return;
+    selectedRuleId = b.dataset.rid;
+    ptxView = 'bad';
+    syncListSelection();
+    renderStudyCard();
+  });
+  $('#ruleList').addEventListener('keydown', e => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const items = $$('#ruleList .rule-item');
+    const idx = items.findIndex(el => el.dataset.rid === selectedRuleId);
+    if (idx < 0) return;
+    e.preventDefault();
+    const next = items[Math.max(0, Math.min(items.length - 1, idx + (e.key === 'ArrowDown' ? 1 : -1)))];
+    selectedRuleId = next.dataset.rid;
+    ptxView = 'bad';
+    syncListSelection();
+    renderStudyCard();
+    next.focus();
+    next.scrollIntoView({ block: 'nearest' });
+  });
+  $('#studyCard').addEventListener('click', e => {
+    const pv = e.target.closest('button[data-pv]');
+    if (pv) { ptxView = pv.dataset.pv; renderStudyCard(); return; }
+    const hv = e.target.closest('button[data-hv]');
+    if (hv) { hlView = hv.dataset.hv; renderStudyCard(); return; }
+    const st = e.target.closest('button[data-step]');
+    if (st && !st.disabled) {
+      const idx = filteredRules.findIndex(x => x.id === selectedRuleId);
+      const next = filteredRules[idx + (+st.dataset.step)];
+      if (next) {
+        selectedRuleId = next.id;
+        ptxView = 'bad';
+        syncListSelection();
+        renderStudyCard();
+        const list = $('#ruleList'), sel = $('.rule-item.selected', list);
+        if (sel) list.scrollTop = Math.max(0, sel.offsetTop - list.clientHeight / 3);
+      }
+    }
+  });
+
+  /* ---------- Chapter 4: Exact 32-Lane SMEM Bank Conflict Lab ---------- */
+  const SIM_PRESETS = [
+    { name: 'Unswizzled (8-way)', bytes: 16, stride: 128, swizzle: 0, offset: 0 },
+    { name: 'XOR Swizzle (1-way)', bytes: 16, stride: 128, swizzle: 7, offset: 0 },
+    { name: '+16B Pad (1-way)', bytes: 16, stride: 144, swizzle: 0, offset: 0 },
+    { name: 'Linear f32 (1-way)', bytes: 4, stride: 4, swizzle: 0, offset: 0 },
+    { name: 'Stride-128B (32-way)', bytes: 4, stride: 128, swizzle: 0, offset: 0 },
+    { name: 'Misaligned +4B', bytes: 16, stride: 128, swizzle: 7, offset: 4 },
+  ];
+  let activeSimPreset = 0;
+  let activeSimPhase = 0;
+
+  /* Exact port of compute_smem_bank_ways from src/warp_sim/mod.rs */
+  function computeSmemBankWays(offsets, bytes) {
+    const wordsPerLane = Math.max(1, Math.ceil(bytes / 4));
+    const phaseLanes = bytes >= 16 ? 8 : (bytes >= 8 ? 16 : 32);
+    let maxWays = 1, worstPhase = 0;
+    const phaseCounts = [], phaseTouches = [];
+    for (let base = 0, p = 0; base < 32; base += phaseLanes, p++) {
+      const bankWords = Array.from({ length: 32 }, () => new Set());
+      const touches = new Array(32).fill(0);
+      for (let l = base; l < base + phaseLanes; l++) {
+        const w0 = Math.floor(offsets[l] / 4);
+        for (let k = 0; k < wordsPerLane; k++) {
+          const w = w0 + k, b = w & 31;
+          bankWords[b].add(w);
+          touches[b]++;
+        }
+      }
+      const counts = bankWords.map(s => s.size);
+      phaseCounts.push(counts);
+      phaseTouches.push(touches);
+      const phaseMax = Math.max(1, ...counts);
+      if (p === 0 || phaseMax > maxWays) {
+        maxWays = phaseMax;
+        worstPhase = p;
+      }
+    }
+    return { maxWays, phaseCounts, phaseTouches, phaseLanes, worstPhase, wordsPerLane };
+  }
+
+  function syncSimPresets() {
+    $('#simPresets').innerHTML = `<span class="control-lbl">Preset</span>` + SIM_PRESETS.map((p, i) =>
+      `<button class="btn btn-sm ${i === activeSimPreset ? 'active' : ''}" data-sp="${i}">${esc(p.name)}</button>`
+    ).join('');
+  }
+
+  function renderBankSim() {
+    const bytes = +$('#simBytes').value;
+    const stride = +$('#simStride').value;
+    const swSel = $('#simSwizzle');
+    swSel.disabled = stride <= 4;
+    swSel.options[2].disabled = stride < 128;
+    if (stride < 128 && +swSel.value === 7) swSel.value = stride >= 64 ? '3' : '0';
+    if (stride <= 4 && +swSel.value !== 0) swSel.value = '0';
+    const swizzle = +swSel.value;
+    const offset = +$('#simOffset').value;
+
+    const offsets = [];
+    let misaligned = 0;
+    const align = Math.min(16, bytes);
+    for (let lane = 0; lane < 32; lane++) {
+      let addr;
+      if (stride <= 4) {
+        addr = lane * stride;
+      } else {
+        const swizChunk = swizzle === 7 ? (lane & 7) : (swizzle === 3 ? ((lane >> 1) & 3) : 0);
+        addr = lane * stride + swizChunk * 16;
+      }
+      addr += offset;
+      offsets.push(addr);
+      if (addr % align !== 0) misaligned++;
+    }
+
+    const { maxWays, phaseCounts, phaseTouches, phaseLanes, worstPhase, wordsPerLane } = computeSmemBankWays(offsets, bytes);
+    const numPhases = phaseCounts.length;
+    if (activeSimPhase >= numPhases) activeSimPhase = worstPhase;
+    const viewBase = activeSimPhase * phaseLanes;
+    const viewEnd = viewBase + phaseLanes - 1;
+    const viewCounts = phaseCounts[activeSimPhase];
+    const viewTouches = phaseTouches[activeSimPhase];
+
+    const swExpr = stride <= 4 ? '' : (swizzle === 7 ? ' + (L & 7) * 16' : (swizzle === 3 ? ' + ((L >> 1) & 3) * 16' : ''));
+    const offExpr = offset ? ` + ${offset}` : '';
+    const formula = stride === 0 ? `addr(L) = ${offset}` : `addr(L) = L * ${stride}${swExpr}${offExpr}`;
+    const hasBroadcast = viewTouches.some((t, b) => t > viewCounts[b] && viewCounts[b] > 0);
+    const takeaway = misaligned
+      ? `${misaligned}/32 lanes fail ${align}B alignment (addr mod ${align} != 0).`
+      : (maxWays === 1
+        ? (hasBroadcast
+          ? `Identical words coalesce via hardware broadcast \u2192 1 cycle (1-way).`
+          : `Every lane hits distinct banks \u2192 clean diagonal across all 32 banks (1 cycle).`)
+        : `${maxWays} distinct words collide in the same bank column \u2192 serialized into ${maxWays} cycles.`);
+    $('#simFormula').innerHTML = `<span>${esc(formula)}</span><span class="f-note">${esc(takeaway)}</span>`;
+
+    const phaseTabs = numPhases > 1
+      ? `<div class="tab-group" role="tablist" aria-label="Select warp issue phase">${phaseCounts.map((_, p) => {
+          const lo = p * phaseLanes, hi = lo + phaseLanes - 1;
+          return `<button class="tab-btn ${p === activeSimPhase ? 'active' : ''}" role="tab" aria-selected="${p === activeSimPhase}" data-ph="${p}">P${p}: L${lo}..${hi}</button>`;
+        }).join('')}</div>`
+      : `<span class="badge b-tier">1 phase: all 32 lanes</span>`;
+    $('#bankHead').innerHTML = `
+      <span><strong>Rows:</strong> <span class="term" data-term="issue-phase" tabindex="0" role="button">Issue Phase</span> ${activeSimPhase + 1} of ${numPhases} (Lanes <code>L${viewBase}..L${viewEnd}</code> &amp; byte addr) &middot; <strong>Cols:</strong> SMEM Banks <code>0..31</code> (4B each)</span>
+      ${phaseTabs}`;
+
+    const colorOf = c => c >= 8 ? 'var(--reject)' : (c >= 4 ? 'var(--warn)' : (c >= 2 ? 'var(--accent)' : 'var(--pass)'));
+    const parts = [];
+    parts.push(`<div class="bm-hdr left">Lane | Byte addr</div>`);
+    for (let b = 0; b < 32; b++) {
+      const ch = b > 0 && b % 4 === 0 ? ' bm-chunk' : '';
+      parts.push(`<div class="bm-hdr${ch}">${b}</div>`);
+    }
+    for (let l = viewBase; l <= viewEnd; l++) {
+      const a = offsets[l];
+      const badAlign = a % align !== 0;
+      const touched = new Map();
+      const w0 = Math.floor(a / 4);
+      for (let k = 0; k < wordsPerLane; k++) touched.set((w0 + k) & 31, w0 + k);
+      parts.push(`<div class="bm-lane${badAlign ? ' mis' : ''}"><b>L${l}</b><span>${a}B</span></div>`);
+      for (let b = 0; b < 32; b++) {
+        const ch = b > 0 && b % 4 === 0 ? ' bm-chunk' : '';
+        const alt = ((b >> 2) & 1) ? ' alt' : '';
+        if (touched.has(b)) {
+          const w = touched.get(b), c = viewCounts[b], t = viewTouches[b];
+          const bcast = t > c ? ` (broadcast: ${t} lanes -> ${c} word${c > 1 ? 's' : ''})` : '';
+          parts.push(`<div class="bm-cell${ch}" style="background:${colorOf(c)}" data-info="Lane L${l} (${a}B) -> Word ${w} -> Bank ${b}: ${c} distinct word${c > 1 ? 's' : ''} in column${bcast}"></div>`);
+        } else {
+          parts.push(`<div class="bm-cell${alt}${ch}" data-info="Lane L${l} (${a}B) does not access Bank ${b} (column has ${viewCounts[b]} distinct word${viewCounts[b] === 1 ? '' : 's'})"></div>`);
+        }
+      }
+    }
+    parts.push(`<div class="bm-hit left">Hits / col</div>`);
+    for (let b = 0; b < 32; b++) {
+      const c = viewCounts[b];
+      const cls = c >= 8 ? ' hot' : (c >= 4 ? ' warn' : (c === 1 ? ' ok' : ''));
+      const ch = b > 0 && b % 4 === 0 ? ' bm-chunk' : '';
+      parts.push(`<div class="bm-hit${cls}${ch}">${c || '&middot;'}</div>`);
+    }
+    const mat = $('#bankMatrix');
+    mat.className = 'bank-matrix' + (phaseLanes >= 32 ? ' compact' : '');
+    mat.innerHTML = parts.join('');
+    $('#bankInspect').textContent = 'Hover any cell to inspect lane address, 4B word index, and bank collision count.';
+
+    const effText = misaligned ? '<span style="color:var(--reject)">Fault (0%)</span>' : `${(100 / maxWays).toFixed(1)}%`;
+    $('#simMetrics').innerHTML = `
+      <span><strong><span class="term" data-term="wavefront" tabindex="0" role="button">Wavefronts</span>:</strong> <code>${maxWays}-way</code></span>
+      <span><strong><span class="term" data-term="issue-phase" tabindex="0" role="button">Phase width</span>:</strong> ${phaseLanes} lanes</span>
+      <span><strong>Alignment (${align}B):</strong> ${misaligned ? `<span style="color:var(--reject)">${misaligned}/32 misaligned</span>` : '32/32 aligned'}</span>
+      <span><strong>SMEM efficiency:</strong> ${effText}</span>`;
+
+    const diag = $('#simDiag');
+    if (misaligned > 0) {
+      diag.className = 'diag-box';
+      diag.textContent = `REJECT [smem-bank-conflict-sim] ${misaligned}/32 active lanes misaligned for ${align}-byte alignment (runtime hardware trap).`;
+    } else if (maxWays >= 8) {
+      diag.className = 'diag-box';
+      diag.textContent = `REJECT [smem-bank-conflict-sim] ${maxWays}-way SMEM bank conflict inside loop (${maxWays}x throughput serialization). Enable XOR swizzle or +16B padding.`;
+    } else if (maxWays >= 4) {
+      diag.className = 'diag-box warn';
+      diag.textContent = `WARN [smem-bank-conflict-sim] ${maxWays}-way SMEM bank conflict inside loop (${maxWays}x slowdown).`;
+    } else if (maxWays > 1) {
+      diag.className = 'diag-box pass';
+      diag.textContent = `PASS [smem-bank-conflict-sim] ${maxWays}-way mild bank conflict (below 4-way warn threshold; ${(100 / maxWays).toFixed(1)}% bank efficiency).`;
+    } else {
+      diag.className = 'diag-box pass';
+      diag.textContent = `PASS [smem-bank-conflict-sim] 1-way conflict-free SMEM access across all 32 lanes (100% bank bandwidth).`;
+    }
+  }
+
+  let hiCell = null;
+  $('#bankMatrix').addEventListener('pointerover', e => {
+    const c = e.target.closest('.bm-cell[data-info]');
+    if (!c) return;
+    if (hiCell) hiCell.classList.remove('hi');
+    hiCell = c;
+    c.classList.add('hi');
+    $('#bankInspect').textContent = c.dataset.info;
+  });
+  $('#bankMatrix').addEventListener('pointerleave', () => {
+    if (hiCell) { hiCell.classList.remove('hi'); hiCell = null; }
+  });
+  $('#simPresets').addEventListener('click', e => {
+    const b = e.target.closest('button[data-sp]');
+    if (!b) return;
+    activeSimPreset = +b.dataset.sp;
+    activeSimPhase = 0;
+    const p = SIM_PRESETS[activeSimPreset];
+    $('#simBytes').value = p.bytes;
+    $('#simStride').value = p.stride;
+    $('#simSwizzle').value = p.swizzle;
+    $('#simOffset').value = p.offset;
+    syncSimPresets();
+    renderBankSim();
+  });
+  $('#bankHead').addEventListener('click', e => {
+    const b = e.target.closest('button[data-ph]');
+    if (b) { activeSimPhase = +b.dataset.ph; renderBankSim(); }
+  });
+  ['simBytes', 'simStride', 'simSwizzle', 'simOffset'].forEach(id => $('#' + id).addEventListener('change', () => {
+    activeSimPreset = -1;
+    syncSimPresets();
+    renderBankSim();
+  }));
+
+  /* ---------- Chapter 5: Custom TOML Rule Workbench ---------- */
+  $('#wbArch').innerHTML = ARCHS.map(a =>
+    `<option value="${a.id}" ${a.id === 'sm_90a' ? 'selected' : ''}>${a.id} (${a.name})</option>`
+  ).join('');
+
+  const WB_PRESETS = [
+    {
+      name: 'Forbid f16->f32 cvt flood',
+      arch: 'sm_90a',
+      toml: `[[rule]]\nid = "no-f16-cvt-flood-in-loop"\nseverity = "reject"\nmode = "forbid"\nopcode = "cvt"\nmods_all = ["f32", "f16"]\nmin_loop_depth = 1\nmin_count = 4\nrequire_tensor_core = true\nwhy = "Frequent fp16->fp32 casts inside a TC loop stall ALU pipes."\nfix = "Feed fp16 directly into wgmma / mma.sync with an fp32 accumulator."`,
+      ptx: `.target sm_90a\n.visible .entry tc_cvt() .reqntid 128, 1, 1 {\n$L_k:\n  cvt.f32.f16 %f0, %h0;\n  cvt.f32.f16 %f1, %h1;\n  cvt.f32.f16 %f2, %h2;\n  cvt.f32.f16 %f3, %h3;\n  wgmma.mma_async.sync.aligned.m64n8k16.f32.f16.f16 {%f0,%f1,%f2,%f3}, %rd0, %rd1, 1,1,1,0,0;\n  @%p0 bra $L_k;\n  ret;\n}`
+    },
+    {
+      name: 'Require tcgen05 on B200',
+      arch: 'sm_100a',
+      toml: `[[rule]]\nid = "require-tmem-on-blackwell-dc-gemm"\nseverity = "reject"\nmode = "require"\ngen = ["blackwell-dc", "rubin"]\nrequire_accelerated = true\nopcode = ["tcgen05", "tcgen06"]\nmods_any = ["mma"]\nrequire_tensor_core = true\nwhy = "Blackwell DC Tensor Core kernels should use tcgen05 UMMA + TMEM."\nfix = "Lower contractions with plgpu.tcgen05_mma."`,
+      ptx: `.target sm_100a\n.visible .entry legacy_b200() .reqntid 128, 1, 1 {\n$L_k:\n  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f0,%f1,%f2,%f3},{%r0,%r1,%r2,%r3},{%r4,%r5},{%f0,%f1,%f2,%f3};\n  @%p0 bra $L_k;\n  ret;\n}`
+    },
+    {
+      name: 'Forbid scalar b8 SMEM load',
+      arch: 'sm_120a',
+      toml: `[[rule]]\nid = "no-byte-smem-loads-in-loop"\nseverity = "warn"\nmode = "forbid"\nopcode = "ld"\nstate_space = "shared"\nmax_bits = 8\nmin_loop_depth = 1\nwhy = "1-byte ld.shared wastes 75% of each 32-bit SMEM bank port."\nfix = "Coalesce byte weights into ld.shared.b32 / v2.b16."`,
+      ptx: `.target sm_120a\n.visible .entry quant_k() .reqntid 128, 1, 1 {\n$L_k:\n  ld.shared.u8 %r1, [%r0];\n  @%p0 bra $L_k;\n  ret;\n}`
+    },
+    {
+      name: 'Cap CTA threads >= 512',
+      arch: 'sm_90a',
+      toml: `[[rule]]\nid = "no-oversized-cta-512"\nseverity = "warn"\nmode = "forbid"\nmin_threads = 512\nwhy = "512-thread CTAs cut per-thread register budget to 128 regs."\nfix = "Keep CTA size at 128 or 256 threads."`,
+      ptx: `.target sm_90a\n.visible .entry wide_cta() .reqntid 512, 1, 1 {\n  mov.u32 %r0, %tid.x;\n  ret;\n}`
+    },
+  ];
+  let activeWbPreset = 0;
+
+  const ALLOWED_CONFIG_KEYS = new Set(['profile','allow','enable','reject','warn']);
+  const ALLOWED_RULE_KEYS = new Set([
+    'id','summary','severity','tier','memory_or_pipeline','mode','min_sm','max_sm','gen',
+    'require_accelerated','opcode','mods_all','mods_any','mods_none','state_space','dtype',
+    'min_bits','max_bits','min_loop_depth','max_loop_depth','operand_contains',
+    'require_tensor_core','require_tma','min_live_regs','min_threads','min_count','why','fix'
+  ]);
+  const GEN_ALIASES = { turing:'turing', ampere:'ampere', ada:'ada', 'ada-lovelace':'ada', hopper:'hopper', 'blackwell-dc':'blackwell-dc', blackwell:'blackwell-dc', 'blackwell-consumer':'blackwell-consumer', 'blackwell-geforce':'blackwell-consumer', rubin:'rubin' };
+  const VALID_SPACES = new Set(['global','shared','local','param','const','tensor','generic']);
+  const VALID_PROFILES = new Set(['default','ml','scientific','sci','fp64','memory','memory-only','bw','strict','all']);
+  const DTYPE_BITS = {
+    pred:1, b1:1, b4:4, u4:4, s4:4, b8:8, u8:8, s8:8, e2m1:4, e2m1x2:8, e2m1x4:16, e2m3:8, e2m3x2:16, e2m3x4:32,
+    e3m2:8, e3m2x2:16, e3m2x4:32, e4m3:8, e4m3x2:16, e4m3x4:32, e5m2:8, e5m2x2:16, e5m2x4:32, ue8m0:8, ue8m0x2:16, ue4m3:8, s2f6x2:16,
+    b16:16, u16:16, s16:16, f16:16, bf16:16, u16x2:32, s16x2:32, f16x2:32, bf16x2:32,
+    b32:32, u32:32, s32:32, f32:32, tf32:32, b64:64, u64:64, s64:64, f64:64, f32x2:64, b128:128
+  };
+
+  function stripTomlComment(raw) {
+    let inD = false, inS = false, escCh = false;
+    for (let i = 0; i < raw.length; i++) {
+      const c = raw[i];
+      if (escCh) { escCh = false; continue; }
+      if (c === '\\' && inD) { escCh = true; continue; }
+      if (c === '"' && !inS) inD = !inD;
+      else if (c === "'" && !inD) inS = !inS;
+      else if (c === '#' && !inD && !inS) return raw.slice(0, i);
+    }
+    return raw;
+  }
+
+  function parseQuoted(str, start, lineNo) {
+    const q = str[start];
+    let i = start + 1, s = '', escCh = false;
+    while (i < str.length) {
+      const c = str[i++];
+      if (escCh) { s += c; escCh = false; continue; }
+      if (c === '\\' && q === '"') { escCh = true; continue; }
+      if (c === q) return [s, i];
+      s += c;
+    }
+    throw new Error(`Line ${lineNo}: unterminated string literal`);
+  }
+
+  function parseTomlValue(raw, lineNo) {
+    if (!raw) throw new Error(`Line ${lineNo}: missing value after '='`);
+    if (raw[0] === '[') {
+      if (!raw.endsWith(']')) throw new Error(`Line ${lineNo}: unterminated array literal`);
+      const inner = raw.slice(1, -1).trim();
+      if (!inner) return { type: 'array', value: [] };
+      const items = [];
+      let i = 0;
+      while (i < inner.length) {
+        while (i < inner.length && /\s/.test(inner[i])) i++;
+        if (i >= inner.length) break;
+        if (inner[i] === '"' || inner[i] === "'") {
+          const [s, next] = parseQuoted(inner, i, lineNo);
+          items.push(s);
+          i = next;
+        } else {
+          let s = '';
+          while (i < inner.length && inner[i] !== ',' && !/\s/.test(inner[i])) s += inner[i++];
+          if (!s) throw new Error(`Line ${lineNo}: expected item before ','`);
+          items.push(s);
+        }
+        while (i < inner.length && /\s/.test(inner[i])) i++;
+        if (i < inner.length) {
+          if (inner[i] !== ',') throw new Error(`Line ${lineNo}: expected ',' inside array literal`);
+          i++;
+        }
+      }
+      return { type: 'array', value: items };
+    }
+    if (raw[0] === '"' || raw[0] === "'") {
+      const [s, next] = parseQuoted(raw, 0, lineNo);
+      if (raw.slice(next).trim()) throw new Error(`Line ${lineNo}: unexpected trailing tokens after string`);
+      return { type: 'string', value: s };
+    }
+    if (raw === 'true' || raw === 'false') return { type: 'bool', value: raw === 'true' };
+    if (/^\d+$/.test(raw)) return { type: 'int', value: Number(raw) };
+    throw new Error(`Line ${lineNo}: invalid literal '${raw}'`);
+  }
+
+  function parseTomlRules(src) {
+    const logical = [];
+    let buf = '', startLine = 0, depth = 0;
+    src.split('\n').forEach((raw, idx) => {
+      const s = stripTomlComment(raw).trim();
+      if (!s) return;
+      if (depth === 0) { startLine = idx + 1; buf = s; } else { buf += ' ' + s; }
+      if (buf.includes('=')) {
+        let inD = false, inS = false, escCh = false;
+        for (const c of s) {
+          if (escCh) { escCh = false; continue; }
+          if (c === '\\' && inD) { escCh = true; continue; }
+          if (c === '"' && !inS) inD = !inD;
+          else if (c === "'" && !inD) inS = !inS;
+          else if (!inD && !inS) { if (c === '[') depth++; else if (c === ']') depth--; }
+        }
+      }
+      if (depth <= 0) { depth = 0; logical.push([startLine, buf]); buf = ''; }
+    });
+    if (depth > 0) throw new Error(`Line ${startLine}: unterminated array literal (missing ']')`);
+
+    const rules = [];
+    const cfg = { profile: 'default', allow: new Set(), enable: new Set(), sevOverrides: new Map() };
+    let section = null, cur = null;
+    for (const [lineNo, line] of logical) {
+      if (line === '[[rule]]') { section = 'rule'; cur = { _line: lineNo }; rules.push(cur); continue; }
+      if (line === '[config]') { section = 'config'; continue; }
+      if (line.startsWith('[')) throw new Error(`Line ${lineNo}: unknown section ${line}`);
+      const eq = line.indexOf('=');
+      if (eq < 0) throw new Error(`Line ${lineNo}: expected key = value`);
+      const k = line.slice(0, eq).trim();
+      const parsed = parseTomlValue(line.slice(eq + 1).trim(), lineNo);
+      if (section === 'config') {
+        if (!ALLOWED_CONFIG_KEYS.has(k)) throw new Error(`Line ${lineNo}: unknown [config] key '${k}'`);
+        if (k === 'profile') {
+          if (parsed.type !== 'string' || !VALID_PROFILES.has(parsed.value.toLowerCase())) {
+            throw new Error(`Line ${lineNo}: invalid [config] profile '${parsed.value}'`);
+          }
+          const pl = parsed.value.toLowerCase();
+          cfg.profile = (pl === 'ml') ? 'default' : ((pl === 'sci' || pl === 'fp64') ? 'scientific' : ((pl === 'memory-only' || pl === 'bw') ? 'memory' : (pl === 'all' ? 'strict' : pl)));
+        } else {
+          if (parsed.type !== 'array' && parsed.type !== 'string') {
+            throw new Error(`Line ${lineNo}: [config] '${k}' expects a rule ID list or string`);
+          }
+          const ids = parsed.type === 'array' ? parsed.value : parsed.value.split(',').map(s => s.trim()).filter(Boolean);
+          for (const id of ids) {
+            if (k === 'allow') { cfg.enable.delete(id); cfg.allow.add(id); }
+            else if (k === 'enable') { cfg.allow.delete(id); cfg.enable.add(id); }
+            else if (k === 'warn') cfg.sevOverrides.set(id, 'warn');
+            else if (k === 'reject') cfg.sevOverrides.set(id, 'reject');
+          }
+        }
+        continue;
+      }
+      if (section !== 'rule') throw new Error(`Line ${lineNo}: key '${k}' outside [[rule]] or [config]`);
+      if (!ALLOWED_RULE_KEYS.has(k)) throw new Error(`Line ${lineNo}: unknown [[rule]] key '${k}'`);
+      if (Object.prototype.hasOwnProperty.call(cur, k)) throw new Error(`Line ${lineNo}: duplicate key '${k}'`);
+      cur[k] = { line: lineNo, ...parsed };
+    }
+
+    const seenIds = new Set();
+    const out = [];
+    for (const raw of rules) {
+      const reqStr = k => {
+        const f = raw[k];
+        if (!f) throw new Error(`Line ${raw._line}: [[rule]] missing required field '${k}'`);
+        if (f.type !== 'string' || !f.value.trim()) throw new Error(`Line ${f.line}: '${k}' must be a non-empty string`);
+        return f.value.trim();
+      };
+      const optInt = k => {
+        const f = raw[k];
+        if (!f) return null;
+        if (f.type !== 'int') throw new Error(`Line ${f.line}: '${k}' expects an unquoted integer`);
+        return f.value;
+      };
+      const optBool = k => {
+        const f = raw[k];
+        if (!f) return null;
+        if (f.type !== 'bool') throw new Error(`Line ${f.line}: '${k}' expects unquoted true/false`);
+        return f.value;
+      };
+      const optList = k => {
+        const f = raw[k];
+        if (!f) return [];
+        const arr = f.type === 'array' ? f.value : (f.type === 'string' ? f.value.split(',').map(s => s.trim()) : null);
+        if (!arr || !arr.length || arr.some(x => !x)) throw new Error(`Line ${f.line}: '${k}' must be a non-empty list`);
+        return arr;
+      };
+
+      const id = reqStr('id');
+      if (/[\s,]/.test(id)) throw new Error(`Line ${raw.id.line}: rule id '${id}' cannot contain whitespace or commas`);
+      if (BUILTIN_IDS.has(id)) throw new Error(`Line ${raw.id.line}: rule id '${id}' collides with a built-in rule`);
+      if (seenIds.has(id)) throw new Error(`Line ${raw.id.line}: duplicate rule id '${id}'`);
+      seenIds.add(id);
+
+      const why = reqStr('why');
+      if (raw.summary) reqStr('summary');
+      const memPipe = optBool('memory_or_pipeline');
+      const memory_or_pipeline = memPipe === null ? true : memPipe;
+      const fix = raw.fix ? reqStr('fix') : 'Inspect PTX and adjust Mosaic GPU lowering.';
+      const sevRaw = raw.severity ? reqStr('severity').toLowerCase() : 'reject';
+      const severity = (sevRaw === 'reject' || sevRaw === 'error' || sevRaw === 'deny') ? 'reject' : ((sevRaw === 'warn' || sevRaw === 'warning') ? 'warn' : null);
+      if (!severity) throw new Error(`Line ${raw.severity.line}: invalid severity '${sevRaw}'`);
+      let tier = 'core';
+      if (raw.tier) {
+        const tl = reqStr('tier').toLowerCase();
+        tier = (tl === 'core' || tl === 'always') ? 'core' : ((tl === 'ml' || tl === 'default') ? 'ml' : ((tl === 'strict' || tl === 'opt-in') ? 'strict' : null));
+        if (!tier) throw new Error(`Line ${raw.tier.line}: invalid tier (expected core, ml, or strict)`);
+      }
+      const mode = raw.mode ? reqStr('mode').toLowerCase() : 'forbid';
+      if (mode !== 'forbid' && mode !== 'require') throw new Error(`Line ${raw.mode.line}: invalid mode '${mode}'`);
+
+      const min_sm = optInt('min_sm'), max_sm = optInt('max_sm');
+      if (min_sm != null && max_sm != null && min_sm > max_sm) throw new Error(`min_sm (${min_sm}) > max_sm (${max_sm})`);
+      const min_bits = optInt('min_bits'), max_bits = optInt('max_bits');
+      if (min_bits != null && max_bits != null && min_bits > max_bits) throw new Error(`min_bits (${min_bits}) > max_bits (${max_bits})`);
+      const min_loop_depth = optInt('min_loop_depth'), max_loop_depth = optInt('max_loop_depth');
+      if (min_loop_depth != null && max_loop_depth != null && min_loop_depth > max_loop_depth) throw new Error(`min_loop_depth (${min_loop_depth}) > max_loop_depth (${max_loop_depth})`);
+      const min_count = optInt('min_count');
+      if (min_count === 0) throw new Error(`Line ${raw.min_count.line}: min_count must be >= 1`);
+
+      const opcodes = optList('opcode');
+      for (const op of opcodes) if (op.includes('.')) throw new Error(`opcode '${op}' must not contain '.'; move qualifiers into mods_all`);
+      const mods_all = optList('mods_all'), mods_any = optList('mods_any'), mods_none = optList('mods_none');
+      for (const m of [...mods_all, ...mods_any, ...mods_none]) if (m.includes('.')) throw new Error(`modifier '${m}' must not contain '.'`);
+      const gens = optList('gen').map(g => {
+        const norm = GEN_ALIASES[g.toLowerCase()];
+        if (!norm) throw new Error(`unknown GPU generation '${g}'`);
+        return norm;
+      });
+      const state_space = raw.state_space ? reqStr('state_space').toLowerCase() : null;
+      if (state_space && !VALID_SPACES.has(state_space)) throw new Error(`unknown state_space '${state_space}'`);
+      const dtypes = optList('dtype').map(d => {
+        const low = d.toLowerCase();
+        if (!DTYPE_BITS[low]) throw new Error(`unknown dtype '${d}'`);
+        return low;
+      });
+      const operand_contains = raw.operand_contains ? reqStr('operand_contains') : null;
+      const require_accelerated = optBool('require_accelerated');
+      const require_tensor_core = optBool('require_tensor_core');
+      const require_tma = optBool('require_tma');
+      const min_live_regs = optInt('min_live_regs');
+      const min_threads = optInt('min_threads');
+
+      const hasInst = !!(opcodes.length || mods_all.length || mods_any.length || mods_none.length || state_space || dtypes.length || min_bits != null || max_bits != null || min_loop_depth != null || max_loop_depth != null || operand_contains);
+      const hasKern = require_tensor_core != null || require_tma != null || min_live_regs != null || min_threads != null;
+      if (!hasInst && !hasKern) throw new Error(`rule '${id}' must specify at least one instruction or kernel filter`);
+      if (mode === 'require' && !hasInst) throw new Error(`rule '${id}' with mode = "require" needs an instruction filter`);
+      if (min_count != null && !hasInst) throw new Error(`rule '${id}' sets min_count without any instruction filter`);
+
+      const profIncludes = cfg.profile === 'strict' ? true
+        : (cfg.profile === 'default' ? (tier === 'core' || tier === 'ml')
+          : (cfg.profile === 'scientific' ? tier === 'core' : (tier === 'core' && memory_or_pipeline)));
+      const active = !cfg.allow.has(id) && (cfg.enable.has(id) || profIncludes);
+
+      out.push({ id, why, fix, severity: cfg.sevOverrides.get(id) || severity, active, tier, memory_or_pipeline, mode, min_sm, max_sm, gens, require_accelerated, opcodes, mods_all, mods_any, mods_none, state_space, dtypes, min_bits, max_bits, min_loop_depth, max_loop_depth, operand_contains, require_tensor_core, require_tma, min_live_regs, min_threads, min_count: min_count || 1, hasInst });
+    }
+    return out;
+  }
+
+  function hasMod(instMods, q) {
+    return instMods.some(m => m === q || m.startsWith(q + '::'));
+  }
+
+  function parseMiniPtx(src) {
+    const labels = new Map();
+    const insts = [];
+    const seenRegs = new Set();
+    let hasTc = false, hasTma = false, threads = 0, kernelName = 'kernel';
+
+    const entryM = src.match(/\.entry\s+([A-Za-z0-9_.$]+)/);
+    if (entryM) kernelName = entryM[1];
+    const ntidM = src.match(/\.(?:reqntid|maxntid)\s+(\d+)(?:\s*,\s*(\d+))?(?:\s*,\s*(\d+))?/);
+    if (ntidM) threads = (+ntidM[1]) * (+(ntidM[2] || 1)) * (+(ntidM[3] || 1));
+
+    // Reassemble multi-line PTX instructions inside kernel body (skipping multi-line .entry(...) headers)
+    const stmts = [];
+    let pending = '', startLine = 0, braceDepth = 0;
+    const hasEntryHeader = /\.(?:entry|func)\b/.test(src);
+    src.split('\n').forEach((raw, idx) => {
+      const s = raw.replace(/\/\/.*$/, '').trim();
+      if (!s) return;
+      if (hasEntryHeader && braceDepth === 0) {
+        if (s.includes('{')) braceDepth = 1;
+        return;
+      }
+      if (s === '{') { braceDepth++; return; }
+      if (s === '}') { braceDepth = Math.max(0, braceDepth - 1); return; }
+      if (!pending && s.startsWith('.')) return;
+      const lblM = !pending && s.match(/^(\$?[A-Za-z0-9_]+):$/);
+      if (lblM) { labels.set(lblM[1], idx + 1); return; }
+      if (!pending) { startLine = idx + 1; pending = s; } else { pending += ' ' + s; }
+      if (pending.endsWith(';')) {
+        stmts.push([startLine, pending.slice(0, -1).trim()]);
+        pending = '';
+      }
+    });
+    if (pending) stmts.push([startLine, pending]);
+
+    for (const [lineNo, stmt] of stmts) {
+      const cleaned = stmt.replace(/^@!?\s*%[a-zA-Z0-9_]+\s+/, '');
+      const sp = cleaned.search(/\s/);
+      const head = sp < 0 ? cleaned : cleaned.slice(0, sp);
+      const operands = sp < 0 ? '' : cleaned.slice(sp + 1).trim();
+      const parts = head.split('.');
+      const opcode = parts[0];
+      const mods = parts.slice(1);
+      for (const rm of operands.matchAll(/%[a-zA-Z0-9_]+/g)) {
+        if (!/^%(tid|ctaid|ntid|nctaid|laneid|warpid)$/.test(rm[0])) seenRegs.add(rm[0]);
+      }
+      // Match decode_opcode state space resolution in src/parser.rs (later/global wins over shared; tcgen05 defaults to tensor)
+      let ss = 'generic';
+      for (const m of mods) {
+        const base = m.split('::')[0];
+        if (base === 'global') ss = 'global';
+        else if (base === 'shared' && ss !== 'global') ss = 'shared';
+        else if (base === 'local' && ss === 'generic') ss = 'local';
+        else if (base === 'param' && ss === 'generic') ss = 'param';
+        else if (base === 'const' && ss === 'generic') ss = 'const';
+      }
+      if (ss === 'generic' && (opcode === 'tcgen05' || opcode === 'tcgen06')) ss = 'tensor';
+      const dtypes = mods.map(m => m.replace(/^kind::/i, '').toLowerCase()).filter(m => DTYPE_BITS[m]);
+      const vec = mods.includes('v8') ? 8 : (mods.includes('v4') ? 4 : (mods.includes('v2') ? 2 : 1));
+      let bits = (dtypes.length ? DTYPE_BITS[dtypes[0]] : 32) * vec;
+      if (opcode === 'cp' && hasMod(mods, 'async') && !hasMod(mods, 'bulk')) {
+        const opsArr = operands.split(',').map(x => x.trim());
+        const bArg = opsArr[2] && /^\d+$/.test(opsArr[2]) ? Number(opsArr[2]) : 0;
+        if (bArg) bits = bArg * 8;
+      } else if (opcode === 'ldmatrix' || opcode === 'stmatrix') {
+        const mult = mods.includes('x4') ? 4 : (mods.includes('x2') ? 2 : 1);
+        bits = 32 * mult;
+      }
+      if (opcode === 'mma' || opcode === 'wgmma' || opcode === 'tcgen05' || opcode === 'tcgen06') hasTc = true;
+      if (opcode === 'cp' && hasMod(mods, 'async') && hasMod(mods, 'bulk') && !hasMod(mods, 'prefetch') && !hasMod(mods, 'commit_group') && !hasMod(mods, 'wait_group')) {
+        hasTma = true;
+      }
+      insts.push({ line: lineNo, raw: cleaned, opcode, mods, ss, dtypes, bits, operands, loopDepth: 0 });
+    }
+
+    insts.forEach(ins => {
+      if (ins.opcode === 'bra') {
+        const tgt = ins.operands.split(/\s+/)[0];
+        if (labels.has(tgt) && labels.get(tgt) < ins.line) {
+          const startL = labels.get(tgt);
+          insts.forEach(x => { if (x.line >= startL && x.line <= ins.line) x.loopDepth++; });
+        }
+      }
+    });
+    return { insts, hasTc, hasTma, threads, liveRegs: seenRegs.size, kernelName };
+  }
+
+  function runWorkbench() {
+    const out = $('#wbOutput');
+    try {
+      const rules = parseTomlRules($('#tomlInput').value);
+      const archObj = ARCHS.find(a => a.id === $('#wbArch').value) || ARCHS[3];
+      const ir = parseMiniPtx($('#ptxInput').value);
+      const findings = [];
+      for (const r of rules) {
+        if (!r.active) continue;
+        if (r.min_sm != null && archObj.sm < r.min_sm) continue;
+        if (r.max_sm != null && archObj.sm > r.max_sm) continue;
+        if (r.gens.length && !r.gens.includes(archObj.gen)) continue;
+        if (r.require_accelerated != null && archObj.acc !== r.require_accelerated) continue;
+        if (r.require_tensor_core != null && ir.hasTc !== r.require_tensor_core) continue;
+        if (r.require_tma != null && ir.hasTma !== r.require_tma) continue;
+        if (r.min_live_regs != null && ir.liveRegs < r.min_live_regs) continue;
+        if (r.min_threads != null && ir.threads < r.min_threads) continue;
+
+        if (!r.hasInst) {
+          if (ir.insts.length && r.mode === 'forbid') {
+            findings.push({ sev: r.severity, text: `${r.severity.toUpperCase()} [${r.id}] .entry ${ir.kernelName} (threads=${ir.threads}, est_regs=${ir.liveRegs})\n  why: ${r.why}\n  fix: ${r.fix}` });
+          }
+          continue;
+        }
+
+        const matches = ir.insts.filter(ins => {
+          if (r.opcodes.length && !r.opcodes.includes(ins.opcode)) return false;
+          if (r.mods_all.some(m => !hasMod(ins.mods, m))) return false;
+          if (r.mods_any.length && !r.mods_any.some(m => hasMod(ins.mods, m))) return false;
+          if (r.mods_none.some(m => hasMod(ins.mods, m))) return false;
+          if (r.state_space && ins.ss !== r.state_space) return false;
+          if (r.dtypes.length && !r.dtypes.some(d => ins.dtypes.includes(d))) return false;
+          if (r.min_bits != null && ins.bits < r.min_bits) return false;
+          if (r.max_bits != null && ins.bits > r.max_bits) return false;
+          if (r.min_loop_depth != null && ins.loopDepth < r.min_loop_depth) return false;
+          if (r.max_loop_depth != null && ins.loopDepth > r.max_loop_depth) return false;
+          if (r.operand_contains && !ins.operands.includes(r.operand_contains)) return false;
+          return true;
+        });
+
+        if (r.mode === 'forbid' && matches.length >= r.min_count) {
+          const f = matches[0];
+          findings.push({ sev: r.severity, text: `${r.severity.toUpperCase()} [${r.id}] L${f.line} (depth=${f.loopDepth}, x${matches.length}): ${f.raw}\n  why: ${r.why}\n  fix: ${r.fix}` });
+        } else if (r.mode === 'require' && ir.insts.length && matches.length < r.min_count) {
+          findings.push({ sev: r.severity, text: `${r.severity.toUpperCase()} [${r.id}] matched ${matches.length} < required ${r.min_count} on ${archObj.id}\n  why: ${r.why}\n  fix: ${r.fix}` });
+        }
+      }
+      if (!findings.length) {
+        out.className = 'diag-box pass';
+        out.textContent = `PASS (${rules.length} custom rule(s) checked on ${archObj.id}, ${ir.insts.length} instructions parsed): 0 findings.`;
+      } else {
+        out.className = findings.some(f => f.sev === 'reject') ? 'diag-box' : 'diag-box warn';
+        out.textContent = findings.map(f => f.text).join('\n');
+      }
+    } catch (err) {
+      out.className = 'diag-box';
+      out.textContent = `SCHEMA ERROR: ${err.message}`;
+    }
+  }
+
+  function syncWbPresets() {
+    $('#wbPresets').innerHTML = `<span class="control-lbl">Template</span>` + WB_PRESETS.map((p, i) =>
+      `<button class="btn btn-sm ${i === activeWbPreset ? 'active' : ''}" data-wp="${i}">${esc(p.name)}</button>`
+    ).join('');
+  }
+  function loadWbPreset(idx) {
+    activeWbPreset = idx;
+    const p = WB_PRESETS[idx];
+    $('#tomlInput').value = p.toml;
+    $('#ptxInput').value = p.ptx;
+    $('#wbArch').value = p.arch;
+    syncWbPresets();
+    runWorkbench();
+  }
+  $('#wbPresets').addEventListener('click', e => {
+    const b = e.target.closest('button[data-wp]');
+    if (b) loadWbPreset(+b.dataset.wp);
+  });
+  $('#wbArch').addEventListener('change', () => { activeWbPreset = -1; syncWbPresets(); runWorkbench(); });
+  let wbTimer = null;
+  ['tomlInput', 'ptxInput'].forEach(id => $('#' + id).addEventListener('input', () => {
+    activeWbPreset = -1;
+    syncWbPresets();
+    clearTimeout(wbTimer);
+    wbTimer = setTimeout(runWorkbench, 160);
+  }));
+  $('#copyTomlBtn').addEventListener('click', () => copyText($('#tomlInput').value, $('#copyTomlBtn'), 'Copy TOML'));
+
+  $('#rustRuleSnippet').innerHTML = highlightRust(`use crate::warp_sim::analyze_warp_smem;
+
+// Example requiring CFG + 32-lane warp simulation (cannot be expressed in TOML):
+pub struct NoConsumerBankConflictRule;
+
+impl Rule for NoConsumerBankConflictRule {
+  fn id(&self) -> &str { "no-consumer-2way-bank-conflict" }
+  fn summary(&self) -> &str { "Rejects any >=2-way SMEM bank conflict on warp-specialized consumer warp 4" }
+  fn default_severity(&self) -> Severity { Severity::Reject }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    let sim = analyze_warp_smem(kernel, 4); // simulate consumer warp 4 across CFG
+    let Some(hit) = sim.accesses.iter().find(|a| a.loop_depth >= 1 && a.bank_ways >= 2) else {
+      return Vec::new();
+    };
+    vec![Finding {
+      rule_id: self.id().into(), severity: Severity::Reject, kernel: kernel.name.into(),
+      line: hit.line, loop_depth: hit.loop_depth, instruction: hit.opcode.clone(), count: 1,
+      why_slow: format!("Consumer warp 4 hits {}-way SMEM bank conflict.", hit.bank_ways),
+      mgpu_fix: "Attach plgpu.SwizzleTransform(128) to SMEM operand tiles.".into(),
+    }]
+  }
+}`);
+
+  /* ---------- Chapter 6: Case Study Stepper ---------- */
+  const STEPS = [
+    { v: 'v0', title: 'Spills + 8-way + Manual', tflops: '13.9', ms: '9.888 ms', cublasPct: 15.5, speedup: '1.00x',
+      regs: '64r, 756B/740B spill, 50% occ', banks: '8-way', verdict: 'REJECT', verdictCls: 'b-reject',
+      rulesHit: ['ptxas-physical-spill', 'manual-gmem-to-smem-staging', 'smem-bank-conflict-sim', 'excessive-bar-sync'],
+      note: '', hlLines: [1, 4, 6], hlKind: 'bad',
+      lesson: 'Chasing 50% {occupancy|occupancy} with {maxnreg|`.maxnreg 64`} starves the 64 FP32 accumulators. Local {spill|spills} dominate runtime.',
+      ptx: `.visible .entry gemm_v0() .reqntid 256, 1, 1 .maxnreg 64 {\n$L_k:\n  ld.global.v4.b32 {%r0,%r1,%r2,%r3}, [%rd_a];\n  st.shared.v4.b32 [%r_sa], {%r0,%r1,%r2,%r3};\n  bar.sync 0;\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r4,%r5,%r6,%r7}, [%r_a_unswiz];\n  bar.sync 0;\n  @%p0 bra $L_k;\n}`,
+      hl: `# Equivalent pitfalls in Mosaic GPU / Triton:\n# - Over-tight maxnreg=64 spills accumulators to .local\n# - Unswizzled SMEM hits 8-way bank conflicts on ldmatrix\n# - Synchronous smem[...] = gmem[...] prevents overlap` },
+    { v: 'v1', title: 'Remove .maxnreg Spill', tflops: '52.7', ms: '2.606 ms', cublasPct: 58.8, speedup: '3.79x',
+      regs: '126r, 0B/0B spill, 33% occ', banks: '8-way', verdict: 'REJECT', verdictCls: 'b-reject',
+      rulesHit: ['manual-gmem-to-smem-staging', 'smem-bank-conflict-sim', 'excessive-bar-sync'],
+      note: '', hlLines: [1], hlKind: 'good',
+      lesson: 'Removing `.maxnreg 64` drops theoretical {occupancy|occupancy} (50% \u2192 33%) yet delivers a 3.79x speedup by eliminating 756B/740B of {spill|spills}.',
+      ptx: `.visible .entry gemm_v1() .reqntid 256, 1, 1 { // .maxnreg 64 removed\n  // ptxas now allocates 126 physical regs, 0B/0B spill!\n$L_k:\n  ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r4,%r5,%r6,%r7}, [%r_a_unswiz];\n  @%p0 bra $L_k;\n}`,
+      hl: `# Verify zero physical spills before optimizing SMEM:\nrep = vet_ptx(ptx_v1, arch="sm_120a", ptxas=True, raise_on_reject=False)\nassert rep["kernels"][0]["ptxas"]["spill_stores"] == 0` },
+    { v: 'v2', title: 'XOR Swizzle (1-way)', tflops: '76.7', ms: '1.792 ms', cublasPct: 85.5, speedup: '5.52x',
+      regs: '126r, 0B/0B spill, 33% occ', banks: '1-way', verdict: 'REJECT', verdictCls: 'b-reject',
+      rulesHit: ['manual-gmem-to-smem-staging', 'excessive-bar-sync'],
+      note: '', hlLines: [1, 2], hlKind: 'good',
+      lesson: 'A 1-instruction {swizzle|XOR swizzle} (`col_chunk ^ (row & 7)`) drops all 24 in-loop {ldmatrix|ldmatrix} ops from 8-way to 1-way (+24.0 TFLOP/s).',
+      ptx: `and.b32 %r_row7, %r_row, 7;\nxor.b32 %r_col_swiz, %r_col_chunk, %r_row7;\nshl.b32 %r_off, %r_col_swiz, 4;\nldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r4,%r5,%r6,%r7}, [%r_a_swiz]; // 1-way`,
+      hl: `# Mosaic GPU: attach SwizzleTransform(128) to SMEM tiles\ntr = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))\na_s = plgpu.SMEM((2, 128, 64), jnp.float16, transforms=tr)` },
+    { v: 'v3', title: '3-Stage cp.async + stmatrix', tflops: '86.0', ms: '1.597 ms', cublasPct: 95.9, speedup: '6.19x',
+      regs: '128r, 0B/0B spill, 33% occ', banks: '1-way', verdict: 'PASS', verdictCls: 'b-pass',
+      rulesHit: [], note: '0 rejections, 0 warnings', hlLines: [2, 4, 7], hlKind: 'good',
+      lesson: '3-stage L1-bypassing {cp.async|`cp.async.cg`} ring buffer + {ldmatrix|`stmatrix`} epilogue eliminates manual staging and the extra `bar.sync`. `--diff-layout` proves epilogue equivalence.',
+      ptx: `$L_k:\n  cp.async.cg.shared.global [%r_nxt], [%rd_a], 16;\n  cp.async.commit_group;\n  cp.async.wait_group 1; // keep 1 stage in flight\n  bar.sync 0;\n  // ... ldmatrix + mma.sync ...\nstmatrix.sync.aligned.m8n8.x4.shared.b16 [%r_c], {%r0,%r1,%r2,%r3};`,
+      hl: `# Mosaic GPU: max_concurrent_steps=3 | Triton: num_stages=3\nfor k in tl.range(0, K, BK, num_stages=3):\n  acc = tl.dot(tl.load(a_ptrs), tl.load(b_ptrs), acc)\n# Proof: ptx-vet --diff-layout epi_stmatrix.ptx epi_st_shared.ptx` },
+    { v: 'v4', title: 'Unroll + Dbuf + L2 Swiz', tflops: '87.8', ms: '1.565 ms', cublasPct: 98.9, speedup: '6.32x',
+      regs: '138r, 0B/0B spill, 33% occ', banks: '1-way', verdict: 'PASS', verdictCls: 'b-pass',
+      rulesHit: [], note: '0 rejections, 0 warnings (8192^3: 90.6 TFLOP/s, 100.6% cuBLAS)', hlLines: [2, 5], hlKind: 'good',
+      lesson: '96 KB SMEM already limits the SM to 1 {cta|CTA}, so double-buffering A/B registers (138r, 0 {spill|spills}) + 3x stage unroll + 8-row L2 stripe swizzle hits 6.32x speedup.',
+      ptx: `// 3x unrolled stages drop dynamic stage modulo; double-buffered A/B hides ldmatrix\nldmatrix.sync.aligned.x4.m8n8.shared.b16 {%r_a1_0,%r_a1_1,%r_a1_2,%r_a1_3}, [%r_sa1];\nmma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32\n  {%f0,%f1,%f2,%f3}, {%r_a0_0,%r_a0_1,%r_a0_2,%r_a0_3}, {%r_b0_0,%r_b0_1}, {%f0,%f1,%f2,%f3};\ncp.async.cg.shared.global [%r_nxt], [%rd_a], 16; // interleaved prefetch`,
+      hl: `# Triton L2 stripe swizzle (GROUP_SIZE_M=8) + 3-stage pipeline:\ngroup_id = pid // (8 * num_pid_n)\npid_m = group_id * 8 + ((pid % (8 * num_pid_n)) % 8)\npid_n = (pid % (8 * num_pid_n)) // 8` },
+  ];
+  let activeStep = 0;
+
+  function renderCaseStudy() {
+    $('#stepTabs').innerHTML = STEPS.map((s, i) => `
+      <button class="step-btn ${i === activeStep ? 'active' : ''}" data-st="${i}" role="tab" aria-selected="${i === activeStep}">
+        <span class="sv ${s.verdict === 'PASS' ? 'is-pass' : 'is-rej'}">${esc(s.v)} &middot; ${esc(s.verdict)}</span>
+        <span class="st">${esc(s.tflops)} TFLOP/s</span>
+        <span class="sm">${esc(s.title)}</span>
+      </button>`).join('');
+    const s = STEPS[activeStep];
+    const verdictHtml = s.rulesHit.length
+      ? `<span class="verdict-chips">${s.rulesHit.map(id => {
+          const r = RULES.find(x => x.id === id);
+          const cls = r && r.sev === 'warn' ? 'm-chip on-warn' : 'm-chip on-reject';
+          return `<button class="${cls}" data-jump="${id}" title="Jump to ${id} in Chapter 3">${id}</button>`;
+        }).join('')}</span>`
+      : esc(s.note);
+
+    $('#stepDetail').innerHTML = `
+      <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;justify-content:space-between;font-family:var(--font-sans)">
+        <div><strong>${esc(s.v)}: ${esc(s.title)}</strong> &middot; ${esc(s.ms)} (${esc(s.tflops)} TFLOP/s &middot; ${esc(s.speedup)} vs v0)</div>
+        <span class="badge ${s.verdictCls}">${esc(s.verdict)}</span>
+      </div>
+      <div class="perf-row">
+        <div class="perf-bar-track"><div class="perf-bar-fill" style="width:${Math.min(100, s.cublasPct)}%"></div></div>
+        <span>${s.cublasPct}% of cuBLAS (89.7 TFLOP/s)</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:0.65rem 1rem;align-items:center;font-family:var(--font-sans);font-size:0.83rem;margin-bottom:0.6rem">
+        <span><strong><span class="term" data-term="ptxas" tabindex="0" role="button">ptxas</span>:</strong> <code>${esc(s.regs)}</code></span>
+        <span><strong>--warp-report:</strong> <code>${esc(s.banks)}</code></span>
+        <span><strong>Findings:</strong> ${verdictHtml}</span>
+      </div>
+      <p style="font-size:0.93rem;margin:0 0 0.65rem">${richText(s.lesson)}</p>
+      <div class="code-stack">
+        <div>
+          <div class="code-pane-head"><span>PTX Key Pattern</span></div>
+          <pre><code>${highlightPtx(s.ptx, s.hlLines, s.hlKind)}</code></pre>
+        </div>
+        <div>
+          <div class="code-pane-head"><span>Mosaic GPU &amp; Triton Equivalent</span></div>
+          <pre><code>${highlightPy(s.hl)}</code></pre>
+        </div>
+      </div>`;
+  }
+  $('#stepTabs').addEventListener('click', e => {
+    const b = e.target.closest('button[data-st]');
+    if (b) { activeStep = +b.dataset.st; renderCaseStudy(); }
+  });
+  $('#stepDetail').addEventListener('click', e => {
+    const b = e.target.closest('[data-jump]');
+    if (b) jumpToRule(b.dataset.jump);
+  });
+
+  /* ---------- Init ---------- */
+  renderPipe();
+  renderMatrix();
+  renderRuleFilters();
+  renderRuleList();
+  renderStudyCard();
+  syncSimPresets();
+  renderBankSim();
+  loadWbPreset(0);
+  renderCaseStudy();
+})();
+</script>
+</body>
+</html>
