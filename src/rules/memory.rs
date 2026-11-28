@@ -1,7 +1,5 @@
 use crate::ir::{Instruction, KernelIr, StateSpace};
-use crate::rules::pipeline::{
-  has_nested_compute_loop, innermost_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop,
-};
+use crate::rules::pipeline::{innermost_compute_loop, is_in_outer_loop_only};
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 fn effective_smem_bytes(kernel: &KernelIr<'_>) -> u64 {
@@ -110,10 +108,10 @@ impl Rule for NarrowSmemStoreRule {
 
     let mut best_warn: Option<(&Instruction<'_>, usize, bool)> = None;
     for lp in &kernel.loops {
-      if is_mbarrier_spin_loop(kernel, lp) {
+      if lp.is_mbarrier_spin {
         continue;
       }
-      let is_outer = has_nested_compute_loop(kernel, lp);
+      let is_outer = lp.has_nested_compute;
       let mut unpred_narrow: Vec<&Instruction<'_>> = Vec::new();
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
@@ -229,10 +227,10 @@ impl Rule for NarrowGmemInLoopRule {
 
     let mut best_warn: Option<(&Instruction<'_>, usize)> = None;
     for lp in &kernel.loops {
-      if is_mbarrier_spin_loop(kernel, lp) {
+      if lp.is_mbarrier_spin {
         continue;
       }
-      let is_outer = has_nested_compute_loop(kernel, lp);
+      let is_outer = lp.has_nested_compute;
       let mut scalar: Vec<&Instruction<'_>> = Vec::new();
       let mut lp_has_wide = false;
       let mut lp_inst_count = 0usize;
@@ -709,7 +707,7 @@ impl Rule for SerializingAtomicsRule {
         let Some(lp) = innermost_compute_loop(kernel, inst.block_id) else {
           return false;
         };
-        if !has_nested_compute_loop(kernel, lp) {
+        if !lp.has_nested_compute {
           return false;
         }
         if inst.opcode == "red" || inst.predicate.is_some() {
@@ -890,7 +888,7 @@ impl Rule for StreamingGmemL1PolicyRule {
     };
 
     for lp in &kernel.loops {
-      if is_mbarrier_spin_loop(kernel, lp) || has_nested_compute_loop(kernel, lp) {
+      if lp.is_mbarrier_spin || lp.has_nested_compute {
         continue;
       }
       let mut wide_no_hint: Vec<&Instruction<'_>> = Vec::new();

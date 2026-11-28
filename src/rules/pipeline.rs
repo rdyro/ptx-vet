@@ -55,18 +55,6 @@ pub(crate) fn classify_cta_barrier(i: &Instruction<'_>, cta_threads: Option<u32>
   Some((label, full_cta))
 }
 
-/// True for PTX inline-asm spin-wait loops (`LAB: mbarrier.try_wait...; @!P bra LAB;`),
-/// precomputed during CFG construction.
-#[inline]
-pub(crate) fn is_mbarrier_spin_loop(_kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
-  lp.is_mbarrier_spin
-}
-
-#[inline]
-pub(crate) fn has_nested_compute_loop(_kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
-  lp.has_nested_compute
-}
-
 pub(crate) fn innermost_compute_loop<'a>(
   kernel: &'a KernelIr<'_>,
   block_id: usize,
@@ -122,10 +110,10 @@ impl Rule for UnpipelinedAsyncWaitRule {
     let mut hits: Vec<(&Instruction<'_>, Severity)> = Vec::new();
 
     for lp in &kernel.loops {
-      if is_mbarrier_spin_loop(kernel, lp) {
+      if lp.is_mbarrier_spin {
         continue;
       }
-      let has_nested_loop = has_nested_compute_loop(kernel, lp);
+      let has_nested_loop = lp.has_nested_compute;
       let mut has_own_cp_async = false;
       let mut has_own_tma_store = false;
       let mut has_own_wgmma = false;
@@ -449,7 +437,7 @@ impl Rule for UnpipelinedTmaLoopRule {
     }
 
     for lp in &kernel.loops {
-      if is_mbarrier_spin_loop(kernel, lp) {
+      if lp.is_mbarrier_spin {
         continue;
       }
       let has_nested_tma_loop = nested_loop_has(kernel, lp, Instruction::is_tma_gmem_to_smem);
@@ -862,7 +850,7 @@ impl Rule for ExcessiveBarSyncRule {
 
     let mut best_loop_warn: Option<(&Instruction<'_>, usize)> = None;
     for lp in &kernel.loops {
-      if is_mbarrier_spin_loop(kernel, lp) || has_nested_compute_loop(kernel, lp) {
+      if lp.is_mbarrier_spin || lp.has_nested_compute {
         continue;
       }
       // Count max CTA bar.sync and async waits along any acyclic path inside the loop
@@ -904,7 +892,7 @@ impl Rule for ExcessiveBarSyncRule {
         if other.header != lp.header
           && lp.body.contains(&other.header)
           && other.depth == lp.depth + 1
-          && is_mbarrier_spin_loop(kernel, other)
+          && other.is_mbarrier_spin
         {
           *blk_mbar_waits.entry(other.header).or_insert(0) += 1;
         }

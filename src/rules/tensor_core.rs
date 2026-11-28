@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use crate::ir::{BasicBlock, DataType, GpuGen, Instruction, KernelIr, Operand, StateSpace};
-use crate::rules::pipeline::{has_nested_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop};
+use crate::rules::pipeline::is_in_outer_loop_only;
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
 pub struct ScalarSmemForMmaRule;
@@ -41,10 +41,10 @@ impl Rule for ScalarSmemForMmaRule {
     // Evaluate per-loop so independent loops or persistent outer metadata loads do not sum globally.
     let mut best_warn: Option<(&Instruction<'_>, usize, String, String)> = None;
     for lp in &kernel.loops {
-      if is_mbarrier_spin_loop(kernel, lp) {
+      if lp.is_mbarrier_spin {
         continue;
       }
-      if uses_fast_feed && has_nested_compute_loop(kernel, lp) {
+      if uses_fast_feed && lp.has_nested_compute {
         continue;
       }
       let mut lp_narrow: Vec<&Instruction<'_>> = Vec::new();
@@ -371,7 +371,7 @@ impl Rule for F32FmaLoopMissedTcRule {
     let mut fma_defs = vec![false; kernel.scoped_regs.num_regs];
     let mut fma_def_list: Vec<usize> = Vec::new();
     for lp in &kernel.loops {
-      if is_mbarrier_spin_loop(kernel, lp) {
+      if lp.is_mbarrier_spin {
         continue;
       }
       // Pass 1: collect all FMA destinations (scoped!) and propagate across `mov` aliases,

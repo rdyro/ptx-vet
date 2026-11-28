@@ -5,7 +5,7 @@ use crate::ir::{Instruction, KernelIr, NaturalLoop, StateSpace};
 use crate::report::json_escape;
 use crate::rules::pipeline::{
   blocks_reaching_header_outside_loop, classify_cta_barrier, cp_async_wait_group_n,
-  is_cp_async_commit, is_mbarrier_spin_loop, is_mbarrier_wait,
+  is_cp_async_commit, is_mbarrier_wait,
 };
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
@@ -141,7 +141,7 @@ pub fn analyze_stage_timeline(kernel: &KernelIr<'_>) -> StageTimelineReport {
   }
 
   for lp in &kernel.loops {
-    if is_mbarrier_spin_loop(kernel, lp) {
+    if lp.is_mbarrier_spin {
       continue;
     }
     let loop_blocks: Vec<usize> = kernel
@@ -171,7 +171,7 @@ pub fn analyze_stage_timeline(kernel: &KernelIr<'_>) -> StageTimelineReport {
         o.header != lp.header
           && lp.body.contains(&o.header)
           && o.depth == lp.depth + 1
-          && is_mbarrier_spin_loop(kernel, o)
+          && o.is_mbarrier_spin
       })
       .map(|o| o.header)
       .collect();

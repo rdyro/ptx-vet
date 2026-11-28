@@ -102,8 +102,9 @@ impl WarpCompactPlan {
     };
     for (idx, inst) in kernel.instructions.iter().enumerate() {
       let sc = kernel.inst_scopes[idx];
-      let is_smem = (matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Shared)
-        || matches!(inst.opcode, "ldmatrix" | "stmatrix");
+      let is_smem = !include_tc_seeds
+        && ((matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Shared)
+          || matches!(inst.opcode, "ldmatrix" | "stmatrix"));
       let is_ctrl = matches!(inst.opcode, "bra" | "ret" | "exit" | "trap");
       let is_tc = include_tc_seeds && matches!(inst.opcode, "mma" | "ldmatrix" | "stmatrix");
       if is_smem || is_ctrl || include_tc_seeds {

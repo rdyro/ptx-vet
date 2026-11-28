@@ -14,7 +14,7 @@ use ptx_vet::rules::{default_rules, Profile, Rule, Severity};
 use ptx_vet::stage_timeline::{analyze_stage_timeline, StageTimelineReport};
 use ptx_vet::tc_layout::{analyze_tc_fragments, TcLayoutReport};
 use ptx_vet::warp_sim::{analyze_warp_smem, diff_warp_layouts_jobs, WarpAnalysis};
-use ptx_vet::{all_rule_metadata, parallel_map, vet_ptx_with_rules, VetOptions};
+use ptx_vet::{all_rule_metadata, parallel_map, resolve_jobs, vet_ptx_with_rules, VetOptions};
 
 fn print_usage() {
   eprintln!(
@@ -170,7 +170,7 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
   let mut deny_warnings = false;
   let mut mode: Option<Mode> = None;
   let mut warp_id: u32 = 0;
-  let mut jobs: usize = std::thread::available_parallelism().map_or(1, usize::from);
+  let mut jobs: usize = resolve_jobs(0);
   let mut no_color = !io::stdout().is_terminal() || env::var_os("NO_COLOR").is_some();
 
   let mut cli_profile: Option<Profile> = None;

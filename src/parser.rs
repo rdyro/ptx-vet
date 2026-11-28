@@ -30,25 +30,24 @@ impl From<LexError> for ParseError {
 }
 
 pub fn parse_ptx(src: &str) -> Result<PtxModule<'_>, ParseError> {
-  parse_ptx_opts(src, true, true, 0)
+  parse_ptx_opts(src, true, 0)
 }
 
 pub fn parse_ptx_no_liveness(src: &str) -> Result<PtxModule<'_>, ParseError> {
-  parse_ptx_opts(src, false, false, 0)
+  parse_ptx_opts(src, false, 0)
 }
 
 pub fn parse_ptx_no_liveness_jobs(src: &str, jobs: usize) -> Result<PtxModule<'_>, ParseError> {
-  parse_ptx_opts(src, false, false, jobs)
+  parse_ptx_opts(src, false, jobs)
 }
 
 pub(crate) fn parse_ptx_opts(
   src: &str,
-  liveness_entry: bool,
-  liveness_func: bool,
+  compute_liveness: bool,
   jobs: usize,
 ) -> Result<PtxModule<'_>, ParseError> {
   let tokens = tokenize(src)?;
-  let mut p = Parser { tokens: &tokens, pos: 0, liveness_entry, liveness_func, jobs };
+  let mut p = Parser { tokens: &tokens, pos: 0, compute_liveness, jobs };
   let mut module = p.parse_module()?;
   if src.contains("@helper") {
     attach_helper_scopes(src, &mut module);
@@ -153,8 +152,7 @@ fn attach_helper_scopes(src: &str, module: &mut PtxModule<'_>) {
 struct Parser<'a, 't> {
   tokens: &'t [Token<'a>],
   pos: usize,
-  liveness_entry: bool,
-  liveness_func: bool,
+  compute_liveness: bool,
   jobs: usize,
 }
 
@@ -542,12 +540,9 @@ impl<'a, 't> Parser<'a, 't> {
 
     let total_items: usize = raw_kernels.iter().map(|k| k.items.len()).sum();
     let eff_jobs = if total_items >= 2_000 { crate::resolve_jobs(self.jobs) } else { 1 };
-    let liveness_entry = self.liveness_entry;
-    let liveness_func = self.liveness_func;
-    let mut kernels: Vec<KernelIr<'a>> = crate::parallel_map_owned(raw_kernels, eff_jobs, |raw| {
-      let want_liv = if raw.is_entry { liveness_entry } else { liveness_func };
-      finalize_kernel(raw, want_liv)
-    });
+    let compute_liveness = self.compute_liveness;
+    let mut kernels: Vec<KernelIr<'a>> =
+      crate::parallel_map_owned(raw_kernels, eff_jobs, |raw| finalize_kernel(raw, compute_liveness));
 
     if !global_shared_decls.is_empty() || global_total_shared_decls > 0 {
       for k in &mut kernels {

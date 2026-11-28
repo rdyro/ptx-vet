@@ -92,11 +92,7 @@ fn check_reg_declared(
   if !reg.starts_with('%') || reg == "_" || is_ptx_special_reg(reg) {
     return None;
   }
-  if let Some(id) = kernel.scoped_regs.lookup(reg, scope_id) {
-    if kernel.scoped_regs.id_decl_bits[id] > 0 {
-      return None;
-    }
-  } else if kernel.reg_decls.resolve(&kernel.scope_parents, scope_id, reg).is_some() {
+  if kernel.scoped_regs.lookup(reg, scope_id).is_some_and(|id| kernel.scoped_regs.id_decl_bits[id] > 0) {
     return None;
   }
   Some(Finding {
@@ -287,13 +283,12 @@ fn check_scalar_width(
     if matches!(inst.opcode, "shl" | "shr") && oi == 2 {
       continue;
     }
-    let decl_bits = if let Some(id) = kernel.scoped_regs.lookup(r, scope_id) {
-      let b = kernel.scoped_regs.id_decl_bits[id];
-      (b > 0).then_some(b)
-    } else {
-      kernel.reg_decls.resolve(&kernel.scope_parents, scope_id, r).map(|(_, _, b)| b)
-    };
-    if let Some(decl_bits) = decl_bits {
+    if let Some(decl_bits) = kernel
+      .scoped_regs
+      .lookup(r, scope_id)
+      .map(|id| kernel.scoped_regs.id_decl_bits[id])
+      .filter(|&b| b > 0)
+    {
       if decl_bits < req_bits {
         return Some(Finding {
           rule_id: rule_id.into(),
@@ -1248,9 +1243,7 @@ impl Rule for SmemLoopBarrierHazardRule {
     };
 
     for lp in &kernel.loops {
-      if crate::rules::pipeline::is_mbarrier_spin_loop(kernel, lp)
-        || crate::rules::pipeline::has_nested_compute_loop(kernel, lp)
-      {
+      if lp.is_mbarrier_spin || lp.has_nested_compute {
         continue;
       }
       let mut has_bar = false;

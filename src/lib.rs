@@ -124,29 +124,12 @@ where
   R: Send,
   F: Fn(T) -> R + Sync,
 {
-  let n = items.len();
-  let n_threads = resolve_jobs(jobs).min(n.max(1));
-  if n_threads <= 1 || n <= 1 {
+  if resolve_jobs(jobs) <= 1 || items.len() <= 1 {
     return items.into_iter().map(f).collect();
   }
-  use std::sync::atomic::{AtomicUsize, Ordering};
-  use std::sync::Mutex;
-  let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|x| Mutex::new(Some(x))).collect();
-  let out: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
-  let next = AtomicUsize::new(0);
-  std::thread::scope(|s| {
-    for _ in 0..n_threads {
-      s.spawn(|| loop {
-        let idx = next.fetch_add(1, Ordering::Relaxed);
-        if idx >= n {
-          break;
-        }
-        let item = slots[idx].lock().unwrap().take().unwrap();
-        *out[idx].lock().unwrap() = Some(f(item));
-      });
-    }
-  });
-  out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+  let slots: Vec<std::sync::Mutex<Option<T>>> =
+    items.into_iter().map(|x| std::sync::Mutex::new(Some(x))).collect();
+  parallel_map(&slots, jobs, |slot| f(slot.lock().unwrap().take().unwrap()))
 }
 
 pub fn vet_ptx_with_rules(
@@ -154,7 +137,7 @@ pub fn vet_ptx_with_rules(
   opts: &VetOptions,
   rules: &[Box<dyn Rule>],
 ) -> Result<VetReport, ParseError> {
-  let module = parse_ptx_opts(src, true, true, opts.jobs)?;
+  let module = parse_ptx_opts(src, true, opts.jobs)?;
   let arch = opts.arch_override.unwrap_or(module.arch);
   let ctx = ArchContext { arch };
 
@@ -209,9 +192,10 @@ pub fn vet_ptx_with_rules(
   };
 
   let max_threads = resolve_jobs(opts.jobs);
+  let static_threads = if want_ptxas && max_threads >= 2 { max_threads - 1 } else { max_threads };
   let run_static = || -> Vec<Finding> {
-    let per_k = if max_threads >= 2 && checked.len() >= 2 && total_insts >= 2_000 {
-      parallel_map(&checked, max_threads, |&k| run_kernel_rules(k))
+    let per_k = if static_threads >= 2 && checked.len() >= 2 && total_insts >= 2_000 {
+      parallel_map(&checked, static_threads, |&k| run_kernel_rules(k))
     } else {
       checked.iter().map(|&k| run_kernel_rules(k)).collect()
     };
