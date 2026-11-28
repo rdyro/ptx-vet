@@ -5,7 +5,7 @@ description: Fast static PTX performance, correctness, 32-lane SMEM bank-conflic
 
 # ptx-vet Workflow Skill
 
-Use `ptx-vet` as your millisecond inner feedback loop whenever authoring, refactoring, or hand-editing PTX kernels (or auditing NVCC, ThunderKittens, or Mosaic GPU / Pallas PTX).
+Use `ptx-vet` as your millisecond inner feedback loop whenever authoring, refactoring, or hand-editing PTX kernels (or auditing NVCC, [ThunderKittens](https://github.com/HazyResearch/ThunderKittens), or [Mosaic GPU (Pallas)](https://docs.jax.dev/en/latest/pallas/gpu/index.html) PTX).
 
 Build once from the repository root (`cargo build --release`):
 - Binary: `target/release/ptx-vet` (or install onto `PATH`, or set `PTX_VET_BIN`)

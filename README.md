@@ -2,11 +2,13 @@
 
 Lightning-fast NVIDIA PTX correctness & performance spot-check for agentic workflows.
 
-Zero-dependency static verifier for raw PTX, NVCC PTX, ThunderKittens, and Mosaic GPU (Pallas) kernels targeting NVIDIA Turing (`sm_75`) through Blackwell (`sm_100a`/`sm_103a`/`sm_120a`) and Rubin (`sm_107a`/`sm_130a`). Builds a typed IR (CFG, dominators, natural loops, scoped register liveness) with 37 static rules, 32-lane warp SMEM simulation, symbolic Tensor Core fragment tracking, `cp.async`/barrier stage tracking, and an opt-in `ptxas -v` pass.
+Zero-dependency static verifier for raw [PTX](https://docs.nvidia.com/cuda/parallel-thread-execution/), NVCC PTX, [ThunderKittens](https://github.com/HazyResearch/ThunderKittens), and [Mosaic GPU (Pallas)](https://docs.jax.dev/en/latest/pallas/gpu/index.html) kernels targeting NVIDIA Turing (`sm_75`) through Blackwell (`sm_100a`/`sm_103a`/`sm_120a`) and Rubin (`sm_107a`/`sm_130a`). Builds a typed IR (CFG, dominators, natural loops, scoped register liveness) with 37 static rules, 32-lane warp SMEM simulation, symbolic Tensor Core fragment tracking, `cp.async`/barrier stage tracking, and an opt-in `ptxas -v` pass.
 
 ## Interactive Guide
 
-**[PTX Verification in Practice (`docs/guide.html`)](docs/guide.html)**: a self-contained, single-file interactive handbook shipped directly in this repository:
+**[Read the Live Interactive Guide: PTX Verification in Practice](https://rdyro.github.io/ptx-vet/)** (source: [`docs/guide.html`](docs/guide.html))
+
+A self-contained, single-file interactive handbook hosted via GitHub Pages (`.github/workflows/pages.yml`):
 
 - **Architecture & Profiles**: IR pipeline, CFG/loop/liveness passes, verification profiles, and SM target matrix.
 - **Interactive Rule Explorer**: searchable, filterable reference for all 38 built-in rules (37 static + `ptxas-physical-spill`).
@@ -14,7 +16,7 @@ Zero-dependency static verifier for raw PTX, NVCC PTX, ThunderKittens, and Mosai
 - **Live Custom-Rule Workbench**: interactive declarative TOML rule builder and compiled Rust rule walkthrough.
 - **End-to-End Case Study**: step-by-step PTX verification walkthrough using `ptx-vet` diagnostics.
 
-Open it directly in any browser after cloning (`open docs/guide.html` on macOS, `xdg-open docs/guide.html` on Linux, or via `python3 -m http.server`).
+You can also open [`docs/guide.html`](docs/guide.html) directly in any local browser (`open docs/guide.html` on macOS or `xdg-open docs/guide.html` on Linux).
 
 ## Build
 
@@ -52,7 +54,7 @@ ptx-vet --list-rules
 
 ### Guide 1: Hand-Written PTX Authoring (Gemma 4 Single-Device Prefill & Decode)
 
-Raw PTX 8.8 kernels on a single `sm_120a` GPU (local `D=256` and global `D=512` FlashAttention prefill, INT8/BF16 FlashDecoding, Q4 GEMV, GeGLU/LM-head) with manual virtual register pools, swizzled SMEM, `ldmatrix`/`mma.sync`/`stmatrix` tiles, and 2-stage or 3-stage `cp.async` rings.
+Raw PTX 8.8 kernels written for single-device `sm_120a` [Gemma 4](https://github.com/jax-ml/jax-llm-examples) inference (local `D=256` and global `D=512` FlashAttention prefill, INT8/BF16 FlashDecoding, Q4 GEMV, GeGLU/LM-head) with manual virtual register pools, swizzled SMEM, `ldmatrix`/`mma.sync`/`stmatrix` tiles, and 2-stage or 3-stage `cp.async` rings.
 
 **1. Parallel vetting and `ptxas -v` stats**
 
@@ -112,7 +114,7 @@ Prints prologue in-flight depth, per-iteration commit/wait counts, barrier count
 
 ### Guide 2: Auditing Existing Scientific CUDA Kernels (TurboMPC Walkthrough)
 
-Auditing `TurboMPC` (CUDA C++ ADMM/PCG optimal-control solver) without rewriting in raw PTX: 22 `__global__` kernels (48 `float`/`double` and constraint-mode instantiations) across `admm_fused.cu`, `admm_cudss.cu`, `block_tridi.cu`, and `pcg_blktridi.cu`.
+Auditing [TurboMPC](https://github.com/ToyotaResearchInstitute/turbompc) (Toyota Research Institute's CUDA C++ ADMM/PCG optimal-control solver) without rewriting in raw PTX: 22 `__global__` kernels (48 `float`/`double` and constraint-mode instantiations) across `admm_fused.cu`, `admm_cudss.cu`, `block_tridi.cu`, and `pcg_blktridi.cu`.
 
 **1. Lower CUDA C++ translation units to PTX (`nvcc -ptx`)**
 
@@ -188,7 +190,7 @@ ptx-vet -j4 --ptxas --deny-warnings --check-funcs --json kernels/*.ptx
 
 ## Lessons Learned Writing PTX by Hand
 
-Recurring failure modes encountered while authoring raw PTX kernels (FlashAttention prefill/decode, Q4/INT8 GEMV, FP16 Tensor Core GEMM, RMSNorm) and auditing NVCC/ThunderKittens/MoE megakernels, and the workflow habits that prevent them:
+Recurring failure modes encountered while authoring raw PTX kernels (FlashAttention prefill/decode, Q4/INT8 GEMV, FP16 Tensor Core GEMM, RMSNorm) and auditing NVCC, [TurboMPC](https://github.com/ToyotaResearchInstitute/turbompc), [ThunderKittens](https://github.com/HazyResearch/ThunderKittens), and [Mixture-of-Kittens](https://github.com/cursor/mixture-of-kittens) megakernels, and the workflow habits that prevent them:
 
 - **Never hand-number virtual register pools**: manual `%r0..%r99` indexing is the top source of silent clobbers during refactors (especially overwriting loop-live-in SMEM/GMEM pointers or clobbering outer regs inside inline helpers). Author with descriptive names, scoped `{ .reg ... }` blocks, and `// @helper name out:%rA` annotations, then graph-color via `ptx-vet --alloc-regs kernel.ptx | ptx-vet --ptxas -` so `scoped-reg-collision` and `loop-ptr-reg-clobber` guard every boundary.
 - **Check `ptxas` CSE spill traps after every unroll or pipeline edit**: virtual PTX liveness (`--reg-report`) and physical `ptxas` register usage diverge when `ptxas` hoists repeated SMEM/GMEM address expressions across loops and blows past a `128r` or `255r` cliff. Keep per-step address math cheap and local, watch `threads * regs <= 65,536` per SM, and never chase theoretical occupancy with an overly tight `.maxnreg` that triggers spills.
@@ -221,7 +223,7 @@ reports = vet_mgpu_kernel(fn, x, y, profile="strict", rules_files=["rules/exampl
 
 ## Companion Files
 
-- `docs/guide.html`: self-contained interactive handbook (rule explorer, 32-lane SMEM bank lab, live TOML workbench, and case study).
+- [`docs/guide.html`](docs/guide.html) ([live site](https://rdyro.github.io/ptx-vet/)): self-contained interactive handbook (rule explorer, 32-lane SMEM bank lab, live TOML workbench, and case study).
 - `SKILL.md`: agent workflow reference for PTX editing and verification loops.
 - `rules/example.toml`: starter declarative rule and `[config]` override template.
 - `experiments/rms_norm_sm120a/` and `experiments/mma_gemm_sm120a/`: raw PTX 8.8 `sm_120a` example kernels.
