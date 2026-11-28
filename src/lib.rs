@@ -7,6 +7,7 @@ pub mod ptxas;
 pub mod reg_alloc;
 pub mod report;
 pub mod rules;
+pub mod stage_timeline;
 pub mod tc_layout;
 pub mod warp_sim;
 

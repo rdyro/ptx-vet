@@ -19,6 +19,8 @@
   .shared .align 128 .b8 smem[32768];
   cp.async.cg.shared.global [%r1], [%rd1], 16;
   cp.async.commit_group;
+  cp.async.cg.shared.global [%r2], [%rd2], 16;
+  cp.async.commit_group;
   mov.u32 %r0, 0;
 $L__kloop:
   cp.async.wait_group 1;
