@@ -178,7 +178,7 @@ pub fn analyze_tc_fragments(kernel: &KernelIr<'_>, warp_id: u32) -> TcLayoutRepo
       ..TcLayoutReport::default()
     };
   }
-  let plan = WarpCompactPlan::build(kernel);
+  let plan = WarpCompactPlan::build(kernel, true);
   analyze_tc_fragments_with_plan(kernel, &plan, warp_id, true)
 }
 
@@ -358,7 +358,9 @@ fn analyze_tc_fragments_with_plan(
             });
           }
         }
-        sim.step_inst(inst, sc);
+        if plan.inst_active[idx] {
+          sim.step_inst(inst, sc);
+        }
         continue;
       }
 
@@ -483,7 +485,9 @@ fn analyze_tc_fragments_with_plan(
             frags[id] = FragOrigin::MmaAcc;
           }
         });
-        sim.step_inst(inst, sc);
+        if plan.inst_active[idx] {
+          sim.step_inst(inst, sc);
+        }
         continue;
       }
 
@@ -541,7 +545,9 @@ fn analyze_tc_fragments_with_plan(
           }
         });
       }
-      sim.step_inst(inst, sc);
+      if plan.inst_active[idx] {
+        sim.step_inst(inst, sc);
+      }
     }
 
     // Propagate WarpSim state and fragment provenance ONLY along live forward RPO edges.
@@ -700,7 +706,7 @@ impl Rule for TcFragmentMismatchRule {
     if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
       return Vec::new();
     }
-    let plan = WarpCompactPlan::build(kernel);
+    let plan = WarpCompactPlan::build(kernel, true);
     let cta_threads = kernel.directives.threads_per_cta().unwrap_or(0);
     let (probes, n_probes) = probe_warps(cta_threads);
     let mut first_warn: Option<Finding> = None;

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{KernelIr, Operand, StateSpace};
-use crate::parser::parse_ptx;
+use crate::parser::parse_ptx_no_liveness;
 use crate::report::json_escape;
 
 use super::{
@@ -270,8 +270,8 @@ fn format_tag(tag: u64) -> String {
 
 /// Compare two PTX kernels' 32-lane SMEM->MMA input layouts and Acc->SMEM epilogue store footprints.
 pub fn diff_warp_layouts(orig_ptx: &str, edited_ptx: &str, warp_id: u32) -> Result<LayoutDiffReport, String> {
-  let m1 = parse_ptx(orig_ptx).map_err(|e| format!("orig PTX: {e}"))?;
-  let m2 = parse_ptx(edited_ptx).map_err(|e| format!("edited PTX: {e}"))?;
+  let m1 = parse_ptx_no_liveness(orig_ptx).map_err(|e| format!("orig PTX: {e}"))?;
+  let m2 = parse_ptx_no_liveness(edited_ptx).map_err(|e| format!("edited PTX: {e}"))?;
   let k1 = m1.kernels.iter().find(|k| k.is_entry).or(m1.kernels.first()).ok_or("orig PTX has no kernel")?;
   let k2 = m2.kernels.iter().find(|k| k.is_entry).or(m2.kernels.first()).ok_or("edited PTX has no kernel")?;
 

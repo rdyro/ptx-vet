@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 
-use crate::ir::{Instruction, KernelIr, NaturalLoop};
+use crate::ir::{FastHashMap, Instruction, KernelIr, NaturalLoop};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
 pub(crate) fn is_cp_async_commit(i: &Instruction<'_>) -> bool {
@@ -56,53 +56,15 @@ pub(crate) fn classify_cta_barrier(i: &Instruction<'_>, cta_threads: Option<u32>
 }
 
 /// True for PTX inline-asm spin-wait loops (`LAB: mbarrier.try_wait...; @!P bra LAB;`),
-/// including backoff/vote/warp-sync helpers, which act as a single blocking wait rather than
-/// a nested compute/pipeline loop.
-pub(crate) fn is_mbarrier_spin_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
-  let mut has_mbarrier_wait = false;
-  let mut inst_count = 0usize;
-  for &bid in &lp.body {
-    for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
-      inst_count += 1;
-      if inst_count > 20 {
-        return false;
-      }
-      if is_mbarrier_wait(inst) {
-        has_mbarrier_wait = true;
-      } else if matches!(
-        inst.opcode,
-        "ld"
-          | "st"
-          | "cp"
-          | "atom"
-          | "red"
-          | "mma"
-          | "wgmma"
-          | "tcgen05"
-          | "tcgen06"
-          | "ldmatrix"
-          | "stmatrix"
-          | "fma"
-          | "mad"
-          | "mul"
-          | "div"
-          | "rem"
-          | "call"
-      ) || (matches!(inst.opcode, "bar" | "barrier") && !inst.has_mod("warp"))
-      {
-        return false;
-      }
-    }
-  }
-  has_mbarrier_wait
+/// precomputed during CFG construction.
+#[inline]
+pub(crate) fn is_mbarrier_spin_loop(_kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
+  lp.is_mbarrier_spin
 }
 
-pub(crate) fn has_nested_compute_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
-  kernel.loops.iter().any(|other| {
-    other.header != lp.header
-      && lp.body.contains(&other.header)
-      && !is_mbarrier_spin_loop(kernel, other)
-  })
+#[inline]
+pub(crate) fn has_nested_compute_loop(_kernel: &KernelIr<'_>, lp: &NaturalLoop) -> bool {
+  lp.has_nested_compute
 }
 
 pub(crate) fn innermost_compute_loop<'a>(
@@ -112,14 +74,14 @@ pub(crate) fn innermost_compute_loop<'a>(
   kernel
     .loops
     .iter()
-    .filter(|lp| lp.body.contains(&block_id) && !is_mbarrier_spin_loop(kernel, lp))
+    .filter(|lp| !lp.is_mbarrier_spin && lp.body.contains(&block_id))
     .max_by_key(|lp| lp.depth)
 }
 
 /// True if `inst` sits inside a non-spin loop whose innermost enclosing loop itself contains
 /// a real nested compute loop (e.g. a persistent outer tile loop around a K-loop).
 pub(crate) fn is_in_outer_loop_only(kernel: &KernelIr<'_>, inst: &Instruction<'_>) -> bool {
-  innermost_compute_loop(kernel, inst.block_id).is_some_and(|lp| has_nested_compute_loop(kernel, lp))
+  innermost_compute_loop(kernel, inst.block_id).is_some_and(|lp| lp.has_nested_compute)
 }
 
 fn nested_loop_has<'a, F: Fn(&Instruction<'a>) -> bool>(
@@ -129,8 +91,8 @@ fn nested_loop_has<'a, F: Fn(&Instruction<'a>) -> bool>(
 ) -> bool {
   kernel.loops.iter().any(|other| {
     other.header != lp.header
+      && !other.is_mbarrier_spin
       && lp.body.contains(&other.header)
-      && !is_mbarrier_spin_loop(kernel, other)
       && other.body.iter().any(|&bid| {
         kernel.instructions[kernel.blocks[bid].inst_range.clone()].iter().any(&pred)
       })
@@ -374,7 +336,7 @@ fn backedge_path_ranges(
   let tb = kernel.instructions[prod_idx].block_id;
   let wb = kernel.instructions[w_idx].block_id;
   // 1. Shortest path inside `loop_body` from `tb` to a latch block whose succs contain `header`.
-  let mut parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+  let mut parent: FastHashMap<usize, usize> = FastHashMap::default();
   let mut q = VecDeque::new();
   let mut latch = if kernel.blocks[tb].succs.contains(&header) { Some(tb) } else { None };
   if latch.is_none() {
@@ -424,7 +386,7 @@ fn backedge_path_ranges(
     ranges.push((kernel.blocks[header].inst_range.start, w_idx));
     return ranges;
   }
-  let mut parent2: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+  let mut parent2: FastHashMap<usize, usize> = FastHashMap::default();
   let mut q2 = VecDeque::new();
   q2.push_back(header);
   while let Some(u) = q2.pop_front() {
@@ -660,7 +622,7 @@ fn intervening_path_ranges(
   if tb == wb {
     return if w_idx > tma_idx { vec![(tma_idx + 1, w_idx)] } else { Vec::new() };
   }
-  let mut parent: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+  let mut parent: FastHashMap<usize, usize> = FastHashMap::default();
   let mut q = VecDeque::new();
   q.push_back(tb);
   while let Some(u) = q.pop_front() {
@@ -719,14 +681,24 @@ fn barrier_matches_at_wait<'a>(
     for &(start, end) in &ranges {
       for k in start..end {
         let inst = &kernel.instructions[k];
-        let copied_alias = inst.opcode == "mov"
-          && inst.operands.get(1).is_some_and(|src| src.regs().iter().any(|r| aliases.contains(r)));
-        if copied_alias {
-          aliases.extend(inst.dst_regs());
-        } else if inst.predicate.is_none() {
-          for d in inst.dst_regs() {
-            aliases.remove(d);
+        let mut copied_alias = false;
+        if inst.opcode == "mov" {
+          if let Some(src) = inst.operands.get(1) {
+            src.for_each_reg(|r| {
+              if aliases.contains(r) {
+                copied_alias = true;
+              }
+            });
           }
+        }
+        if copied_alias {
+          inst.for_each_dst_reg(|d| {
+            aliases.insert(d);
+          });
+        } else if inst.predicate.is_none() {
+          inst.for_each_dst_reg(|d| {
+            aliases.remove(d);
+          });
         }
       }
     }
@@ -847,7 +819,14 @@ impl Rule for ExcessiveBarSyncRule {
           }
           prev_bar = Some((cur_id, cur_pred));
         } else if prev_bar.is_some() {
-          let clobbers_pred = matches!(prev_bar, Some((_, Some((preg, _)))) if inst.dst_regs().contains(&preg));
+          let mut clobbers_pred = false;
+          if let Some((_, Some((preg, _)))) = prev_bar {
+            inst.for_each_dst_reg(|d| {
+              if d == preg {
+                clobbers_pred = true;
+              }
+            });
+          }
           if clobbers_pred
             || matches!(
               inst.opcode,
@@ -888,10 +867,10 @@ impl Rule for ExcessiveBarSyncRule {
       }
       // Count max CTA bar.sync and async waits along any acyclic path inside the loop
       // so mutually exclusive branches are never double-counted.
-      let mut blk_bar_counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-      let mut blk_cp_waits: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-      let mut blk_mbar_waits: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-      let mut blk_wgmma_waits: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+      let mut blk_bar_counts: FastHashMap<usize, usize> = FastHashMap::default();
+      let mut blk_cp_waits: FastHashMap<usize, usize> = FastHashMap::default();
+      let mut blk_mbar_waits: FastHashMap<usize, usize> = FastHashMap::default();
+      let mut blk_wgmma_waits: FastHashMap<usize, usize> = FastHashMap::default();
       let mut first_bar: Option<&Instruction<'_>> = None;
 
       for &bid in &lp.body {
@@ -999,7 +978,7 @@ impl Rule for ExcessiveBarSyncRule {
 fn max_loop_path_weight(
   kernel: &KernelIr<'_>,
   lp: &NaturalLoop,
-  weights: &std::collections::HashMap<usize, usize>,
+  weights: &FastHashMap<usize, usize>,
 ) -> usize {
   let nb = kernel.blocks.len();
   let mut rpo_pos = vec![usize::MAX; nb];

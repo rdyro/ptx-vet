@@ -965,6 +965,8 @@ pub struct NaturalLoop {
   pub header: usize,
   pub body: BTreeSet<usize>,
   pub depth: u32,
+  pub is_mbarrier_spin: bool,
+  pub has_nested_compute: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1083,11 +1085,17 @@ impl<'a> RegDeclTable<'a> {
   }
 }
 
-/// Pre-interned scoped register index shared across correctness rules and the 32-lane warp simulator.
+/// Pre-interned scoped register index shared across correctness rules, liveness, and warp simulation.
 #[derive(Debug, Clone, Default)]
 pub struct ScopedRegIndex<'a> {
   pub map: FastHashMap<(usize, &'a str), u32>,
   pub num_regs: usize,
+  /// 32-bit slot count per reg ID (`0` for predicates, `1/2/4` for data regs, `u32::MAX` for undeclared non-`%` tokens).
+  pub id_slots: Vec<u32>,
+  /// Declared bit width per reg ID (`0` if undeclared in scope).
+  pub id_decl_bits: Vec<u32>,
+  /// `(decl_scope, canonical_name)` per reg ID.
+  pub id_names: Vec<(usize, &'a str)>,
 }
 
 impl<'a> ScopedRegIndex<'a> {
@@ -1129,6 +1137,7 @@ pub struct KernelIr<'a> {
   pub blocks: Vec<BasicBlock<'a>>,
   pub loops: Vec<NaturalLoop>,
   pub rpo: Vec<usize>,
+  pub idom: Vec<Option<usize>>,
   pub caps: KernelCaps,
   pub helper_scopes: Vec<HelperScope>,
 }

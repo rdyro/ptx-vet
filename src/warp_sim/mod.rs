@@ -283,12 +283,14 @@ impl WarpState {
   }
 }
 
-/// Precomputed register compaction map for `!track_tags` warp simulations so registers that can
-/// never hold a non-`Unknown` value or known predicate (e.g. FP64/FP32 values) are excluded from `WarpState`.
+/// Precomputed backward-sliced register compaction map for `!track_tags` warp simulations.
+/// Only registers in the backward slice of SMEM addresses, branch/exit predicates (and optionally TC ops)
+/// that can ever hold a non-`Unknown` value or known predicate get a slot in `WarpState`.
 pub(crate) struct WarpCompactPlan {
   pub(super) reg_map: Vec<u32>,
   pub(super) num_slots: usize,
   pub(super) rpo_pos: Vec<usize>,
+  pub(crate) inst_active: Vec<bool>,
 }
 
 /// Dense register-interned 32-lane evaluator state borrowing `kernel.scoped_regs` (zero re-interning).
@@ -411,7 +413,7 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
       ..WarpAnalysis::default()
     };
   }
-  let plan = WarpCompactPlan::build(kernel);
+  let plan = WarpCompactPlan::build(kernel, false);
   analyze_warp_smem_with_plan(kernel, &plan, warp_id, true)
 }
 
@@ -492,7 +494,9 @@ pub(crate) fn analyze_warp_smem_with_plan(
           }
         }
       }
-      sim.step_inst(inst, sc);
+      if plan.inst_active[idx] {
+        sim.step_inst(inst, sc);
+      }
     }
     propagate_to_succs(kernel, &plan.rpo_pos, bid, &mut sim, &mut block_in);
   }

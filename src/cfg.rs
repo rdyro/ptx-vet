@@ -25,7 +25,14 @@ pub(crate) fn build_cfg_and_loops<'a>(
   items: Vec<BodyItem<'a>>,
   scope_parents: &[Option<usize>],
   branch_targets: &FastHashMap<(usize, &'a str), Vec<&'a str>>,
-) -> (Vec<Instruction<'a>>, Vec<usize>, Vec<BasicBlock<'a>>, Vec<NaturalLoop>, Vec<usize>) {
+) -> (
+  Vec<Instruction<'a>>,
+  Vec<usize>,
+  Vec<BasicBlock<'a>>,
+  Vec<NaturalLoop>,
+  Vec<usize>,
+  Vec<Option<usize>>,
+) {
   let mut instructions: Vec<Instruction<'a>> = Vec::new();
   let mut inst_scopes: Vec<usize> = Vec::new();
   let mut blocks: Vec<BasicBlock<'a>> = Vec::new();
@@ -83,7 +90,7 @@ pub(crate) fn build_cfg_and_loops<'a>(
   flush_block(&mut blocks, &mut label_to_block, &mut cur_label, &mut cur_start, instructions.len());
 
   if blocks.is_empty() {
-    return (instructions, inst_scopes, blocks, Vec::new(), Vec::new());
+    return (instructions, inst_scopes, blocks, Vec::new(), Vec::new(), Vec::new());
   }
 
   let n = blocks.len();
@@ -150,15 +157,66 @@ pub(crate) fn build_cfg_and_loops<'a>(
     }
   }
 
-  let loops = loops
+  let mut loops: Vec<NaturalLoop> = loops
     .into_iter()
     .map(|mut lp| {
       lp.depth = blocks[lp.header].loop_depth;
+      lp.is_mbarrier_spin = compute_is_mbarrier_spin(&instructions, &blocks, &lp.body);
       lp
     })
     .collect();
+  for i in 0..loops.len() {
+    let hdr = loops[i].header;
+    let has_nested = loops.iter().any(|other| {
+      other.header != hdr && !other.is_mbarrier_spin && loops[i].body.contains(&other.header)
+    });
+    loops[i].has_nested_compute = has_nested;
+  }
 
-  (instructions, inst_scopes, blocks, loops, rpo)
+  (instructions, inst_scopes, blocks, loops, rpo, doms)
+}
+
+fn compute_is_mbarrier_spin(
+  instructions: &[Instruction<'_>],
+  blocks: &[BasicBlock<'_>],
+  body: &BTreeSet<usize>,
+) -> bool {
+  let mut has_mbarrier_wait = false;
+  let mut inst_count = 0usize;
+  for &bid in body {
+    for inst in &instructions[blocks[bid].inst_range.clone()] {
+      inst_count += 1;
+      if inst_count > 20 {
+        return false;
+      }
+      if inst.opcode == "mbarrier" && (inst.has_mod("try_wait") || inst.has_mod("test_wait")) {
+        has_mbarrier_wait = true;
+      } else if matches!(
+        inst.opcode,
+        "ld"
+          | "st"
+          | "cp"
+          | "atom"
+          | "red"
+          | "mma"
+          | "wgmma"
+          | "tcgen05"
+          | "tcgen06"
+          | "ldmatrix"
+          | "stmatrix"
+          | "fma"
+          | "mad"
+          | "mul"
+          | "div"
+          | "rem"
+          | "call"
+      ) || (matches!(inst.opcode, "bar" | "barrier") && !inst.has_mod("warp"))
+      {
+        return false;
+      }
+    }
+  }
+  has_mbarrier_wait
 }
 
 /// Iterative Cooper-Harvey-Kennedy dominator computation using an explicit DFS stack.
@@ -228,7 +286,7 @@ fn compute_dominators(blocks: &[BasicBlock<'_>]) -> (Vec<Option<usize>>, Vec<usi
   (idom, rpo)
 }
 
-fn dominates(header: usize, mut node: usize, idom: &[Option<usize>]) -> bool {
+pub(crate) fn dominates(header: usize, mut node: usize, idom: &[Option<usize>]) -> bool {
   if idom[node].is_none() {
     return false;
   }
@@ -289,7 +347,13 @@ fn detect_natural_loops(
   }
   let mut out: Vec<NaturalLoop> = by_header
     .into_iter()
-    .map(|(header, body)| NaturalLoop { header, body, depth: 1 })
+    .map(|(header, body)| NaturalLoop {
+      header,
+      body,
+      depth: 1,
+      is_mbarrier_spin: false,
+      has_nested_compute: false,
+    })
     .collect();
   for scc in tarjan_sccs(blocks, idom) {
     let is_cyclic = scc.len() >= 2 || blocks[scc[0]].succs.contains(&scc[0]);
@@ -297,7 +361,13 @@ fn detect_natural_loops(
       continue;
     }
     let header = scc.iter().copied().min_by_key(|&b| rpo_pos[b]).unwrap_or(scc[0]);
-    out.push(NaturalLoop { header, body: scc.into_iter().collect(), depth: 1 });
+    out.push(NaturalLoop {
+      header,
+      body: scc.into_iter().collect(),
+      depth: 1,
+      is_mbarrier_spin: false,
+      has_nested_compute: false,
+    });
   }
 
   out
@@ -444,6 +514,9 @@ pub fn build_scoped_reg_index<'a>(
 ) -> crate::ir::ScopedRegIndex<'a> {
   let mut decl_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
   let mut use_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
+  let mut id_slots: Vec<u32> = Vec::new();
+  let mut id_decl_bits: Vec<u32> = Vec::new();
+  let mut id_names: Vec<(usize, &'a str)> = Vec::new();
   let mut intern = |r: &'a str, sc: usize| {
     if r == "_" || is_ptx_special_reg(r) {
       return;
@@ -452,9 +525,32 @@ pub fn build_scoped_reg_index<'a>(
     if use_map.contains_key(&(sc, canon)) {
       return;
     }
-    let decl_sc = reg_decls.resolve(scope_parents, sc, canon).map_or(0, |(s, _, _)| s);
-    let next = decl_map.len() as u32;
-    let id = *decl_map.entry((decl_sc, canon)).or_insert(next);
+    let (decl_sc, slots, decl_bits) =
+      if let Some((s, sl, bits)) = reg_decls.resolve(scope_parents, sc, canon) {
+        (s, sl, bits)
+      } else if canon.starts_with('%') {
+        let prefix = canon.trim_end_matches(|c: char| c.is_ascii_digit());
+        let sl = if prefix == "%p" || prefix == "%pred" {
+          0
+        } else if matches!(prefix, "%rd" | "%fd" | "%ud" | "%sd") {
+          2
+        } else {
+          1
+        };
+        (0, sl, 0)
+      } else {
+        (0, u32::MAX, 0)
+      };
+    let id = if let Some(&existing) = decl_map.get(&(decl_sc, canon)) {
+      existing
+    } else {
+      let next = id_slots.len() as u32;
+      decl_map.insert((decl_sc, canon), next);
+      id_slots.push(slots);
+      id_decl_bits.push(decl_bits);
+      id_names.push((decl_sc, canon));
+      next
+    };
     use_map.insert((sc, canon), id);
   };
   for &r in entry_defined_regs {
@@ -465,7 +561,8 @@ pub fn build_scoped_reg_index<'a>(
     inst.for_each_dst_reg(|r| intern(r, sc));
     inst.for_each_src_reg(|r| intern(r, sc));
   }
-  crate::ir::ScopedRegIndex { map: use_map, num_regs: decl_map.len() }
+  let num_regs = id_slots.len();
+  crate::ir::ScopedRegIndex { map: use_map, num_regs, id_slots, id_decl_bits, id_names }
 }
 
 /// Shared CFG reaching-defs + backward liveness result reused by `compute_max_live_32bit_regs`,
@@ -490,12 +587,11 @@ pub(crate) fn compute_cfg_liveness<'a>(
   inst_scopes: &[usize],
   blocks: &[BasicBlock<'a>],
   rpo: &[usize],
-  scope_parents: &[Option<usize>],
-  reg_decls: &RegDeclTable<'a>,
+  scoped_regs: &crate::ir::ScopedRegIndex<'a>,
   entry_defined_regs: &[&'a str],
   include_predicates: bool,
 ) -> CfgLiveness<'a> {
-  if blocks.is_empty() || instructions.is_empty() {
+  if blocks.is_empty() || instructions.is_empty() || scoped_regs.num_regs == 0 {
     return CfgLiveness {
       num_regs: 0,
       words: 1,
@@ -510,52 +606,25 @@ pub(crate) fn compute_cfg_liveness<'a>(
     };
   }
 
-  let mut reg_to_id: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-  let mut use_cache: FastHashMap<(usize, &'a str), Option<u32>> = FastHashMap::default();
-  let mut id_slots: Vec<u32> = Vec::new();
-  let mut id_names: Vec<(usize, &'a str)> = Vec::new();
-  let mut intern = |r: &'a str, scope_id: usize| -> Option<u32> {
-    if r == "_" || is_ptx_special_reg(r) {
-      return None;
+  let mut raw_to_liv = vec![u32::MAX; scoped_regs.num_regs];
+  let mut id_slots: Vec<u32> = Vec::with_capacity(scoped_regs.num_regs);
+  let mut id_names: Vec<(usize, &'a str)> = Vec::with_capacity(scoped_regs.num_regs);
+  for (raw_id, slot) in raw_to_liv.iter_mut().enumerate() {
+    let slots = scoped_regs.id_slots[raw_id];
+    if slots == u32::MAX || (slots == 0 && !include_predicates) {
+      continue;
     }
-    let canonical = strip_vec_lane(r);
-    if let Some(&cached) = use_cache.get(&(scope_id, canonical)) {
-      return cached;
-    }
-    let (decl_scope, slots) = if let Some((sc, s, _)) = reg_decls.resolve(scope_parents, scope_id, canonical) {
-      (sc, s)
-    } else if canonical.starts_with('%') {
-      let prefix = canonical.trim_end_matches(|c: char| c.is_ascii_digit());
-      let s = if prefix == "%p" || prefix == "%pred" {
-        0
-      } else if matches!(prefix, "%rd" | "%fd" | "%ud" | "%sd") {
-        2
-      } else {
-        1
-      };
-      (0, s)
-    } else {
-      use_cache.insert((scope_id, canonical), None);
-      return None;
-    };
-    if slots == 0 && !include_predicates {
-      use_cache.insert((scope_id, canonical), None);
-      return None;
-    }
-    let id = if let Some(&id) = reg_to_id.get(&(decl_scope, canonical)) {
-      id
-    } else {
-      let id = id_slots.len() as u32;
-      reg_to_id.insert((decl_scope, canonical), id);
-      id_slots.push(slots);
-      id_names.push((decl_scope, canonical));
-      id
-    };
-    use_cache.insert((scope_id, canonical), Some(id));
-    Some(id)
+    *slot = id_slots.len() as u32;
+    id_slots.push(slots);
+    id_names.push(scoped_regs.id_names[raw_id]);
+  }
+  let lookup = |r: &str, scope_id: usize| -> Option<u32> {
+    let raw = scoped_regs.lookup(r, scope_id)?;
+    let lid = raw_to_liv[raw];
+    (lid != u32::MAX).then_some(lid)
   };
 
-  let entry_ids: Vec<u32> = entry_defined_regs.iter().filter_map(|&r| intern(r, 0)).collect();
+  let entry_ids: Vec<u32> = entry_defined_regs.iter().filter_map(|&r| lookup(r, 0)).collect();
   let n_inst = instructions.len();
   let mut def_offs = Vec::with_capacity(n_inst + 1);
   let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
@@ -566,13 +635,13 @@ pub(crate) fn compute_cfg_liveness<'a>(
   for (idx, inst) in instructions.iter().enumerate() {
     let sc = inst_scopes[idx];
     inst.for_each_dst_reg(|r| {
-      if let Some(id) = intern(r, sc) {
+      if let Some(id) = lookup(r, sc) {
         def_data.push((id << 1) | u32::from(has_vec_lane_suffix(r)));
       }
     });
     def_offs.push(def_data.len() as u32);
     inst.for_each_src_reg(|r| {
-      if let Some(id) = intern(r, sc) {
+      if let Some(id) = lookup(r, sc) {
         use_data.push(id);
       }
     });
@@ -599,7 +668,7 @@ pub(crate) fn compute_cfg_liveness<'a>(
   let total_words = nb * words;
   let max_iters = nb.saturating_mul(2).max(256);
 
-  // Forward reaching-defs pass using contiguous flat bitsets.
+  // Forward reaching-defs pass using contiguous flat bitsets + RPO dirty worklist.
   let mut entry_seed = vec![0u64; words];
   for id in entry_ids {
     entry_seed[(id as usize) / 64] |= 1u64 << ((id as usize) % 64);
@@ -631,13 +700,18 @@ pub(crate) fn compute_cfg_liveness<'a>(
       }
     }
   }
-  let mut changed = true;
+  let mut dirty = vec![true; nb];
+  let mut any_dirty = true;
   let mut iters = 0usize;
   let mut tmp = vec![0u64; words];
-  while changed && iters < max_iters {
-    changed = false;
+  while any_dirty && iters < max_iters {
+    any_dirty = false;
     iters += 1;
     for &bid in &rpo_all {
+      if !dirty[bid] {
+        continue;
+      }
+      dirty[bid] = false;
       let row = bid * words;
       if bid == 0 {
         tmp.copy_from_slice(&entry_seed);
@@ -650,13 +724,20 @@ pub(crate) fn compute_cfg_liveness<'a>(
           tmp[w] |= reach_out[prow + w];
         }
       }
+      let mut out_changed = false;
       for w in 0..words {
         let in_w = tmp[w];
         let out_w = in_w | blk_gen_def[row + w];
-        if in_w != reach_in[row + w] || out_w != reach_out[row + w] {
-          reach_in[row + w] = in_w;
+        reach_in[row + w] = in_w;
+        if out_w != reach_out[row + w] {
           reach_out[row + w] = out_w;
-          changed = true;
+          out_changed = true;
+        }
+      }
+      if out_changed {
+        for &s in &blocks[bid].succs {
+          dirty[s] = true;
+          any_dirty = true;
         }
       }
     }
@@ -705,12 +786,17 @@ pub(crate) fn compute_cfg_liveness<'a>(
   let postorder: Vec<usize> = rpo_all.iter().rev().copied().collect();
   let mut live_in = vec![0u64; total_words];
   let mut live_out = vec![0u64; total_words];
-  changed = true;
+  dirty.fill(true);
+  any_dirty = true;
   iters = 0;
-  while changed && iters < max_iters {
-    changed = false;
+  while any_dirty && iters < max_iters {
+    any_dirty = false;
     iters += 1;
     for &bid in &postorder {
+      if !dirty[bid] {
+        continue;
+      }
+      dirty[bid] = false;
       let row = bid * words;
       tmp.fill(0);
       for &s in &blocks[bid].succs {
@@ -719,14 +805,21 @@ pub(crate) fn compute_cfg_liveness<'a>(
           tmp[w] |= live_in[srow + w];
         }
       }
+      let mut in_changed = false;
       for w in 0..words {
         let undef_mask = !ever_def[w];
         let out_w = tmp[w] & (reach_out[row + w] | undef_mask);
         let in_w = (blk_use[row + w] | (out_w & !blk_def[row + w])) & (reach_in[row + w] | undef_mask);
-        if out_w != live_out[row + w] || in_w != live_in[row + w] {
-          live_out[row + w] = out_w;
+        live_out[row + w] = out_w;
+        if in_w != live_in[row + w] {
           live_in[row + w] = in_w;
-          changed = true;
+          in_changed = true;
+        }
+      }
+      if in_changed {
+        for &p in &blocks[bid].preds {
+          dirty[p] = true;
+          any_dirty = true;
         }
       }
     }
@@ -751,8 +844,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   inst_scopes: &[usize],
   blocks: &[BasicBlock<'a>],
   rpo: &[usize],
-  scope_parents: &[Option<usize>],
-  reg_decls: &RegDeclTable<'a>,
+  scoped_regs: &crate::ir::ScopedRegIndex<'a>,
   entry_defined_regs: &[&'a str],
 ) -> u32 {
   let liv = compute_cfg_liveness(
@@ -760,8 +852,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     inst_scopes,
     blocks,
     rpo,
-    scope_parents,
-    reg_decls,
+    scoped_regs,
     entry_defined_regs,
     false,
   );

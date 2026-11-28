@@ -39,24 +39,130 @@ fn can_produce_non_unknown(inst: &Instruction<'_>) -> bool {
 }
 
 impl WarpCompactPlan {
-  pub(crate) fn build(kernel: &KernelIr<'_>) -> Self {
-    let mut reg_map = vec![u32::MAX; kernel.scoped_regs.num_regs];
-    let mut num_slots = 0usize;
+  pub(crate) fn build(kernel: &KernelIr<'_>, include_tc_seeds: bool) -> Self {
+    let num_regs = kernel.scoped_regs.num_regs;
+    let n_inst = kernel.instructions.len();
+    let mut reg_map = vec![u32::MAX; num_regs];
+    let mut inst_active = vec![false; n_inst];
+    if num_regs == 0 || n_inst == 0 {
+      return Self { reg_map, num_slots: 0, rpo_pos: build_rpo_pos(kernel), inst_active };
+    }
+
+    // Build flat CSR `reg -> defining instructions` and track which regs can ever become non-Unknown.
+    let mut def_counts = vec![0u32; num_regs];
+    let mut has_non_unknown_def = vec![false; num_regs];
+    let mut inst_can_produce = vec![false; n_inst];
     for (idx, inst) in kernel.instructions.iter().enumerate() {
-      if !can_produce_non_unknown(inst) {
-        continue;
-      }
+      let can_prod = can_produce_non_unknown(inst);
+      inst_can_produce[idx] = can_prod;
       let sc = kernel.inst_scopes[idx];
       inst.for_each_dst_reg(|r| {
         if let Some(raw_id) = kernel.scoped_regs.lookup(r, sc) {
-          if reg_map[raw_id] == u32::MAX {
-            reg_map[raw_id] = num_slots as u32;
-            num_slots += 1;
+          def_counts[raw_id] += 1;
+          if can_prod {
+            has_non_unknown_def[raw_id] = true;
           }
         }
       });
     }
-    Self { reg_map, num_slots, rpo_pos: build_rpo_pos(kernel) }
+    let mut def_offs = Vec::with_capacity(num_regs + 1);
+    let mut total_defs = 0u32;
+    for &c in &def_counts {
+      def_offs.push(total_defs);
+      total_defs += c;
+    }
+    def_offs.push(total_defs);
+    let mut def_insts = vec![0u32; total_defs as usize];
+    let mut cursor = def_offs[..num_regs].to_vec();
+    for (idx, inst) in kernel.instructions.iter().enumerate() {
+      let sc = kernel.inst_scopes[idx];
+      inst.for_each_dst_reg(|r| {
+        if let Some(raw_id) = kernel.scoped_regs.lookup(r, sc) {
+          let pos = cursor[raw_id] as usize;
+          def_insts[pos] = idx as u32;
+          cursor[raw_id] += 1;
+        }
+      });
+    }
+
+    // Backward slice from SMEM addr/predicates, branch/exit predicates, and (optionally) TC ops.
+    let mut needed = vec![false; num_regs];
+    let mut worklist: Vec<usize> = Vec::with_capacity(256);
+    let mark = |raw_id: usize, needed: &mut [bool], worklist: &mut Vec<usize>| {
+      if !needed[raw_id] {
+        needed[raw_id] = true;
+        worklist.push(raw_id);
+      }
+    };
+    for (idx, inst) in kernel.instructions.iter().enumerate() {
+      let sc = kernel.inst_scopes[idx];
+      let is_smem = (matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Shared)
+        || matches!(inst.opcode, "ldmatrix" | "stmatrix");
+      let is_ctrl = matches!(inst.opcode, "bra" | "ret" | "exit" | "trap");
+      let is_tc = include_tc_seeds && matches!(inst.opcode, "mma" | "ldmatrix" | "stmatrix");
+      if is_smem || is_ctrl || is_tc {
+        if let Some(p) = &inst.predicate {
+          if let Some(pid) = kernel.scoped_regs.lookup(p.reg, sc) {
+            mark(pid, &mut needed, &mut worklist);
+          }
+        }
+      }
+      if is_smem {
+        for op in &inst.operands {
+          if matches!(op, Operand::Mem { .. }) {
+            op.for_each_reg(|r| {
+              if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+                mark(id, &mut needed, &mut worklist);
+              }
+            });
+          }
+        }
+      }
+      if is_tc {
+        for op in &inst.operands {
+          op.for_each_reg(|r| {
+            if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+              mark(id, &mut needed, &mut worklist);
+            }
+          });
+        }
+      }
+    }
+
+    while let Some(r) = worklist.pop() {
+      if !has_non_unknown_def[r] {
+        continue;
+      }
+      for &inst_u32 in &def_insts[def_offs[r] as usize..def_offs[r + 1] as usize] {
+        let idx = inst_u32 as usize;
+        let inst = &kernel.instructions[idx];
+        let sc = kernel.inst_scopes[idx];
+        if let Some(p) = &inst.predicate {
+          if let Some(pid) = kernel.scoped_regs.lookup(p.reg, sc) {
+            mark(pid, &mut needed, &mut worklist);
+          }
+        }
+        if inst_can_produce[idx] {
+          inst.for_each_data_src_reg(|sr| {
+            if let Some(sid) = kernel.scoped_regs.lookup(sr, sc) {
+              mark(sid, &mut needed, &mut worklist);
+            }
+          });
+        }
+      }
+    }
+
+    let mut num_slots = 0usize;
+    for raw_id in 0..num_regs {
+      if needed[raw_id] && has_non_unknown_def[raw_id] {
+        reg_map[raw_id] = num_slots as u32;
+        num_slots += 1;
+        for &inst_u32 in &def_insts[def_offs[raw_id] as usize..def_offs[raw_id + 1] as usize] {
+          inst_active[inst_u32 as usize] = true;
+        }
+      }
+    }
+    Self { reg_map, num_slots, rpo_pos: build_rpo_pos(kernel), inst_active }
   }
 }
 

@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cfg::{compute_cfg_liveness, is_ptx_special_reg, strip_vec_lane};
-use crate::ir::{parse_ptx_int, KernelIr};
-use crate::parser::{parse_ptx, ParseError};
+use crate::ir::{parse_ptx_int, FastHashMap, KernelIr};
+use crate::parser::ParseError;
 use crate::report::json_escape;
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
@@ -675,7 +675,7 @@ fn pick_safe_prefix(cls: RegClass, reserved: &BTreeSet<String>) -> String {
 
 /// Graph-color named/scoped virtual registers per PTX type class and rewrite into compact pools.
 pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
-  let module = parse_ptx(src)?;
+  let module = crate::parser::parse_ptx_no_liveness(src)?;
   let scanned = scan_kernels(src);
   if scanned.len() != module.kernels.len() {
     return Err(ParseError {
@@ -709,8 +709,7 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       &kernel.inst_scopes,
       &kernel.blocks,
       &kernel.rpo,
-      &kernel.scope_parents,
-      &kernel.reg_decls,
+      &kernel.scoped_regs,
       &kernel.entry_defined_regs,
       true,
     );
@@ -954,8 +953,7 @@ impl Rule for ScopedRegCollisionRule {
       &kernel.inst_scopes,
       &kernel.blocks,
       &kernel.rpo,
-      &kernel.scope_parents,
-      &kernel.reg_decls,
+      &kernel.scoped_regs,
       &kernel.entry_defined_regs,
       true,
     );
@@ -963,14 +961,34 @@ impl Rule for ScopedRegCollisionRule {
       return Vec::new();
     }
 
-    // Compute exact live-after bitset for every instruction index (without leaking dead defs).
-    let mut inst_live_after: Vec<Vec<u64>> = vec![Vec::new(); kernel.instructions.len()];
+    // Identify mid-block helper-exit instructions so we only snapshot `cur` at boundary points.
+    let mut need_snap = vec![false; kernel.instructions.len()];
+    for h in &kernel.helper_scopes {
+      let in_h = |idx: usize| {
+        let ln = kernel.instructions[idx].line;
+        ln >= h.start_line && ln <= h.end_line
+      };
+      for b in &kernel.blocks {
+        let end = b.inst_range.end;
+        for idx in b.inst_range.clone() {
+          if idx + 1 < end && in_h(idx) && !in_h(idx + 1) {
+            need_snap[idx] = true;
+          }
+        }
+      }
+    }
+    let mut inst_live_after: FastHashMap<usize, Vec<u64>> = FastHashMap::default();
     let mut cur = vec![0u64; liv.words];
     for (bid, b) in kernel.blocks.iter().enumerate() {
+      if !b.inst_range.clone().any(|idx| need_snap[idx]) {
+        continue;
+      }
       let row = bid * liv.words;
       cur.copy_from_slice(&liv.live_out[row..row + liv.words]);
       for idx in b.inst_range.clone().rev() {
-        inst_live_after[idx] = cur.clone();
+        if need_snap[idx] {
+          inst_live_after.insert(idx, cur.clone());
+        }
         let dr = liv.def_offs[idx] as usize..liv.def_offs[idx + 1] as usize;
         for &packed in &liv.def_data[dr] {
           if (packed & 1) != 0 {
@@ -1006,8 +1024,10 @@ impl Rule for ScopedRegCollisionRule {
         helper_blocks.insert(bid);
         let blk_end = kernel.blocks[bid].inst_range.end;
         if idx + 1 < blk_end && !is_in_helper(idx + 1) {
-          for w in 0..liv.words {
-            live_exiting[w] |= inst_live_after[idx][w];
+          if let Some(snap) = inst_live_after.get(&idx) {
+            for w in 0..liv.words {
+              live_exiting[w] |= snap[w];
+            }
           }
         }
       }

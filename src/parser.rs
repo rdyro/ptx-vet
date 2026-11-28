@@ -30,8 +30,20 @@ impl From<LexError> for ParseError {
 }
 
 pub fn parse_ptx(src: &str) -> Result<PtxModule<'_>, ParseError> {
+  parse_ptx_opts(src, true, true)
+}
+
+pub fn parse_ptx_no_liveness(src: &str) -> Result<PtxModule<'_>, ParseError> {
+  parse_ptx_opts(src, false, false)
+}
+
+pub(crate) fn parse_ptx_opts(
+  src: &str,
+  liveness_entry: bool,
+  liveness_func: bool,
+) -> Result<PtxModule<'_>, ParseError> {
   let tokens = tokenize(src)?;
-  let mut p = Parser { tokens: &tokens, pos: 0 };
+  let mut p = Parser { tokens: &tokens, pos: 0, liveness_entry, liveness_func };
   let mut module = p.parse_module()?;
   if src.contains("@helper") {
     attach_helper_scopes(src, &mut module);
@@ -136,6 +148,8 @@ fn attach_helper_scopes(src: &str, module: &mut PtxModule<'_>) {
 struct Parser<'a, 't> {
   tokens: &'t [Token<'a>],
   pos: usize,
+  liveness_entry: bool,
+  liveness_func: bool,
 }
 
 #[derive(Debug)]
@@ -625,7 +639,7 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
-    let (instructions, inst_scopes, blocks, loops, rpo) =
+    let (instructions, inst_scopes, blocks, loops, rpo, idom) =
       build_cfg_and_loops(items, &scope_parents, &branch_targets);
     let scoped_regs = build_scoped_reg_index(
       &instructions,
@@ -634,15 +648,19 @@ impl<'a, 't> Parser<'a, 't> {
       &reg_decls,
       &entry_defined_regs,
     );
-    let max_live_32bit_regs = compute_max_live_32bit_regs(
-      &instructions,
-      &inst_scopes,
-      &blocks,
-      &rpo,
-      &scope_parents,
-      &reg_decls,
-      &entry_defined_regs,
-    );
+    let want_liveness = if is_entry { self.liveness_entry } else { self.liveness_func };
+    let max_live_32bit_regs = if want_liveness {
+      compute_max_live_32bit_regs(
+        &instructions,
+        &inst_scopes,
+        &blocks,
+        &rpo,
+        &scoped_regs,
+        &entry_defined_regs,
+      )
+    } else {
+      0
+    };
     let mut caps = KernelCaps::default();
     for b in &blocks {
       caps.max_loop_depth = caps.max_loop_depth.max(b.loop_depth);
@@ -695,6 +713,7 @@ impl<'a, 't> Parser<'a, 't> {
       blocks,
       loops,
       rpo,
+      idom,
       caps,
       helper_scopes: Vec::new(),
     }))

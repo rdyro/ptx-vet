@@ -30,7 +30,7 @@ impl Rule for SmemBankConflictSimRule {
     if !has_smem_op {
       return Vec::new();
     }
-    let plan = WarpCompactPlan::build(kernel);
+    let plan = WarpCompactPlan::build(kernel, false);
     let cta_threads = kernel.directives.threads_per_cta().unwrap_or(0);
     let (probes, n_probes) = probe_warps(cta_threads);
     let mut first_warn: Option<Vec<Finding>> = None;

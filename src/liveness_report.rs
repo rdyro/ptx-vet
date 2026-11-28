@@ -115,8 +115,7 @@ pub fn analyze_reg_pressure(kernel: &KernelIr<'_>, arch: Arch) -> RegPressureRep
     &kernel.inst_scopes,
     &kernel.blocks,
     &kernel.rpo,
-    &kernel.scope_parents,
-    &kernel.reg_decls,
+    &kernel.scoped_regs,
     &kernel.entry_defined_regs,
     false,
   );

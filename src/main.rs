@@ -8,15 +8,15 @@ use std::sync::Mutex;
 
 use ptx_vet::ir::{Arch, KernelIr};
 use ptx_vet::liveness_report::{analyze_reg_pressure, RegPressureReport};
-use ptx_vet::parser::parse_ptx;
+use ptx_vet::parser::parse_ptx_no_liveness;
 use ptx_vet::reg_alloc::allocate_registers;
 use ptx_vet::report::{json_escape, VetReport};
 use ptx_vet::rules::custom::parse_rule_file;
-use ptx_vet::rules::{Profile, Severity};
+use ptx_vet::rules::{default_rules, Profile, Rule, Severity};
 use ptx_vet::stage_timeline::{analyze_stage_timeline, StageTimelineReport};
 use ptx_vet::tc_layout::{analyze_tc_fragments, TcLayoutReport};
 use ptx_vet::warp_sim::{analyze_warp_smem, diff_warp_layouts, WarpAnalysis};
-use ptx_vet::{all_rule_metadata, vet_ptx, VetOptions};
+use ptx_vet::{all_rule_metadata, vet_ptx_with_rules, VetOptions};
 
 fn print_usage() {
   eprintln!(
@@ -394,7 +394,7 @@ where
   F: Fn(&KernelIr<'_>, Arch) -> R + Sync,
 {
   let analyze_src = |src: &str, prefix: &str| -> Result<(Vec<R>, usize), String> {
-    let module = parse_ptx(src).map_err(|e| format!("{prefix}{e}"))?;
+    let module = parse_ptx_no_liveness(src).map_err(|e| format!("{prefix}{e}"))?;
     if module.kernels.is_empty() && module.version.is_none() {
       return Err(format!("{prefix}input contains no PTX directives or kernels"));
     }
@@ -480,6 +480,10 @@ where
 }
 
 fn run_vet(cli: &Cli) -> ExitCode {
+  let mut rules: Vec<Box<dyn Rule>> = default_rules();
+  for custom in &cli.opts.custom_rules {
+    rules.push(Box::new(custom.clone()));
+  }
   if cli.input_paths.len() <= 1 {
     let src = match read_single_input(cli.input_paths.first().map(String::as_str)) {
       Ok(s) => s,
@@ -488,7 +492,7 @@ fn run_vet(cli: &Cli) -> ExitCode {
         return ExitCode::from(2);
       }
     };
-    let report = match vet_ptx(&src, &cli.opts) {
+    let report = match vet_ptx_with_rules(&src, &cli.opts, &rules) {
       Ok(r) => r,
       Err(e) => {
         eprintln!("error: {e}");
@@ -509,7 +513,7 @@ fn run_vet(cli: &Cli) -> ExitCode {
 
   let results: Vec<Result<(String, VetReport), String>> = parallel_map(&cli.input_paths, cli.jobs, |path| {
     let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-    let report = vet_ptx(&src, &cli.opts).map_err(|e| format!("error in '{path}': {e}"))?;
+    let report = vet_ptx_with_rules(&src, &cli.opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
     if report.kernels.is_empty() && report.ptx_version.is_none() {
       return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
     }
@@ -659,7 +663,7 @@ fn main() -> ExitCode {
           return ExitCode::from(2);
         }
       };
-      if res.kernels.is_empty() && parse_ptx(&src).map_or(true, |m| m.version.is_none()) {
+      if res.kernels.is_empty() && parse_ptx_no_liveness(&src).map_or(true, |m| m.version.is_none()) {
         eprintln!("error: input contains no PTX directives or kernels");
         return ExitCode::from(2);
       }

@@ -358,18 +358,28 @@ impl Rule for F32FmaLoopMissedTcRule {
         Some(DataType::F16x2 | DataType::Bf16x2) => (2, true),
         _ => return None,
       };
-      let mul_a_is_reg = inst.operands.get(1).is_some_and(|o| !o.regs().is_empty());
-      let mul_b_is_reg = inst.operands.get(2).is_some_and(|o| !o.regs().is_empty());
+      let op_has_reg = |op: &Operand<'_>| {
+        let mut found = false;
+        op.for_each_reg(|_| found = true);
+        found
+      };
+      let mul_a_is_reg = inst.operands.get(1).is_some_and(op_has_reg);
+      let mul_b_is_reg = inst.operands.get(2).is_some_and(op_has_reg);
       if mul_a_is_reg && mul_b_is_reg { Some((weight, is_16bit)) } else { None }
     };
 
+    let mut fma_defs = vec![false; kernel.scoped_regs.num_regs];
+    let mut fma_def_list: Vec<usize> = Vec::new();
     for lp in &kernel.loops {
       if is_mbarrier_spin_loop(kernel, lp) {
         continue;
       }
       // Pass 1: collect all FMA destinations (scoped!) and propagate across `mov` aliases,
       // and detect narrow FP16/BF16/FP8/FP6/FP4/INT8 unpack converts so packed 128-bit loads count actual lanes.
-      let mut fma_defs: HashSet<usize> = HashSet::new();
+      for &id in &fma_def_list {
+        fma_defs[id] = false;
+      }
+      fma_def_list.clear();
       let mut loop_insts: Vec<(usize, &Instruction<'_>)> = Vec::new();
       let mut min_elem_bits = 32u32;
       let mut bit_unpacked_16 = false;
@@ -389,7 +399,10 @@ impl Rule for F32FmaLoopMissedTcRule {
             }
             inst.for_each_dst_reg(|d| {
               if let Some(id) = kernel.scoped_regs.lookup(d, sc) {
-                fma_defs.insert(id);
+                if !fma_defs[id] {
+                  fma_defs[id] = true;
+                  fma_def_list.push(id);
+                }
               }
             });
           } else if inst.opcode == "cvt" {
@@ -430,7 +443,7 @@ impl Rule for F32FmaLoopMissedTcRule {
         }
       }
       let bit_unpacked_4 = has_prmt && has_nibble_unpack;
-      if fma_defs.is_empty() {
+      if fma_def_list.is_empty() {
         continue;
       }
       for &(idx, inst) in &loop_insts {
@@ -440,7 +453,7 @@ impl Rule for F32FmaLoopMissedTcRule {
             let mut src_hit = false;
             src.for_each_reg(|r| {
               if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-                if fma_defs.contains(&id) {
+                if fma_defs[id] {
                   src_hit = true;
                 }
               }
@@ -448,7 +461,10 @@ impl Rule for F32FmaLoopMissedTcRule {
             if src_hit {
               dst.for_each_reg(|d| {
                 if let Some(id) = kernel.scoped_regs.lookup(d, sc) {
-                  fma_defs.insert(id);
+                  if !fma_defs[id] {
+                    fma_defs[id] = true;
+                    fma_def_list.push(id);
+                  }
                 }
               });
             }
@@ -476,7 +492,7 @@ impl Rule for F32FmaLoopMissedTcRule {
           if let Some(op3) = inst.operands.get(3) {
             op3.for_each_reg(|a| {
               if let Some(id) = kernel.scoped_regs.lookup(a, sc) {
-                if fma_defs.contains(&id) {
+                if fma_defs[id] {
                   addend_hit = true;
                 }
               }

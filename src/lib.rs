@@ -14,7 +14,7 @@ pub mod warp_sim;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::Arch;
-use crate::parser::{parse_ptx, ParseError};
+use crate::parser::{parse_ptx_opts, ParseError};
 use crate::report::VetReport;
 use crate::rules::custom::{CustomRuleSpec, LoadedRuleFile};
 use crate::rules::{default_rules, ArchContext, Finding, Profile, Rule, RuleTier, Severity};
@@ -82,7 +82,7 @@ pub fn vet_ptx_with_rules(
   opts: &VetOptions,
   rules: &[Box<dyn Rule>],
 ) -> Result<VetReport, ParseError> {
-  let module = parse_ptx(src)?;
+  let module = parse_ptx_opts(src, true, opts.check_device_funcs)?;
   let arch = opts.arch_override.unwrap_or(module.arch);
   let ctx = ArchContext { arch };
 
