@@ -6,9 +6,9 @@ Zero-dependency static verifier for raw [PTX](https://docs.nvidia.com/cuda/paral
 
 ## Interactive Guide
 
-**[Read the Live Interactive Guide: PTX Verification in Practice](https://rdyro.github.io/ptx-vet/)** (source: [`docs/guide.html`](docs/guide.html))
+**[Download the Interactive Guide (`ptx-vet-guide.html`)](https://github.com/rdyro/ptx-vet/releases/download/guide/ptx-vet-guide.html)** and click the downloaded file to open it in your local browser (source: [`docs/guide.html`](docs/guide.html)).
 
-A self-contained, single-file interactive handbook hosted via GitHub Pages (`.github/workflows/pages.yml`):
+A self-contained, single-file interactive handbook auto-attached as a rolling GitHub Release asset by `.github/workflows/guide-release.yml`:
 
 - **Architecture & Profiles**: IR pipeline, CFG/loop/liveness passes, verification profiles, and SM target matrix.
 - **Interactive Rule Explorer**: searchable, filterable reference for all 38 built-in rules (37 static + `ptxas-physical-spill`).
@@ -223,7 +223,7 @@ reports = vet_mgpu_kernel(fn, x, y, profile="strict", rules_files=["rules/exampl
 
 ## Companion Files
 
-- [`docs/guide.html`](docs/guide.html) ([live site](https://rdyro.github.io/ptx-vet/)): self-contained interactive handbook (rule explorer, 32-lane SMEM bank lab, live TOML workbench, and case study).
+- [`docs/guide.html`](docs/guide.html) ([direct download](https://github.com/rdyro/ptx-vet/releases/download/guide/ptx-vet-guide.html)): self-contained interactive handbook (rule explorer, 32-lane SMEM bank lab, live TOML workbench, and case study).
 - `SKILL.md`: agent workflow reference for PTX editing and verification loops.
 - `rules/example.toml`: starter declarative rule and `[config]` override template.
 - `experiments/rms_norm_sm120a/` and `experiments/mma_gemm_sm120a/`: raw PTX 8.8 `sm_120a` example kernels.
