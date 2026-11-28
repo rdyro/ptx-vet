@@ -135,8 +135,10 @@ pub fn vet_ptx_with_rules(
       .map(|k| (k.name.to_string(), k.directives.threads_per_cta().unwrap_or(256)))
       .collect();
     let ptxas_src: std::borrow::Cow<'_, str> = if let Some(ov) = opts.arch_override {
-      if ov != module.arch {
-        std::borrow::Cow::Owned(rewrite_ptx_target_for_ptxas(src, ov))
+      let need_ver = min_ptx_version_for_arch(ov);
+      let ver_too_old = module.version.is_some_and(|v| v < need_ver);
+      if ov != module.arch || ver_too_old {
+        std::borrow::Cow::Owned(rewrite_ptx_target_for_ptxas(src, ov, module.version))
       } else {
         std::borrow::Cow::Borrowed(src)
       }
@@ -258,20 +260,127 @@ pub fn all_rule_metadata(extra: &[CustomRuleSpec]) -> Vec<RuleMeta> {
   out
 }
 
-fn rewrite_ptx_target_for_ptxas(src: &str, arch: Arch) -> String {
+fn min_ptx_version_for_arch(arch: Arch) -> (u32, u32) {
+  match arch.sm {
+    0..=75 => (6, 3),
+    76..=80 => (7, 0),
+    81..=86 => (7, 1),
+    87 => (7, 4),
+    88..=89 => (7, 8),
+    90 => if arch.suffix.is_some() { (8, 0) } else { (7, 8) },
+    91..=101 => (8, 6),
+    102..=119 => (8, 8),
+    120 => (8, 7),
+    121..=129 => (8, 8),
+    _ => (9, 0),
+  }
+}
+
+fn rewrite_ptx_target_for_ptxas(src: &str, arch: Arch, cur_ver: Option<(u32, u32)>) -> String {
   let label = arch.label();
-  let mut out = String::with_capacity(src.len() + 16);
-  for line in src.split_inclusive('\n') {
-    let trimmed = line.trim_start();
-    if let Some(rest) = trimmed.strip_prefix(".target") {
-      if rest.starts_with(char::is_whitespace) {
-        let indent = &line[..line.len() - trimmed.len()];
-        let nl = if line.ends_with('\n') { "\n" } else { "" };
-        out.push_str(&format!("{indent}.target {label}{nl}"));
-        continue;
+  let min_ver = min_ptx_version_for_arch(arch);
+  let bump_ver = cur_ver.is_some_and(|v| v < min_ver);
+  let b = src.as_bytes();
+  let len = b.len();
+  let mut edits: Vec<(usize, usize, String)> = Vec::new();
+  let mut i = 0usize;
+  let is_id = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'$');
+  let skip_ws_comments = |mut p: usize| -> usize {
+    while p < len {
+      if b[p].is_ascii_whitespace() {
+        p += 1;
+      } else if p + 1 < len && b[p] == b'/' && b[p + 1] == b'/' {
+        p += 2;
+        while p < len && b[p] != b'\n' {
+          p += 1;
+        }
+      } else if p + 1 < len && b[p] == b'/' && b[p + 1] == b'*' {
+        p += 2;
+        while p + 1 < len && !(b[p] == b'*' && b[p + 1] == b'/') {
+          p += 1;
+        }
+        p = (p + 2).min(len);
+      } else {
+        break;
       }
     }
-    out.push_str(line);
+    p
+  };
+  while i < len {
+    i = skip_ws_comments(i);
+    if i >= len {
+      break;
+    }
+    if b[i] == b'"' {
+      i += 1;
+      while i < len {
+        if b[i] == b'\\' && i + 1 < len {
+          i += 2;
+        } else if b[i] == b'"' {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if b[i] == b'.' {
+      let start = i;
+      while i < len && is_id(b[i]) {
+        i += 1;
+      }
+      let kw = &src[start..i];
+      if kw == ".version" && bump_ver {
+        let p = skip_ws_comments(i);
+        let mut q = p;
+        while q < len && (b[q].is_ascii_digit() || b[q] == b'.') {
+          q += 1;
+        }
+        if q > p {
+          edits.push((p, q, format!("{}.{}", min_ver.0, min_ver.1)));
+          i = q;
+        }
+      } else if kw == ".target" {
+        let mut p = i;
+        loop {
+          p = skip_ws_comments(p);
+          let ts = p;
+          while p < len && is_id(b[p]) {
+            p += 1;
+          }
+          if p == ts {
+            break;
+          }
+          if Arch::parse(&src[ts..p]).is_some() {
+            edits.push((ts, p, label.clone()));
+          }
+          let after = skip_ws_comments(p);
+          if after < len && b[after] == b',' {
+            p = after + 1;
+          } else {
+            break;
+          }
+        }
+        i = p;
+      }
+      continue;
+    }
+    i += 1;
   }
+  if edits.is_empty() {
+    return src.to_string();
+  }
+  edits.sort_by_key(|(s, e, _)| (*s, *e));
+  let mut out = String::with_capacity(src.len() + 16);
+  let mut cur = 0usize;
+  for (s, e, rep) in edits {
+    if s >= cur {
+      out.push_str(&src[cur..s]);
+      out.push_str(&rep);
+      cur = e;
+    }
+  }
+  out.push_str(&src[cur..]);
   out
 }

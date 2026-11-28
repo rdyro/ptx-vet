@@ -134,7 +134,9 @@ struct ScannedRegDecl {
   span_start: usize,
   span_end: usize,
   scope_id: usize,
-  class: RegClass,
+  /// `Some(class)` for allocatable `.reg` declarations; `None` for kept `.reg` (vector/unsupported)
+  /// or non-register symbol declarations (`.shared`/`.local`/`.param`/`.const`/`.global`) that shadow outer regs.
+  class: Option<RegClass>,
   exact_names: Vec<String>,
   param_decls: Vec<(String, u32)>,
 }
@@ -153,6 +155,7 @@ struct ScannedKernel {
   scope_parents: Vec<Option<usize>>,
   decls: Vec<ScannedRegDecl>,
   kept_names: BTreeSet<String>,
+  header_reg_params: Vec<(String, u32)>,
   kept_vregs: u32,
   refs: Vec<ScannedRegRef>,
 }
@@ -195,6 +198,13 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok<'_>> {
     }
     if b.is_ascii_whitespace() {
       i += 1;
+      continue;
+    }
+    if b == b'#' {
+      i += 1;
+      while i < len && bytes[i] != b'\n' {
+        i += 1;
+      }
       continue;
     }
     if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
@@ -280,6 +290,7 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
     }
     i += 1;
     let mut paren_depth = 0usize;
+    let mut header_reg_params: Vec<(String, u32)> = Vec::new();
     while i < n {
       match toks[i] {
         SpanTok::Punct(b'(', _, _) => {
@@ -289,6 +300,37 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
         SpanTok::Punct(b')', _, _) => {
           paren_depth = paren_depth.saturating_sub(1);
           i += 1;
+        }
+        SpanTok::Ident(s, _, _, _) if paren_depth > 0 && (s == ".reg" || s.starts_with(".reg.")) => {
+          let mut class: Option<RegClass> = None;
+          let mut vec_mult = 1u32;
+          if let Some(rest) = s.strip_prefix(".reg.") {
+            for part in rest.split('.') {
+              if matches!(part, "v2" | "v4" | "v8") {
+                vec_mult = part[1..].parse().unwrap_or(1);
+              } else if let Some(c) = RegClass::from_ptx_type(&format!(".{part}")) {
+                class = Some(c);
+              }
+            }
+          }
+          i += 1;
+          while i < n && !matches!(toks[i], SpanTok::Punct(b',' | b')', _, _)) {
+            if let SpanTok::Ident(t, _, _, _) = toks[i] {
+              if t.starts_with('.') {
+                for part in t.trim_start_matches('.').split('.') {
+                  if matches!(part, "v2" | "v4" | "v8") {
+                    vec_mult = part[1..].parse().unwrap_or(1);
+                  } else if let Some(c) = RegClass::from_ptx_type(&format!(".{part}")) {
+                    class = Some(c);
+                  }
+                }
+              } else {
+                let slots = class.map_or(1, RegClass::slots_32b).saturating_mul(vec_mult);
+                header_reg_params.push((t.to_string(), slots));
+              }
+            }
+            i += 1;
+          }
         }
         SpanTok::Punct(b';', _, _) if paren_depth == 0 => {
           i += 1;
@@ -305,6 +347,8 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
           let mut refs = Vec::new();
           let mut brace_depth = 1usize;
           let mut at_stmt_start = true;
+          let mut cur_opcode: Option<&str> = None;
+          let mut seen_comma_in_stmt = false;
 
           while i < n && brace_depth > 0 {
             let cur_scope = *scope_stack.last().unwrap_or(&0);
@@ -324,10 +368,19 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
                 brace_depth -= 1;
                 scope_stack.pop();
                 at_stmt_start = true;
+                cur_opcode = None;
+                seen_comma_in_stmt = false;
                 i += 1;
               }
               SpanTok::Punct(b';' | b':', _, _) => {
                 at_stmt_start = true;
+                cur_opcode = None;
+                seen_comma_in_stmt = false;
+                i += 1;
+              }
+              SpanTok::Punct(b',', _, _) => {
+                seen_comma_in_stmt = true;
+                at_stmt_start = false;
                 i += 1;
               }
               // Line-oriented debug directives have no trailing `;` and preserve `at_stmt_start`.
@@ -352,6 +405,63 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
                   }
                 }
                 at_stmt_start = true;
+                cur_opcode = None;
+                seen_comma_in_stmt = false;
+              }
+              // Memory/param declarations inside the kernel body: skip rewriting and record names as non-reg shadows.
+              SpanTok::Ident(s, _, _, _)
+                if at_stmt_start
+                  && matches!(
+                    s.trim_start_matches('.').split('.').next(),
+                    Some("shared" | "local" | "param" | "const" | "global" | "extern" | "visible")
+                  ) =>
+              {
+                i += 1;
+                let mut shadow_names = Vec::new();
+                let mut bracket_depth = 0usize;
+                let mut saw_eq = false;
+                while i < n {
+                  match toks[i] {
+                    SpanTok::Punct(b';', _, _) => {
+                      i += 1;
+                      break;
+                    }
+                    SpanTok::Punct(b'[', _, _) => {
+                      bracket_depth += 1;
+                      i += 1;
+                    }
+                    SpanTok::Punct(b']', _, _) => {
+                      bracket_depth = bracket_depth.saturating_sub(1);
+                      i += 1;
+                    }
+                    SpanTok::Punct(b'=', _, _) => {
+                      saw_eq = true;
+                      i += 1;
+                    }
+                    SpanTok::Punct(b',', _, _) if bracket_depth == 0 => {
+                      saw_eq = false;
+                      i += 1;
+                    }
+                    SpanTok::Ident(t, _, _, _) if bracket_depth == 0 && !saw_eq && !t.starts_with('.') => {
+                      shadow_names.push(t.to_string());
+                      i += 1;
+                    }
+                    _ => i += 1,
+                  }
+                }
+                if !shadow_names.is_empty() {
+                  decls.push(ScannedRegDecl {
+                    span_start: 0,
+                    span_end: 0,
+                    scope_id: cur_scope,
+                    class: None,
+                    exact_names: shadow_names,
+                    param_decls: Vec::new(),
+                  });
+                }
+                at_stmt_start = true;
+                cur_opcode = None;
+                seen_comma_in_stmt = false;
               }
               SpanTok::Ident(s, reg_start, _, _)
                 if at_stmt_start && (s == ".reg" || s.starts_with(".reg.")) =>
@@ -413,33 +523,56 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
                   }
                 }
                 at_stmt_start = true;
+                cur_opcode = None;
+                seen_comma_in_stmt = false;
                 let has_any = !exact_names.is_empty() || !param_decls.is_empty();
                 if let Some(c) = class.filter(|_| !unsupported && has_any) {
                   decls.push(ScannedRegDecl {
                     span_start: reg_start,
                     span_end,
                     scope_id: cur_scope,
-                    class: c,
+                    class: Some(c),
                     exact_names,
                     param_decls,
                   });
-                } else {
+                } else if has_any {
                   let slots = class.map_or(1, RegClass::slots_32b).saturating_mul(vec_mult);
-                  for name in exact_names {
+                  for name in &exact_names {
                     kept_vregs = kept_vregs.saturating_add(slots);
-                    kept_names.insert(name);
+                    kept_names.insert(name.clone());
                   }
-                  for (pfx, cnt) in param_decls {
+                  for (pfx, cnt) in &param_decls {
                     kept_vregs = kept_vregs.saturating_add(cnt.saturating_mul(slots));
-                    kept_names.insert(pfx);
+                    kept_names.insert(pfx.clone());
                   }
+                  decls.push(ScannedRegDecl {
+                    span_start: reg_start,
+                    span_end,
+                    scope_id: cur_scope,
+                    class: None,
+                    exact_names,
+                    param_decls,
+                  });
                 }
               }
               SpanTok::Ident(s, start, end, _) => {
-                // Skip labels (`L_foo:`) and dotted opcodes/directives.
+                // Skip labels (`L_foo:`), dotted directives, opcodes, and branch targets.
                 let is_label = i + 1 < n && matches!(toks[i + 1], SpanTok::Punct(b':', _, _));
+                let is_pred_tok = i > 0
+                  && (matches!(toks[i - 1], SpanTok::Punct(b'@', _, _))
+                    || (i >= 2
+                      && matches!(toks[i - 1], SpanTok::Punct(b'!', _, _))
+                      && matches!(toks[i - 2], SpanTok::Punct(b'@', _, _))));
                 if !is_label && !s.starts_with('.') {
-                  refs.push(ScannedRegRef { start, end, scope_id: cur_scope, raw: s.to_string() });
+                  if !is_pred_tok && cur_opcode.is_none() {
+                    cur_opcode = Some(s.split('.').next().unwrap_or(s));
+                  } else {
+                    let is_bra_target = matches!(cur_opcode, Some("bra"))
+                      || (matches!(cur_opcode, Some("brx")) && seen_comma_in_stmt);
+                    if !is_bra_target {
+                      refs.push(ScannedRegRef { start, end, scope_id: cur_scope, raw: s.to_string() });
+                    }
+                  }
                 }
                 at_stmt_start = false;
                 i += 1;
@@ -455,6 +588,7 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
             scope_parents,
             decls,
             kept_names,
+            header_reg_params,
             kept_vregs,
             refs,
           });
@@ -480,7 +614,7 @@ fn resolve_decl_scope(
         continue;
       }
       if d.exact_names.iter().any(|n| n == canon) {
-        return Some((scope_id, d.class));
+        return d.class.map(|c| (scope_id, c));
       }
       if first_digit < canon.len() {
         for cut in first_digit..canon.len() {
@@ -491,7 +625,7 @@ fn resolve_decl_scope(
           if let Ok(idx) = suffix.parse::<u32>() {
             let prefix = &canon[..cut];
             if d.param_decls.iter().any(|(p, cnt)| p == prefix && idx < *cnt) {
-              return Some((scope_id, d.class));
+              return d.class.map(|c| (scope_id, c));
             }
           }
         }
@@ -669,10 +803,13 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       *entry = (*entry).max(c + 1);
     }
 
-    // Choose non-colliding pool prefixes against `.func` params and any kept (unallocated) decls.
+    // Choose non-colliding pool prefixes against `.func` input/return params and any kept decls.
     let mut reserved: BTreeSet<String> = sk.kept_names.clone();
     for &p in &kernel.entry_defined_regs {
       reserved.insert(p.to_string());
+    }
+    for (p, _) in &sk.header_reg_params {
+      reserved.insert(p.clone());
     }
     let class_prefixes: BTreeMap<RegClass, String> = class_counts
       .keys()
@@ -703,6 +840,11 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       let slots = kernel.reg_decls.resolve(&kernel.scope_parents, 0, p).map_or(1, |(_, s, _)| s);
       after_vregs = after_vregs.saturating_add(slots);
     }
+    for (p, slots) in &sk.header_reg_params {
+      if !entry_set.contains(p.as_str()) {
+        after_vregs = after_vregs.saturating_add(*slots);
+      }
+    }
     for (&cls, &cnt) in &class_counts {
       after_vregs = after_vregs.saturating_add(cnt.saturating_mul(cls.slots_32b()));
       decl_block.push_str(&format!("\n  .reg {} {}<{}>;", cls.ptx_decl_type(), class_prefixes[&cls], cnt));
@@ -712,7 +854,9 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       edits.push((sk.body_open_after, sk.body_open_after, decl_block));
     }
     for d in &sk.decls {
-      edits.push((d.span_start, d.span_end, String::new()));
+      if d.class.is_some() {
+        edits.push((d.span_start, d.span_end, String::new()));
+      }
     }
 
     for rref in &sk.refs {
@@ -844,7 +988,17 @@ impl Rule for ScopedRegCollisionRule {
           continue;
         }
         for &s in &b.succs {
-          let s_in_helper = kernel.blocks[s]
+          // Follow empty fallthrough blocks (e.g. consecutive labels `L_a: L_b:`) before testing `is_in_helper`.
+          let mut cur = s;
+          let mut steps = 0usize;
+          while kernel.blocks[cur].inst_range.is_empty() && steps < kernel.blocks.len() {
+            let Some(&next) = kernel.blocks[cur].succs.first() else {
+              break;
+            };
+            cur = next;
+            steps += 1;
+          }
+          let s_in_helper = kernel.blocks[cur]
             .inst_range
             .clone()
             .next()

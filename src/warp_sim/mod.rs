@@ -138,10 +138,10 @@ pub(crate) fn matrix_smem_geometry(inst: &crate::ir::Instruction<'_>) -> (u32, u
   } else {
     1
   };
-  let is_8b_row = inst.has_exact_mod("m16n8") || inst.has_exact_mod("b4x16_p64");
+  let is_8b_row = inst.has_exact_mod("b4x16_p64");
   let row_bytes = if is_8b_row { 8u32 } else { 16u32 };
   let align = u64::from(row_bytes);
-  let lanes_per_x = if inst.has_exact_mod("m16n16") || inst.has_exact_mod("m16n8") { 16usize } else { 8usize };
+  let lanes_per_x = if inst.has_exact_mod("m16n16") { 16usize } else { 8usize };
   let total_lanes = (x_mult * lanes_per_x).min(32);
   let mat_mask = if total_lanes >= 32 { 0xFFFF_FFFFu32 } else { (1u32 << total_lanes) - 1 };
   let groups = total_lanes.div_ceil(8).min(4);
@@ -308,10 +308,20 @@ pub(crate) fn propagate_to_succs<'a>(
   let mut skip_target: Option<&str> = None;
   if let Some(last_idx) = b.inst_range.end.checked_sub(1).filter(|&i| i >= b.inst_range.start) {
     let last = &kernel.instructions[last_idx];
-    if matches!(last.opcode, "ret" | "exit" | "trap")
-      && sim.active_mask_for(last, kernel.inst_scopes[last_idx]) == 0xFFFF_FFFFu32
-    {
-      return Vec::new();
+    if matches!(last.opcode, "ret" | "exit" | "trap") {
+      let uniform_exit = match &last.predicate {
+        None => true,
+        Some(p) => sim
+          .lookup(p.reg, kernel.inst_scopes[last_idx])
+          .is_some_and(|pid| {
+            sim.state.pred_known[pid]
+              && (if p.negated { !sim.state.pred_mask[pid] } else { sim.state.pred_mask[pid] })
+                == 0xFFFF_FFFFu32
+          }),
+      };
+      if uniform_exit {
+        return Vec::new();
+      }
     }
     if last.opcode == "bra" {
       if let (Some(p), Some(Operand::Ident(target))) = (&last.predicate, last.operands.first()) {

@@ -114,7 +114,7 @@ fn json_array<T>(items: &[T], fmt: impl Fn(&T) -> String) -> String {
 
 fn split_flag_value(args: &[String], i: usize) -> Option<(&str, Option<&str>)> {
   let arg = args.get(i)?.as_str();
-  if arg.starts_with("--") && arg != "--" {
+  if arg.starts_with("--") && arg != "--" && !arg.starts_with("--=") {
     if let Some((flag, val)) = arg.split_once('=') {
       return Some((flag, Some(val)));
     }

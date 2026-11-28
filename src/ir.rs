@@ -834,7 +834,7 @@ impl<'a> Instruction<'a> {
     }
     if matches!(
       self.opcode,
-      "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "membar" | "ret" | "exit" | "trap" | "cp" | "red" | "nanosleep" | "setmaxnreg" | "prefetch" | "prefetchu"
+      "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "membar" | "ret" | "exit" | "trap" | "cp" | "red" | "nanosleep" | "setmaxnreg" | "prefetch" | "prefetchu" | "stackrestore"
     ) {
       return;
     }
@@ -902,7 +902,7 @@ impl<'a> Instruction<'a> {
     } else {
       !matches!(
         self.opcode,
-        "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "membar" | "ret" | "exit" | "trap" | "cp" | "red" | "nanosleep" | "setmaxnreg" | "prefetch" | "prefetchu"
+        "st" | "bra" | "brx" | "bar" | "barrier" | "fence" | "membar" | "ret" | "exit" | "trap" | "cp" | "red" | "nanosleep" | "setmaxnreg" | "prefetch" | "prefetchu" | "stackrestore"
       ) && !matches!(self.operands.first(), Some(Operand::Mem { .. }))
     };
     let start = usize::from(first_is_dst);

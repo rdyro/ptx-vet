@@ -4,6 +4,21 @@ use crate::rules::pipeline::{
 };
 use crate::rules::{ArchContext, Finding, Rule, RuleTier, Severity};
 
+fn effective_smem_bytes(kernel: &KernelIr<'_>) -> u64 {
+  kernel
+    .shared_bytes
+    .max(kernel.shared_decls.iter().fold(0u64, |acc, d| acc.saturating_add(d.bytes)))
+}
+
+fn is_small_reduction_meta(kernel: &KernelIr<'_>, count: usize) -> bool {
+  let eff_smem = effective_smem_bytes(kernel);
+  !kernel.caps.has_any_tensor_core()
+    && eff_smem > 0
+    && eff_smem <= 8192
+    && count <= 2
+    && kernel.instructions.iter().any(|i| i.opcode == "shfl" && i.has_mod("sync"))
+}
+
 pub struct LocalMemSpillRule;
 
 impl Rule for LocalMemSpillRule {
@@ -113,15 +128,8 @@ impl Rule for NarrowSmemStoreRule {
       let thresh = if is_outer { 4 } else { loop_threshold };
       if unpred_narrow.len() >= thresh {
         let first = unpred_narrow[0];
-        let eff_smem = kernel
-          .shared_bytes
-          .max(kernel.shared_decls.iter().fold(0u64, |acc, d| acc.saturating_add(d.bytes)));
-        let is_small_reduction_meta = !kernel.caps.has_any_tensor_core()
-          && eff_smem > 0
-          && eff_smem <= 8192
-          && unpred_narrow.len() <= 2
-          && kernel.instructions.iter().any(|i| i.opcode == "shfl" && i.has_mod("sync"));
-        if !is_outer && !is_small_reduction_meta {
+        let is_small_meta = is_small_reduction_meta(kernel, unpred_narrow.len());
+        if !is_outer && !is_small_meta {
           return vec![Finding {
             rule_id: self.id().into(),
             severity: Severity::Reject,
@@ -266,13 +274,9 @@ impl Rule for NarrowGmemInLoopRule {
       }
       if scalar.len() >= 2 || (scalar.len() == 1 && !kernel.caps.has_tma && !kernel.caps.has_cp_async) {
         let first = scalar[0];
-        let is_small_reduction_meta = !kernel.caps.has_any_tensor_core()
-          && kernel.shared_bytes > 0
-          && kernel.shared_bytes <= 8192
-          && scalar.len() <= 2
-          && scalar.iter().all(|i| i.transfer_bits() == 32)
-          && kernel.instructions.iter().any(|i| i.opcode == "shfl" && i.has_mod("sync"));
-        if is_small_reduction_meta {
+        let is_small_meta =
+          is_small_reduction_meta(kernel, scalar.len()) && scalar.iter().all(|i| i.transfer_bits() == 32);
+        if is_small_meta {
           if best_warn.is_none() {
             best_warn = Some((first, scalar.len()));
           }
@@ -507,13 +511,9 @@ impl Rule for ManualGmemToSmemRule {
     };
     if let Some(offenders) = offenders {
       let first = offenders[0];
-      let is_small_reduction_meta = !kernel.caps.has_any_tensor_core()
-        && kernel.shared_bytes > 0
-        && kernel.shared_bytes <= 8192
-        && offenders.len() <= 2
-        && offenders.iter().all(|h| h.transfer_bits() <= 32)
-        && kernel.instructions.iter().any(|i| i.opcode == "shfl" && i.has_mod("sync"));
-      let sev = if is_small_reduction_meta { Severity::Warn } else { Severity::Reject };
+      let is_small_meta =
+        is_small_reduction_meta(kernel, offenders.len()) && offenders.iter().all(|h| h.transfer_bits() <= 32);
+      let sev = if is_small_meta { Severity::Warn } else { Severity::Reject };
       let async_hw = if ctx.arch.has_tma() {
         "TMA (cp.async.bulk.tensor) or cp.async.cg.shared.global"
       } else {
@@ -791,9 +791,10 @@ impl Rule for StreamingGmemL1PolicyRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    let eff_smem = kernel
-      .shared_bytes
-      .max(kernel.shared_decls.iter().fold(0u64, |acc, d| acc.saturating_add(d.bytes)));
+    let eff_smem = effective_smem_bytes(kernel);
+    if !kernel.caps.has_any_tensor_core() && eff_smem < 16384 {
+      return Vec::new();
+    }
     let has_streaming_hint = |i: &Instruction<'_>| {
       i.has_exact_mod("cs")
         || i.has_exact_mod("lu")

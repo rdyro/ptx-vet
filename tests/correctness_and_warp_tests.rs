@@ -1592,3 +1592,105 @@ L_main:
   );
   assert!(!has_rule(&legit_restored, "loop-ptr-reg-clobber", Severity::Reject));
 }
+
+#[test]
+fn code_rigor_r2_regressions_fabs_mask_dyn_ret_symexpr_setp4_and_extern_reset() {
+  // 1. `and.b64 %rd0, %rd1, 0x7fffffffffffffff` inside a loop must NOT overflow `c + 1` in debug mode.
+  let fabs_loop = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_fabs(.param .u64 p_x)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<4>;
+  .reg .b64 %rd<4>;
+  ld.param.u64 %rd0, [p_x];
+  mov.u32 %r0, 0;
+L_lp:
+  ld.global.b64 %rd1, [%rd0];
+  and.b64 %rd2, %rd1, 0x7fffffffffffffff;
+  st.global.b64 [%rd0], %rd2;
+  add.u64 %rd0, %rd0, 8;
+  add.u32 %r0, %r0, 1;
+  setp.lt.u32 %p0, %r0, 16;
+  @%p0 bra L_lp;
+  ret;
+}
+"#;
+  let _ = vet_ptx(fabs_loop, &VetOptions::default()).unwrap();
+
+  // 2. Dynamic `@%p0 ret;` must NOT drop subsequent blocks in warp_sim (`smem-bank-conflict-sim`).
+  let dyn_ret_bank = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_dyn_ret(.param .u32 p_n, .param .u64 p_out)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[4096];
+  .reg .pred %p<2>;
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<2>;
+  ld.param.u32 %r0, [p_n];
+  ld.param.u64 %rd0, [p_out];
+  mov.u32 %r1, %tid.x;
+  setp.ge.u32 %p0, %r1, %r0;
+  @%p0 ret;
+  and.b32 %r2, %r1, 31;
+  shl.b32 %r3, %r2, 7;
+  mov.u32 %r4, smem;
+  add.u32 %r4, %r4, %r3;
+  mov.u32 %r5, 0;
+L_lp:
+  ld.shared.u32 %r6, [%r4];
+  add.u32 %r5, %r5, 1;
+  setp.lt.u32 %p1, %r5, 8;
+  @%p1 bra L_lp;
+  st.global.u32 [%rd0], %r6;
+  ret;
+}
+"#;
+  assert!(has_rule(dyn_ret_bank, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 3. `Operand::SymExpr` (`mov.u32 %r0, smem+128`) and stale `.extern .texref` reset -> OOB caught!
+  let symexpr_oob = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.extern .texref tex0;
+.shared .b8 buf[128];
+.visible .entry k_symexpr()
+.reqntid 32, 1, 1
+{
+  .reg .u32 %r<2>;
+  mov.u32 %r0, buf+128;
+  st.shared.u32 [%r0], %r1;
+  ret;
+}
+"#;
+  assert!(has_rule(symexpr_oob, "smem-static-oob", Severity::Reject));
+
+  // 4. 4-operand NVCC-fused warp-boundary `setp.lt.and.u32` is warp-uniform -> PASS!
+  let setp4_uni = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry k_setp4(.param .u32 p_k)
+.reqntid 256, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<4>;
+  ld.param.u32 %r1, [p_k];
+  mov.u32 %r0, %tid.x;
+  setp.gt.u32 %p0, %r1, 0;
+  setp.lt.and.u32 %p1, %r0, 128, %p0;
+  @!%p1 bra L_skip;
+  bar.sync 1, 128;
+L_skip:
+  ret;
+}
+"#;
+  assert!(!has_rule(setp4_uni, "divergent-sync-hazard", Severity::Reject));
+}

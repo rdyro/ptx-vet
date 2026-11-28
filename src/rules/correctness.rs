@@ -632,7 +632,7 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
       flags |= 4;
     }
     let is_warp_boundary_setp = |i: &Instruction<'_>| -> bool {
-      if i.opcode != "setp" || i.operands.len() != 3 {
+      if i.opcode != "setp" || !matches!(i.operands.len(), 3 | 4) {
         return false;
       }
       let (imm, swapped) = if let Some(c) = i.operands[2].as_i64() {
@@ -655,15 +655,19 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
         false
       }
     };
+    let warp_setp = is_warp_boundary_setp(inst);
     if tid_x_warp_aligned
       && ((inst.opcode == "shr" && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|s| s >= 5))
         || (inst.opcode == "div"
           && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|d| d >= 32 && d % 32 == 0))
         || (inst.opcode == "and"
           && inst.operands.get(2).and_then(Operand::as_i64).is_some_and(|m| (m & 31) == 0))
-        || is_warp_boundary_setp(inst))
+        || warp_setp)
     {
       flags |= 8;
+      if warp_setp && inst.operands.len() == 4 {
+        flags |= 64;
+      }
     }
     if matches!(inst.opcode, "mov" | "cvt") && inst.operands.len() == 2 {
       flags |= 16;
@@ -690,7 +694,7 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
     if saw_lane_seed {
       flags |= 1;
     }
-    if saw_tid_x && (flags & 16) != 0 {
+    if saw_tid_x && ((flags & 16) != 0 || (flags & 8) != 0) {
       flags |= 2;
     }
     inst_flags[idx] = flags;
@@ -701,25 +705,38 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
   let nb = kernel.blocks.len();
   let mut div_out = vec![0u64; nb * words];
   let mut tid_out = vec![0u64; nb * words];
+  let mut non_tid_out = vec![0u64; nb * words];
   let mut cur_div = vec![0u64; words];
   let mut cur_tid = vec![0u64; words];
+  let mut cur_non_tid = vec![0u64; words];
 
-  let step_inst_div = |idx: usize, div: &mut [u64], tid: &mut [u64]| {
+  let step_inst_div = |idx: usize, div: &mut [u64], tid: &mut [u64], non_tid: &mut [u64]| {
     let flags = inst_flags[idx];
     let pid = pred_id[idx];
-    let pred_div = pid != u32::MAX && (div[(pid as usize) / 64] & (1u64 << ((pid as usize) % 64))) != 0;
+    let is_bit = |bits: &[u64], id: u32| (bits[(id as usize) / 64] & (1u64 << ((id as usize) % 64))) != 0;
+    let is_pure_tid = |id: u32| is_bit(tid, id) && !is_bit(non_tid, id);
+    let pred_div = pid != u32::MAX && is_bit(div, pid);
     let uses = &use_data[use_offs[idx] as usize..use_offs[idx + 1] as usize];
     let defs = &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize];
     let makes_uniform = (flags & 4) != 0;
     let shift_to_warp = (flags & 8) != 0;
-    let src_is_tid = (flags & 2) != 0
-      || (uses.len() == 1 && (tid[(uses[0] as usize) / 64] & (1u64 << ((uses[0] as usize) % 64))) != 0);
-    let clears_div = makes_uniform || (shift_to_warp && src_is_tid);
-    let src_div = pred_div
-      || ((flags & 1) != 0 && !(shift_to_warp && src_is_tid))
-      || (!clears_div
-        && uses.iter().any(|&u| (div[(u as usize) / 64] & (1u64 << ((u as usize) % 64))) != 0));
-    let dst_is_tid = !pred_div && ((flags & 2) != 0 || ((flags & 16) != 0 && src_is_tid));
+    let is_setp4_warp = (flags & 64) != 0;
+    let src_is_tid = (flags & 2) != 0 || (uses.len() == 1 && is_pure_tid(uses[0]));
+    let src_div = if is_setp4_warp {
+      if (flags & 2) != 0 && uses.len() == 1 {
+        pred_div || is_bit(div, uses[0])
+      } else if uses.len() == 2 && is_pure_tid(uses[0]) {
+        pred_div || is_bit(div, uses[1])
+      } else {
+        pred_div || (flags & 1) != 0 || uses.iter().any(|&u| is_bit(div, u))
+      }
+    } else {
+      let clears_div = makes_uniform || (shift_to_warp && src_is_tid);
+      pred_div
+        || ((flags & 1) != 0 && !(shift_to_warp && src_is_tid))
+        || (!clears_div && uses.iter().any(|&u| is_bit(div, u)))
+    };
+    let dst_is_tid = !pred_div && (flags & 16) != 0 && src_is_tid;
     let unpred = (flags & 32) == 0;
     for &d in defs {
       let (w, bit) = ((d as usize) / 64, 1u64 << ((d as usize) % 64));
@@ -730,8 +747,14 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
       }
       if dst_is_tid {
         tid[w] |= bit;
-      } else if unpred {
-        tid[w] &= !bit;
+        if unpred {
+          non_tid[w] &= !bit;
+        }
+      } else {
+        non_tid[w] |= bit;
+        if unpred {
+          tid[w] &= !bit;
+        }
       }
     }
   };
@@ -745,21 +768,27 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
     for &bid in &kernel.rpo {
       cur_div.fill(0);
       cur_tid.fill(0);
+      cur_non_tid.fill(0);
       for &p in &kernel.blocks[bid].preds {
         let prow = p * words;
         for w in 0..words {
           cur_div[w] |= div_out[prow + w];
           cur_tid[w] |= tid_out[prow + w];
+          cur_non_tid[w] |= non_tid_out[prow + w];
         }
       }
       for idx in kernel.blocks[bid].inst_range.clone() {
-        step_inst_div(idx, &mut cur_div, &mut cur_tid);
+        step_inst_div(idx, &mut cur_div, &mut cur_tid, &mut cur_non_tid);
       }
       let row = bid * words;
       for w in 0..words {
-        if cur_div[w] != div_out[row + w] || cur_tid[w] != tid_out[row + w] {
+        if cur_div[w] != div_out[row + w]
+          || cur_tid[w] != tid_out[row + w]
+          || cur_non_tid[w] != non_tid_out[row + w]
+        {
           div_out[row + w] = cur_div[w];
           tid_out[row + w] = cur_tid[w];
+          non_tid_out[row + w] = cur_non_tid[w];
           changed = true;
         }
       }
@@ -771,11 +800,13 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
   for &bid in &kernel.rpo {
     cur_div.fill(0);
     cur_tid.fill(0);
+    cur_non_tid.fill(0);
     for &p in &kernel.blocks[bid].preds {
       let prow = p * words;
       for w in 0..words {
         cur_div[w] |= div_out[prow + w];
         cur_tid[w] |= tid_out[prow + w];
+        cur_non_tid[w] |= non_tid_out[prow + w];
       }
     }
     let range = kernel.blocks[bid].inst_range.clone();
@@ -809,7 +840,7 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
       {
         div_branch_blocks.push((bid, inst.predicate.as_ref().map_or("%p", |p| p.reg)));
       }
-      step_inst_div(idx, &mut cur_div, &mut cur_tid);
+      step_inst_div(idx, &mut cur_div, &mut cur_tid, &mut cur_non_tid);
     }
   }
 
@@ -959,6 +990,38 @@ impl Rule for TmaStoreOrderingHazardRule {
 
 /// Rejects static `[sym + offset]` or constant-offset register SMEM accesses (including `cp.async`)
 /// that exceed a declared `.shared` buffer size.
+fn parse_sym_expr_const<'a>(
+  expr: &str,
+  sizes: &FastHashMap<&'a str, u64>,
+) -> Option<(&'a str, i64)> {
+  let s = expr.trim();
+  let (sym_part, mut rest) = if let Some(inner) = s.strip_prefix("generic(") {
+    let close = inner.find(')')?;
+    (&inner[..close], inner[close + 1..].trim())
+  } else {
+    let split = s.find(['+', '-']).unwrap_or(s.len());
+    (&s[..split], s[split..].trim())
+  };
+  let (&sym_key, _) = sizes.get_key_value(sym_part.trim())?;
+  let mut total = 0i64;
+  while !rest.is_empty() {
+    let sign = if let Some(r) = rest.strip_prefix('+') {
+      rest = r.trim_start();
+      1i64
+    } else if let Some(r) = rest.strip_prefix('-') {
+      rest = r.trim_start();
+      -1i64
+    } else {
+      return None;
+    };
+    let next = rest.find(['+', '-']).unwrap_or(rest.len());
+    let term = crate::ir::parse_ptx_int(rest[..next].trim())?;
+    total = total.checked_add(sign.checked_mul(term)?)?;
+    rest = rest[next..].trim();
+  }
+  Some((sym_key, total))
+}
+
 pub struct SmemStaticOobRule;
 
 impl Rule for SmemStaticOobRule {
@@ -1048,6 +1111,11 @@ impl Rule for SmemStaticOobRule {
                 match &inst.operands[1] {
                   Operand::Ident(sym) if sizes.contains_key(sym) => {
                     updated_dst = Some((dst_id, (sym, 0)));
+                  }
+                  Operand::SymExpr(expr) => {
+                    if let Some((sym_key, off)) = parse_sym_expr_const(expr, &sizes) {
+                      updated_dst = Some((dst_id, (sym_key, off)));
+                    }
                   }
                   Operand::Reg(src) => {
                     if let Some(&val) = lookup(src, sc).and_then(|id| sym_regs.get(&id)) {
@@ -2114,7 +2182,7 @@ impl Rule for LoopPtrRegClobberRule {
           .operands
           .get(2)
           .and_then(Operand::as_i64)
-          .is_some_and(|c| c > 0 && (c & (c + 1)) == 0);
+          .is_some_and(|c| c > 0 && c.checked_add(1).is_some_and(|c1| (c & c1) == 0));
         return !is_ring_mask;
       }
       false
@@ -2130,11 +2198,10 @@ impl Rule for LoopPtrRegClobberRule {
           pre_def_regs.insert(id);
         }
       }
-      for (bid, b) in kernel.blocks.iter().enumerate() {
-        if lp.body.contains(&bid) {
-          continue;
-        }
-        for idx in b.inst_range.clone() {
+      let pre_blocks =
+        crate::rules::pipeline::blocks_reaching_header_outside_loop(kernel, &lp.body, lp.header);
+      for bid in pre_blocks {
+        for idx in kernel.blocks[bid].inst_range.clone() {
           let sc = kernel.inst_scopes[idx];
           kernel.instructions[idx].for_each_dst_reg(|d| {
             if let Some(id) = lookup(d, sc) {

@@ -208,4 +208,26 @@ L_h:
   let alloc_v = allocate_registers(vec_and_loc).expect("vec + .loc allocation should succeed");
   assert!(alloc_v.output_ptx.contains(".reg .v4 .u32 %qv;"), "vector reg decl must be preserved:\n{}", alloc_v.output_ptx);
   assert!(!alloc_v.output_ptx.contains("%a"), "scalar %a should still be allocated:\n{}", alloc_v.output_ptx);
+
+  // 5. `.func` return `.reg` param collision avoidance, `#line` preprocessor skipping, and inner `.reg .v2` shadowing.
+  let func_and_shadow = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.func (.reg .b32 %_r0) add1(.reg .b32 %a)
+{
+  .reg .b32 %t;
+#line 42 "foo.cu"
+  {
+    .reg .v2 .b32 %t;
+    mov.b32 %t.x, 1;
+  }
+  add.s32 %t, %a, 1;
+  mov.b32 %_r0, %t;
+  ret;
+}
+"#;
+  let alloc_f = allocate_registers(func_and_shadow).expect("func + shadow alloc should succeed");
+  assert!(alloc_f.output_ptx.contains(".reg .b32 %__r<"), "must avoid colliding with return param %_r0:\n{}", alloc_f.output_ptx);
+  assert!(alloc_f.output_ptx.contains("mov.b32 %t.x, 1;"), "kept inner .v2 decl must shadow outer %t:\n{}", alloc_f.output_ptx);
 }

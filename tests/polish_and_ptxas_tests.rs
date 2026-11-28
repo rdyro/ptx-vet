@@ -60,6 +60,8 @@ ptxas info    : Used 32 registers, used 16 barriers, 0 bytes smem, 384 bytes cme
   assert_eq!(bar_stats[0].barriers, 16);
   assert_eq!(bar_stats[0].cmem_bytes, 448);
   assert_eq!(bar_stats[0].active_ctas_per_sm, 1);
+  // H100 (sm_90a) has 64 barriers/SM (2x 32 CTAs): 4 barriers/CTA @ 128T -> 16 CTAs/SM (100% occ).
+  assert_eq!(ptx_vet::ptxas::estimate_occupancy_with_barriers(h100, 32, 128, 0, 4), (16, 100));
 }
 
 #[test]

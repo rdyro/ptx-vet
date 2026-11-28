@@ -782,10 +782,12 @@ fn build_custom_rule(raw: RawRule) -> Result<CustomRuleSpec, RuleSchemaError> {
       None => Ok(Vec::new()),
       Some((l, items)) => {
         for m in &items {
-          if m.starts_with('.') {
+          if m.contains('.') {
             return Err(RuleSchemaError {
               line: l,
-              message: format!("modifier '{m}' in '{key}' must not start with '.'"),
+              message: format!(
+                "modifier '{m}' in '{key}' must not contain '.' (split dot-separated modifiers into separate list entries)"
+              ),
             });
           }
         }

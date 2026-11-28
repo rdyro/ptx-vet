@@ -221,4 +221,50 @@ L_loop:
     "steady-state 2nd-iteration wait_group 1 after wait_group 0 + 1 commit must reject: {:?}",
     tl_uf.hazards
   );
+
+  // 6. Header-tested prologue prefetch loop (`for s < 2`) entering main loop with wait_group 1 -> PASS!
+  let header_tested_pro = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry ring_pro_loop(.param .u64 pg, .param .u32 pn)
+.reqntid 256, 1, 1
+{
+  .shared .align 128 .b8 smem[49152];
+  .reg .pred %p<3>;
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<4>;
+  .reg .b32 %a<4>;
+  ld.param.u64 %rd0, [pg];
+  ld.param.u32 %r0, [pn];
+  mov.u32 %r1, smem;
+  mov.u32 %r3, 0;
+L_pro_hdr:
+  setp.ge.u32 %p1, %r3, 2;
+  @%p1 bra L_main;
+  cp.async.cg.shared.global [%r1], [%rd0], 16;
+  cp.async.commit_group;
+  add.u32 %r3, %r3, 1;
+  bra L_pro_hdr;
+L_main:
+  mov.u32 %r2, 0;
+L_loop:
+  cp.async.wait_group 1;
+  bar.sync 0;
+  ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r1];
+  cp.async.cg.shared.global [%r1+16384], [%rd0+16], 16;
+  cp.async.commit_group;
+  add.u32 %r2, %r2, 1;
+  setp.lt.u32 %p0, %r2, %r0;
+  @%p0 bra L_loop;
+  ret;
+}
+"#;
+  let m_hp = parse_ptx(header_tested_pro).unwrap();
+  let tl_hp = analyze_stage_timeline(&m_hp.kernels[0]);
+  assert!(
+    tl_hp.hazards.is_empty(),
+    "header-tested prologue prefetch loop must not false-reject: {:?}",
+    tl_hp.hazards
+  );
 }

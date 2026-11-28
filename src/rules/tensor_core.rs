@@ -486,17 +486,18 @@ impl Rule for F32FmaLoopMissedTcRule {
             accum_fmas += weight;
           }
         } else if inst.opcode == "ld" && matches!(inst.state_space, StateSpace::Global | StateSpace::Shared) {
-          let eff_min = if bit_unpacked_4
-            && inst.state_space == StateSpace::Global
-            && !inst.dtype.is_some_and(DataType::is_float)
-          {
-            min_elem_bits.min(4)
-          } else if bit_unpacked_16 && !inst.dtype.is_some_and(DataType::is_float) {
-            min_elem_bits.min(16)
+          let elem_bits = if let Some(d) = inst.dtype.filter(|d| d.is_float()) {
+            d.bit_width().max(4)
           } else {
-            min_elem_bits
+            let eff_min = if bit_unpacked_4 && inst.state_space == StateSpace::Global {
+              min_elem_bits.min(4)
+            } else if bit_unpacked_16 {
+              min_elem_bits.min(16)
+            } else {
+              min_elem_bits
+            };
+            inst.dtype.map_or(eff_min, |d| d.bit_width().min(eff_min).max(4))
           };
-          let elem_bits = inst.dtype.map_or(eff_min, |d| d.bit_width().min(eff_min).max(4));
           load_lanes += inst.transfer_bits().div_ceil(elem_bits) as usize;
         } else if inst.is_tma_gmem_to_smem() || inst.is_cp_async() {
           has_async_load = true;

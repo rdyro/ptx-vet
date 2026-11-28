@@ -344,6 +344,7 @@ impl<'a, 't> Parser<'a, 't> {
           }
         }
         TokenKind::Ident(".target") => {
+          saw_extern = false;
           self.bump();
           // Inspect all comma-separated `.target` tokens (e.g. `.target debug, sm_90a`).
           loop {
@@ -363,6 +364,7 @@ impl<'a, 't> Parser<'a, 't> {
           }
         }
         TokenKind::Ident(".address_size") => {
+          saw_extern = false;
           self.bump();
           if let Some(Token { kind: TokenKind::Number(n), .. }) = self.bump() {
             address_size = parse_ptx_int(n).and_then(|v| u32::try_from(v).ok());
@@ -403,6 +405,7 @@ impl<'a, 't> Parser<'a, 't> {
           self.skip_until_semi();
         }
         TokenKind::Ident(".section") => {
+          saw_extern = false;
           self.skip_section();
         }
         TokenKind::Ident(".loc") => {
@@ -410,6 +413,10 @@ impl<'a, 't> Parser<'a, 't> {
         }
         TokenKind::Ident(".file") => {
           self.skip_file_directive(tok.line);
+        }
+        TokenKind::Semi => {
+          saw_extern = false;
+          self.bump();
         }
         _ => {
           self.bump();
@@ -584,6 +591,7 @@ impl<'a, 't> Parser<'a, 't> {
             Some("pragma" | "param" | "const" | "global" | "callprototype" | "calltargets" | "branchtargets")
           ) =>
         {
+          saw_extern = false;
           self.bump();
           self.skip_until_semi();
         }

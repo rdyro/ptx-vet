@@ -126,7 +126,13 @@ pub fn estimate_occupancy_with_barriers(
     .max_smem_bytes()
     .checked_div(smem_aligned)
     .map_or(max_ctas_per_sm, |v| v.min(u64::from(max_ctas_per_sm)) as u32);
-  let by_barriers = max_ctas_per_sm.checked_div(barriers).unwrap_or(max_ctas_per_sm);
+  let max_barriers_per_sm: u32 = match arch.gen() {
+    GpuGen::Turing | GpuGen::Hopper | GpuGen::Rubin => max_ctas_per_sm * 2,
+    GpuGen::Ampere if arch.sm == 80 => max_ctas_per_sm * 2,
+    GpuGen::BlackwellDc if arch.sm == 100 => max_ctas_per_sm * 2,
+    _ => max_ctas_per_sm,
+  };
+  let by_barriers = max_barriers_per_sm.checked_div(barriers).unwrap_or(max_ctas_per_sm);
 
   let active_ctas = by_regs.min(by_threads).min(by_smem).min(by_barriers).min(max_ctas_per_sm);
   let active_warps = active_ctas.saturating_mul(warps_per_cta).min(max_warps_per_sm);

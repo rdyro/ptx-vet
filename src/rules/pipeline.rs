@@ -186,30 +186,21 @@ impl Rule for UnpipelinedAsyncWaitRule {
             has_softmax_ops = true;
           }
 
-          let is_cp_wait_all = inst.opcode == "cp" && inst.has_mod("async") && inst.has_mod("wait_all");
           let is_cp_bulk_wait_zero = inst.opcode == "cp"
             && inst.has_mod("async")
             && inst.has_mod("bulk")
             && inst.has_mod("wait_group")
             && inst.operands.first().and_then(|o| o.as_i64()) == Some(0);
-          let is_cp_wait_zero = inst.opcode == "cp"
-            && inst.has_mod("async")
-            && !inst.has_mod("bulk")
-            && inst.has_mod("wait_group")
-            && inst.operands.first().and_then(|o| o.as_i64()) == Some(0);
-          let is_cp_wait_pipelined = inst.opcode == "cp"
-            && inst.has_mod("async")
-            && !inst.has_mod("bulk")
-            && inst.has_mod("wait_group")
-            && inst.operands.first().and_then(|o| o.as_i64()).is_some_and(|n| n >= 1);
           let is_wgmma_wait_zero = inst.opcode == "wgmma"
             && inst.has_mod("wait_group")
             && inst.operands.first().and_then(|o| o.as_i64()) == Some(0);
 
-          if is_cp_wait_pipelined {
-            pipelined_cp_wait_blocks.push(inst.block_id);
-          } else if is_cp_wait_all || is_cp_wait_zero {
-            lp_waits.push((inst, WaitKind::CpAsync));
+          if let Some(n) = cp_async_wait_group_n(inst) {
+            if n >= 1 {
+              pipelined_cp_wait_blocks.push(inst.block_id);
+            } else {
+              lp_waits.push((inst, WaitKind::CpAsync));
+            }
           } else if is_cp_bulk_wait_zero {
             lp_waits.push((inst, WaitKind::TmaBulk));
           } else if is_wgmma_wait_zero {
@@ -226,11 +217,12 @@ impl Rule for UnpipelinedAsyncWaitRule {
         match kind {
           WaitKind::CpAsync => {
             if !inner_has_cp_async && has_own_cp_async {
-              let is_wait_zero = cp_async_wait_group_n(inst) == Some(0);
-              let is_sibling_drain = is_wait_zero
-                && !pipelined_cp_wait_blocks.is_empty()
-                && !pipelined_cp_wait_blocks.contains(&inst.block_id);
-              if is_sibling_drain || (is_wait_zero && is_two_stage_pingpong_cp_async(kernel, lp, inst)) {
+              let is_sibling_drain = pipelined_cp_wait_blocks.iter().any(|&pb| {
+                pb != inst.block_id
+                  && !reachable_within_loop(kernel, &lp.body, lp.header, pb).contains(&inst.block_id)
+                  && !reachable_within_loop(kernel, &lp.body, lp.header, inst.block_id).contains(&pb)
+              });
+              if is_sibling_drain || is_two_stage_pingpong_cp_async(kernel, lp, inst) {
                 continue;
               }
               hits.push((inst, Severity::Reject));
@@ -507,10 +499,15 @@ impl Rule for UnpipelinedTmaLoopRule {
       // from outside `lp.body` (handles both straight-line prologues and prologue prefetch loops,
       // while ignoring unrelated already-awaited loads such as FlashAttention's pre-loop Q load).
       let pre_header_blocks = blocks_reaching_header_outside_loop(kernel, &lp.body, lp.header);
-      let has_prologue_prefetch = has_unawaited_prologue_tma(kernel, &pre_header_blocks);
+      let has_prologue_prefetch = has_unawaited_prologue_tma(kernel, &pre_header_blocks, lp.header);
       if has_prologue_prefetch {
         continue;
       }
+      let has_any_prologue_tma = pre_header_blocks.iter().any(|&bid| {
+        kernel.instructions[kernel.blocks[bid].inst_range.clone()]
+          .iter()
+          .any(Instruction::is_tma_gmem_to_smem)
+      });
 
       let mut tma_loads: Vec<(usize, &Instruction<'_>)> = Vec::new();
       let mut waits: Vec<(usize, &Instruction<'_>)> = Vec::new();
@@ -556,6 +553,26 @@ impl Rule for UnpipelinedTmaLoopRule {
             _ => true,
           };
           if bar_matches {
+            if has_any_prologue_tma {
+              let ranges = intervening_path_ranges(kernel, &lp.body, lp.header, tma_idx, w_idx);
+              let mut has_mma = false;
+              let mut fp_ops = 0usize;
+              for &(start, end) in &ranges {
+                for k in start..end {
+                  let i = &kernel.instructions[k];
+                  if matches!(i.opcode, "mma" | "wgmma" | "tcgen05" | "tcgen06") {
+                    has_mma = true;
+                  } else if matches!(i.opcode, "fma" | "mad" | "mul" | "add" | "ex2" | "sin" | "cos")
+                    && i.dtype.is_some_and(crate::ir::DataType::is_float)
+                  {
+                    fp_ops += 1;
+                  }
+                }
+              }
+              if has_mma || fp_ops >= 8 {
+                continue;
+              }
+            }
             return vec![Finding {
               rule_id: self.id().into(),
               severity: Severity::Reject,
@@ -575,9 +592,13 @@ impl Rule for UnpipelinedTmaLoopRule {
   }
 }
 
-/// True if `pre_blocks` contains a TMA global->shared load that is NOT already awaited on the
-/// same barrier by a reachable `mbarrier.try_wait`/`test_wait` inside `pre_blocks`.
-fn has_unawaited_prologue_tma(kernel: &KernelIr<'_>, pre_blocks: &BTreeSet<usize>) -> bool {
+/// True if `pre_blocks` contains a TMA global->shared load with a path to `header` that does NOT
+/// pass through a matching `mbarrier.try_wait`/`test_wait`.
+fn has_unawaited_prologue_tma(
+  kernel: &KernelIr<'_>,
+  pre_blocks: &BTreeSet<usize>,
+  header: usize,
+) -> bool {
   for &bid in pre_blocks {
     let range = kernel.blocks[bid].inst_range.clone();
     for idx in range.clone() {
@@ -594,32 +615,31 @@ fn has_unawaited_prologue_tma(kernel: &KernelIr<'_>, pre_blocks: &BTreeSet<usize
             _ => false,
           }
       };
-      // Check later instructions in the same block.
       if (idx + 1..range.end).any(|k| is_matching_wait(&kernel.instructions[k])) {
         continue;
       }
-      // Check blocks reachable from `bid` within `pre_blocks`.
       let mut visited = BTreeSet::new();
       let mut queue = VecDeque::new();
       for &s in &kernel.blocks[bid].succs {
+        if s == header {
+          return true;
+        }
         if pre_blocks.contains(&s) && visited.insert(s) {
           queue.push_back(s);
         }
       }
-      let mut awaited_later = false;
       while let Some(u) = queue.pop_front() {
         if kernel.instructions[kernel.blocks[u].inst_range.clone()].iter().any(&is_matching_wait) {
-          awaited_later = true;
-          break;
+          continue;
         }
         for &s in &kernel.blocks[u].succs {
+          if s == header {
+            return true;
+          }
           if pre_blocks.contains(&s) && visited.insert(s) {
             queue.push_back(s);
           }
         }
-      }
-      if !awaited_later {
-        return true;
       }
     }
   }
@@ -826,8 +846,8 @@ impl Rule for ExcessiveBarSyncRule {
             }
           }
           prev_bar = Some((cur_id, cur_pred));
-        } else if let Some((_, Some((preg, _)))) = prev_bar {
-          let clobbers_pred = inst.dst_regs().contains(&preg);
+        } else if prev_bar.is_some() {
+          let clobbers_pred = matches!(prev_bar, Some((_, Some((preg, _)))) if inst.dst_regs().contains(&preg));
           if clobbers_pred
             || matches!(
               inst.opcode,
@@ -857,32 +877,6 @@ impl Rule for ExcessiveBarSyncRule {
           {
             prev_bar = None;
           }
-        } else if matches!(
-          inst.opcode,
-          "ld"
-            | "st"
-            | "cp"
-            | "atom"
-            | "red"
-            | "mma"
-            | "wgmma"
-            | "tcgen05"
-            | "tcgen06"
-            | "ldmatrix"
-            | "stmatrix"
-            | "mbarrier"
-            | "fence"
-            | "membar"
-            | "call"
-            | "tensormap"
-            | "multimem"
-            | "bar"
-            | "barrier"
-            | "setmaxnreg"
-            | "clusterlaunchcontrol"
-            | "griddepcontrol"
-        ) {
-          prev_bar = None;
         }
       }
     }
@@ -1007,40 +1001,28 @@ fn max_loop_path_weight(
   lp: &NaturalLoop,
   weights: &std::collections::HashMap<usize, usize>,
 ) -> usize {
-  fn dfs(
-    u: usize,
-    kernel: &KernelIr<'_>,
-    lp: &NaturalLoop,
-    weights: &std::collections::HashMap<usize, usize>,
-    visiting: &mut BTreeSet<usize>,
-    memo: &mut std::collections::HashMap<usize, usize>,
-  ) -> (usize, bool) {
-    if let Some(&cached) = memo.get(&u) {
-      return (cached, false);
-    }
-    let own = weights.get(&u).copied().unwrap_or(0);
-    visiting.insert(u);
-    let mut best_child = 0usize;
-    let mut hit_cycle = false;
+  let nb = kernel.blocks.len();
+  let mut rpo_pos = vec![usize::MAX; nb];
+  for (pos, &b) in kernel.rpo.iter().enumerate() {
+    rpo_pos[b] = pos;
+  }
+  let mut best: Vec<Option<usize>> = vec![None; nb];
+  best[lp.header] = Some(weights.get(&lp.header).copied().unwrap_or(0));
+  let mut ans = best[lp.header].unwrap_or(0);
+  for &u in &kernel.rpo {
+    let Some(cur) = best[u] else {
+      continue;
+    };
+    ans = ans.max(cur);
+    let pu = rpo_pos[u];
     for &s in &kernel.blocks[u].succs {
-      if s != lp.header && lp.body.contains(&s) {
-        if visiting.contains(&s) {
-          hit_cycle = true;
-        } else {
-          let (w, cyc) = dfs(s, kernel, lp, weights, visiting, memo);
-          best_child = best_child.max(w);
-          hit_cycle |= cyc;
+      if s != lp.header && lp.body.contains(&s) && rpo_pos[s] > pu {
+        let cand = cur + weights.get(&s).copied().unwrap_or(0);
+        if best[s].is_none_or(|prev| cand > prev) {
+          best[s] = Some(cand);
         }
       }
     }
-    visiting.remove(&u);
-    let res = own + best_child;
-    if !hit_cycle {
-      memo.insert(u, res);
-    }
-    (res, hit_cycle)
   }
-  let mut visiting = BTreeSet::new();
-  let mut memo = std::collections::HashMap::new();
-  dfs(lp.header, kernel, lp, weights, &mut visiting, &mut memo).0
+  ans
 }

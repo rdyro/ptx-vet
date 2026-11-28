@@ -502,9 +502,10 @@ impl<'a> WarpSim<'a> {
         match src {
           Operand::Vec(regs) if regs.len() == 2 || regs.len() == 4 => {
             let n_lanes = regs.len();
-            let shift = (inst.dtype.map_or(32, DataType::bit_width) / (n_lanes as u32)).clamp(8, 32) as usize;
-            let low_mask = (1u64 << shift) - 1;
-            let mut all_concrete = true;
+            let total_bits = inst.dtype.map_or(32, DataType::bit_width);
+            let shift = (total_bits / (n_lanes as u32)).max(8) as usize;
+            let low_mask = if shift >= 64 { u64::MAX } else { (1u64 << shift) - 1 };
+            let mut all_concrete = total_bits <= 64;
             let mut slots = [RegSlot::default(); 4];
             for (i, r) in regs.iter().enumerate() {
               slots[i] = self.eval_reg_name(r, sc);
@@ -583,8 +584,9 @@ impl<'a> WarpSim<'a> {
       }
       (Operand::Vec(dsts), Operand::Reg(src)) if !dsts.is_empty() => {
         let v = self.eval_reg_name(src, sc);
-        let shift = (inst.dtype.map_or(32, DataType::bit_width) / (dsts.len() as u32)).clamp(8, 32) as usize;
-        let lane_mask = (1u64 << shift) - 1;
+        let total_bits = inst.dtype.map_or(32, DataType::bit_width);
+        let shift = (total_bits / (dsts.len() as u32)).max(8) as usize;
+        let lane_mask = if shift >= 64 { u64::MAX } else { (1u64 << shift) - 1 };
         let src_tags = if self.track_tags {
           self.lookup(src, sc).map(|sid| self.state.reg_tags[sid])
         } else {
@@ -593,7 +595,7 @@ impl<'a> WarpSim<'a> {
         let bytes_per = (shift / 8).min(8);
         for (i, d) in dsts.iter().enumerate() {
           let sh = i * shift;
-          let dv = if v.kind == ValKind::Concrete && sh < 64 {
+          let dv = if total_bits <= 64 && v.kind == ValKind::Concrete && sh < 64 {
             RegSlot {
               kind: ValKind::Concrete,
               lanes: Lanes::from_fn(|l| (v.lanes.0[l] >> sh) & lane_mask),

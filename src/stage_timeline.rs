@@ -70,32 +70,45 @@ pub(crate) fn estimate_prologue_in_flight(kernel: &KernelIr<'_>, lp: &NaturalLoo
 
   let mut out_in_flight = vec![0usize; kernel.blocks.len()];
   let mut out_loop_commit = vec![false; kernel.blocks.len()];
-  for &bid in &order {
-    let mut cur = 0usize;
-    let mut cur_loop = false;
-    for &p in &kernel.blocks[bid].preds {
-      if pre_blocks.contains(&p) {
-        cur = cur.max(out_in_flight[p]);
-        cur_loop |= out_loop_commit[p];
-      }
-    }
-    let in_pre_loop = kernel.blocks[bid].loop_depth > lp.depth.saturating_sub(1);
-    for idx in kernel.blocks[bid].inst_range.clone() {
-      let inst = &kernel.instructions[idx];
-      if is_cp_async_commit(inst) {
-        cur = cur.saturating_add(1);
-        if in_pre_loop {
-          cur_loop = true;
-        }
-      } else if let Some(n) = cp_async_wait_group_n(inst) {
-        cur = cur.min(n);
-        if n == 0 {
-          cur_loop = false;
+  let max_passes = order.len().saturating_add(1).max(2);
+  for pass in 0..max_passes {
+    let mut changed = false;
+    for &bid in &order {
+      let mut cur = 0usize;
+      let mut cur_loop = false;
+      for &p in &kernel.blocks[bid].preds {
+        if pre_blocks.contains(&p) {
+          cur = cur.max(out_in_flight[p]);
+          cur_loop |= out_loop_commit[p];
         }
       }
+      let in_pre_loop = kernel.blocks[bid].loop_depth > lp.depth.saturating_sub(1);
+      for idx in kernel.blocks[bid].inst_range.clone() {
+        let inst = &kernel.instructions[idx];
+        if is_cp_async_commit(inst) {
+          cur = cur.saturating_add(1);
+          if in_pre_loop {
+            cur_loop = true;
+          }
+        } else if let Some(n) = cp_async_wait_group_n(inst) {
+          cur = cur.min(n);
+          if n == 0 {
+            cur_loop = false;
+          }
+        }
+      }
+      if pass < 2 && cur != out_in_flight[bid] {
+        out_in_flight[bid] = cur;
+        changed = true;
+      }
+      if cur_loop != out_loop_commit[bid] {
+        out_loop_commit[bid] = cur_loop;
+        changed = true;
+      }
     }
-    out_in_flight[bid] = cur;
-    out_loop_commit[bid] = cur_loop;
+    if !changed {
+      break;
+    }
   }
 
   let mut entering = 0usize;
@@ -106,7 +119,7 @@ pub(crate) fn estimate_prologue_in_flight(kernel: &KernelIr<'_>, lp: &NaturalLoo
       has_loop |= out_loop_commit[p];
     }
   }
-  (entering, has_loop)
+  (entering.max(usize::from(has_loop)), has_loop)
 }
 
 /// Analyze all `cp.async` loops in `kernel`, producing per-loop stage-liveness timelines and race hazards.
@@ -245,12 +258,17 @@ pub fn analyze_stage_timeline(kernel: &KernelIr<'_>) -> StageTimelineReport {
     let passes = if has_internal_branch { 1 } else { 2 };
     for pass in 0..passes {
       let record = pass == 0;
+      let mut prev_bid: Option<usize> = None;
       for &bid in &loop_blocks {
-        // In multi-block loops, reset intra-block tracking at merge points so branches don't smear.
-        if has_internal_branch && kernel.blocks[bid].preds.len() > 1 {
+        // In multi-block loops, reset intra-block tracking unless `bid` has `prev_bid` as its sole predecessor
+        // so sibling `if/else` branches never smear state across RPO order.
+        if has_internal_branch
+          && (kernel.blocks[bid].preds.len() != 1 || prev_bid != Some(kernel.blocks[bid].preds[0]))
+        {
           uncommitted_cp_inst = None;
           waiting_for_bar_since_wait = None;
         }
+        prev_bid = Some(bid);
         // Account for nested `mbarrier.try_wait` spin loops directly preceded by `bid`.
         if kernel.blocks[bid].preds.iter().any(|p| nested_mbar_spin_headers.contains(p)) {
           waiting_for_bar_since_wait = None;

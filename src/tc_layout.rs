@@ -226,7 +226,7 @@ pub fn analyze_tc_fragments(kernel: &KernelIr<'_>, warp_id: u32) -> TcLayoutRepo
             }
             let stride = infer_row_stride(&addrs.0, eff);
             let mut dup = None;
-            if groups >= 2 && inst.has_exact_mod("m8n8") {
+            if groups >= 2 && (inst.has_exact_mod("m8n8") || inst.has_exact_mod("m16n8")) {
               'dup_chk: for m1 in 0..groups {
                 let m1_mask = 0xFFu32 << (m1 * 8);
                 if (eff & m1_mask) != m1_mask {

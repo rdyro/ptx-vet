@@ -171,6 +171,8 @@ fn cli_flags_exit_codes_and_precedence() {
   let (rc_diff_stdin, out_diff_stdin, _) = run_cli(&["--diff-layout", "-", tmp_a.to_str().unwrap()], Some(ptx_a));
   assert_eq!(rc_diff_stdin, 0, "diff-layout stdin stdout={out_diff_stdin}");
   assert!(out_diff_stdin.contains("LAYOUT MATCH"));
+  let (rc_dd_eq, _, _) = run_cli(&["--=foo", pass_file.to_str().unwrap()], None);
+  assert_eq!(rc_dd_eq, 2);
 
   let _ = std::fs::remove_file(&tmp_a);
   let _ = std::fs::remove_file(&tmp_b);
