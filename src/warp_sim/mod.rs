@@ -232,8 +232,11 @@ pub(super) fn make_acc_tag(lane: usize, acc_id: u32, byte: usize) -> u64 {
 #[derive(Clone)]
 pub(crate) struct WarpState {
   pub(super) reg_vals: Vec<RegVal>,
-  pub(super) pred_known: Vec<bool>,
-  pub(super) pred_mask: Vec<u32>,
+  /// Per-lane 3-valued predicate masks: bit `l` in `pred_known` means lane `l` has a known
+  /// boolean value given by bit `l` in `pred_val` (invariant: `pred_val & !pred_known == 0`).
+  pub(super) pred_known: Vec<u32>,
+  pub(super) pred_val: Vec<u32>,
+  pub(super) active_mask: u32,
   pub(super) reg_tags: Vec<RegTags>,
 }
 
@@ -241,13 +244,15 @@ impl WarpState {
   pub(crate) fn new(n: usize, track_tags: bool) -> Self {
     Self {
       reg_vals: vec![RegVal::Unknown; n],
-      pred_known: vec![false; n],
-      pred_mask: vec![0xFFFF_FFFFu32; n],
+      pred_known: vec![0u32; n],
+      pred_val: vec![0u32; n],
+      active_mask: 0xFFFF_FFFFu32,
       reg_tags: if track_tags { vec![[[0u64; 8]; 32]; n] } else { Vec::new() },
     }
   }
 
   pub(super) fn merge_from(&mut self, other: &Self, pool: &[Lanes]) {
+    self.active_mask |= other.active_mask;
     for (a, &b) in self.reg_vals.iter_mut().zip(other.reg_vals.iter()) {
       if *a == b {
         continue;
@@ -263,15 +268,15 @@ impl WarpState {
         *a = RegVal::Unknown;
       }
     }
-    for ((ak, am), (&bk, &bm)) in self
+    for ((ak, av), (&bk, &bv)) in self
       .pred_known
       .iter_mut()
-      .zip(self.pred_mask.iter_mut())
-      .zip(other.pred_known.iter().zip(other.pred_mask.iter()))
+      .zip(self.pred_val.iter_mut())
+      .zip(other.pred_known.iter().zip(other.pred_val.iter()))
     {
-      if !*ak || !bk || *am != bm {
-        *ak = false;
-      }
+      let agree = !(*av ^ bv);
+      *ak &= bk & agree;
+      *av &= *ak;
     }
     for (at, bt) in self.reg_tags.iter_mut().zip(other.reg_tags.iter()) {
       for (al, bl) in at.iter_mut().zip(bt.iter()) {
@@ -306,7 +311,8 @@ pub(crate) struct WarpSim<'a> {
 }
 
 /// Propagate `sim.state` along forward RPO edges from block `bid`, pruning statically dead
-/// warp-specialized branch targets (and uniform early `@%p ret/exit/trap`) when known across all 32 lanes.
+/// warp-specialized branch targets, narrowing per-lane `active_mask` across lane-divergent
+/// branches, and handling predicated early `ret/exit/trap`.
 /// Returns the list of live forward successor block IDs.
 pub(crate) fn propagate_to_succs<'a>(
   kernel: &'a KernelIr<'a>,
@@ -316,38 +322,34 @@ pub(crate) fn propagate_to_succs<'a>(
   block_in: &mut [Option<WarpState>],
 ) -> Vec<usize> {
   let b = &kernel.blocks[bid];
-  if b.succs.is_empty() {
+  if b.succs.is_empty() || sim.state.active_mask == 0 {
     return Vec::new();
   }
-  let mut taken_only: Option<&str> = None;
-  let mut skip_target: Option<&str> = None;
+  let mut bra_split: Option<(&str, u32, u32)> = None;
   if let Some(last_idx) = b.inst_range.end.checked_sub(1).filter(|&i| i >= b.inst_range.start) {
     let last = &kernel.instructions[last_idx];
     if matches!(last.opcode, "ret" | "exit" | "trap") {
-      let uniform_exit = match &last.predicate {
-        None => true,
-        Some(p) => sim
-          .lookup(p.reg, kernel.inst_scopes[last_idx])
-          .is_some_and(|pid| {
-            sim.state.pred_known[pid]
-              && (if p.negated { !sim.state.pred_mask[pid] } else { sim.state.pred_mask[pid] })
-                == 0xFFFF_FFFFu32
-          }),
+      let must_exit = match &last.predicate {
+        None => sim.state.active_mask,
+        Some(p) => sim.lookup(p.reg, kernel.inst_scopes[last_idx]).map_or(0, |pid| {
+          let k = sim.state.pred_known[pid];
+          let v = sim.state.pred_val[pid] & k;
+          if p.negated { k & !v } else { v }
+        }),
       };
-      if uniform_exit {
+      sim.state.active_mask &= !must_exit;
+      if sim.state.active_mask == 0 {
         return Vec::new();
       }
     }
     if last.opcode == "bra" {
       if let (Some(p), Some(Operand::Ident(target))) = (&last.predicate, last.operands.first()) {
         if let Some(pid) = sim.lookup(p.reg, kernel.inst_scopes[last_idx]) {
-          if sim.state.pred_known[pid] {
-            let taken_mask = if p.negated { !sim.state.pred_mask[pid] } else { sim.state.pred_mask[pid] };
-            if taken_mask == 0 {
-              skip_target = Some(*target);
-            } else if taken_mask == 0xFFFF_FFFFu32 {
-              taken_only = Some(*target);
-            }
+          let k = sim.state.pred_known[pid];
+          if k != 0 {
+            let v = sim.state.pred_val[pid] & k;
+            let (must_taken, must_fall) = if p.negated { (k & !v, v) } else { (v, k & !v) };
+            bra_split = Some((*target, must_taken, must_fall));
           }
         }
       }
@@ -355,40 +357,47 @@ pub(crate) fn propagate_to_succs<'a>(
   }
 
   let cur_pos = rpo_pos[bid];
-  let mut live_succs: Vec<usize> = Vec::new();
-  let forward_taken_exists = taken_only
-    .is_some_and(|tgt| b.succs.iter().any(|&x| rpo_pos[x] > cur_pos && kernel.blocks[x].label == Some(tgt)));
+  let base_active = sim.state.active_mask;
+  let forward_taken_exists = bra_split
+    .is_some_and(|(tgt, _, _)| b.succs.iter().any(|&x| rpo_pos[x] > cur_pos && kernel.blocks[x].label == Some(tgt)));
+  let mut live_succs: Vec<(usize, u32)> = Vec::new();
   for &s in &b.succs {
     if rpo_pos[s] <= cur_pos {
       continue;
     }
     let is_loop_exit = kernel.blocks[s].loop_depth < b.loop_depth;
-    let s_lbl = kernel.blocks[s].label;
-    if !is_loop_exit {
-      if let Some(tgt) = skip_target {
-        if s_lbl == Some(tgt) && b.succs.len() > 1 {
-          continue;
-        }
-      }
-      if let Some(tgt) = taken_only {
-        if forward_taken_exists && s_lbl != Some(tgt) {
-          continue;
+    let mut edge_mask = base_active;
+    if !is_loop_exit && b.succs.len() > 1 {
+      if let Some((tgt, must_taken, must_fall)) = bra_split {
+        if kernel.blocks[s].label == Some(tgt) {
+          edge_mask = base_active & !must_fall;
+        } else if forward_taken_exists || (base_active & !must_taken) != 0 {
+          edge_mask = base_active & !must_taken;
         }
       }
     }
-    live_succs.push(s);
+    if edge_mask == 0 {
+      continue;
+    }
+    live_succs.push((s, edge_mask));
   }
   let n_live = live_succs.len();
-  for (i, &s) in live_succs.iter().enumerate() {
-    if let Some(existing) = &mut block_in[s] {
-      existing.merge_from(&sim.state, &sim.lane_pool);
-    } else if i + 1 == n_live {
-      block_in[s] = Some(std::mem::replace(&mut sim.state, WarpState::new(0, false)));
+  let mut out_ids = Vec::with_capacity(n_live);
+  for (i, &(s, edge_mask)) in live_succs.iter().enumerate() {
+    out_ids.push(s);
+    let mut edge_state = if i + 1 == n_live {
+      std::mem::replace(&mut sim.state, WarpState::new(0, false))
     } else {
-      block_in[s] = Some(sim.state.clone());
+      sim.state.clone()
+    };
+    edge_state.active_mask = edge_mask;
+    if let Some(existing) = &mut block_in[s] {
+      existing.merge_from(&edge_state, &sim.lane_pool);
+    } else {
+      block_in[s] = Some(edge_state);
     }
   }
-  live_succs
+  out_ids
 }
 
 pub(crate) fn build_rpo_pos(kernel: &KernelIr<'_>) -> Vec<usize> {

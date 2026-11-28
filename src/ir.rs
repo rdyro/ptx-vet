@@ -46,7 +46,7 @@ pub enum GpuGen {
   Hopper,            // sm_90 / sm_90a (H100 / H200 / GH200)
   BlackwellDc,       // sm_100 (B100/B200), sm_103 (B300), sm_110 (Thor)
   BlackwellConsumer, // sm_120 (RTX 50xx / PRO 6000), sm_121 (GB10 Spark)
-  Rubin,             // sm_130+ (R100 / R200 / future)
+  Rubin,             // sm_107 (VR200 / Vera Rubin), sm_130+ (future Rubin)
 }
 
 impl GpuGen {
@@ -98,6 +98,7 @@ impl Arch {
         return Some(Self { sm: 120, suffix: Some('a') });
       }
       "gb10" | "spark" => return Some(Self { sm: 121, suffix: Some('a') }),
+      "vr200" | "vera-rubin" => return Some(Self { sm: 107, suffix: Some('a') }),
       "rubin" | "r100" | "r200" => return Some(Self { sm: 130, suffix: Some('a') }),
       _ => {}
     }
@@ -123,6 +124,7 @@ impl Arch {
       80..=88 => GpuGen::Ampere,
       89 => GpuGen::Ada,
       90..=99 => GpuGen::Hopper,
+      107 => GpuGen::Rubin,
       100..=119 => GpuGen::BlackwellDc,
       120..=129 => GpuGen::BlackwellConsumer,
       _ => GpuGen::Rubin,
@@ -167,7 +169,7 @@ impl Arch {
       GpuGen::Ampere if matches!(self.sm, 80 | 87) => 164 * 1024,
       GpuGen::Ampere | GpuGen::Ada | GpuGen::BlackwellConsumer => 100 * 1024,
       GpuGen::Hopper | GpuGen::BlackwellDc => 228 * 1024,
-      GpuGen::Rubin => 256 * 1024,
+      GpuGen::Rubin => 327 * 1024,
     }
   }
 

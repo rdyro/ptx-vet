@@ -53,6 +53,25 @@ impl Rule for LocalMemSpillRule {
     };
 
     let vregs = kernel.regs.virtual_32bit_slots();
+    let likely_stack_arr = local_bytes > 0 && local_bytes <= 32 && kernel.max_live_32bit_regs < 200;
+    let why_slow = if likely_stack_arr {
+      format!(
+        "Local memory access detected ({} bytes declared, {} ld/st.local ops, {} peak live / {} virtual 32-bit regs; likely a dynamically indexed stack array rather than a register spill). \
+         Local memory traffic goes through L1/L2/DRAM at hundreds of cycles latency.",
+        local_bytes, local_ops.len(), kernel.max_live_32bit_regs, vregs
+      )
+    } else {
+      format!(
+        "Local memory spill detected ({} bytes declared, {} ld/st.local ops, {} peak live / {} virtual 32-bit regs). \
+         Local memory traffic goes through L1/L2/DRAM at hundreds of cycles latency and destroys register-bound throughput.",
+        local_bytes, local_ops.len(), kernel.max_live_32bit_regs, vregs
+      )
+    };
+    let mgpu_fix = if likely_stack_arr {
+      "Replace dynamically indexed local arrays with compile-time unrolled indices, selp/register muxing, or SMEM staging."
+    } else {
+      "Shrink per-thread register tiles or accumulator shape, reduce max_concurrent_steps, or keep staged tensors in SMEM/TMEM instead of live register arrays."
+    };
     vec![Finding {
       rule_id: self.id().into(),
       severity: Severity::Reject,
@@ -61,12 +80,8 @@ impl Rule for LocalMemSpillRule {
       loop_depth,
       instruction: snippet,
       count: local_ops.len().max(kernel.local_decls.len()),
-      why_slow: format!(
-        "Local memory spill detected ({} bytes declared, {} ld/st.local ops, {} peak live / {} virtual 32-bit regs). \
-         Local memory traffic goes through L1/L2/DRAM at hundreds of cycles latency and destroys register-bound throughput.",
-        local_bytes, local_ops.len(), kernel.max_live_32bit_regs, vregs
-      ),
-      mgpu_fix: "Shrink per-thread register tiles or accumulator shape, reduce max_concurrent_steps, or keep staged tensors in SMEM/TMEM instead of live register arrays.".into(),
+      why_slow,
+      mgpu_fix: mgpu_fix.into(),
     }]
   }
 }
@@ -701,24 +716,28 @@ impl Rule for SerializingAtomicsRule {
     let bad: Vec<&Instruction<'_>> = kernel.instructions.iter().filter(is_mem_atomic).collect();
 
     if let Some(first) = bad.first() {
-      // Downgrade tile-scheduler atomics (predicated OR conditionally branched) and Split-K
-      // epilogue reductions that sit strictly in an outer loop enclosing a nested compute loop.
-      let is_outer_scheduler = |inst: &&Instruction<'_>| {
+      let is_leader_branched = |inst: &&Instruction<'_>, lp: &crate::ir::NaturalLoop| {
+        inst.predicate.is_some()
+          || (inst.block_id != lp.header
+            && kernel.blocks[inst.block_id]
+              .preds
+              .iter()
+              .any(|&p| lp.body.contains(&p) && kernel.blocks[p].succs.len() >= 2))
+      };
+      // Downgrade tile-scheduler atomics (predicated OR conditionally branched), Split-K epilogue
+      // reductions in outer loops, and single-leader fire-and-forget inter-SM barrier arrivals
+      // (`if (tid == 0) red.release.gpu.global.add`).
+      let is_downgradable_atomic = |inst: &&Instruction<'_>| {
         let Some(lp) = innermost_compute_loop(kernel, inst.block_id) else {
           return false;
         };
-        if !lp.has_nested_compute {
-          return false;
-        }
-        if inst.opcode == "red" || inst.predicate.is_some() {
+        if lp.has_nested_compute && (inst.opcode == "red" || is_leader_branched(inst, lp)) {
           return true;
         }
-        // Branched leader-thread atomic (`if (tid == 0) atomicAdd(...)` lowered as conditional BB).
-        inst.block_id != lp.header
-          && kernel.blocks[inst.block_id]
-            .preds
-            .iter()
-            .any(|&p| lp.body.contains(&p) && kernel.blocks[p].succs.len() >= 2)
+        inst.opcode == "red"
+          && inst.state_space == StateSpace::Global
+          && (inst.has_mod("release") || inst.has_mod("acq_rel"))
+          && is_leader_branched(inst, lp)
       };
       let all_relaxed_red = bad.iter().all(|i| {
         i.opcode == "red"
@@ -727,13 +746,13 @@ impl Rule for SerializingAtomicsRule {
           && !i.has_mod("acquire")
           && !i.has_mod("sys")
       });
-      let sev = if bad.iter().all(is_outer_scheduler) || (all_relaxed_red && bad.len() < 4) {
+      let sev = if bad.iter().all(is_downgradable_atomic) || (all_relaxed_red && bad.len() < 4) {
         Severity::Warn
       } else {
         Severity::Reject
       };
       let first = if sev == Severity::Reject {
-        bad.iter().copied().find(|i| !is_outer_scheduler(i)).unwrap_or(first)
+        bad.iter().copied().find(|i| !is_downgradable_atomic(i)).unwrap_or(first)
       } else {
         first
       };

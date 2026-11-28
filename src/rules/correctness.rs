@@ -1925,7 +1925,9 @@ impl Rule for U32GmemOffsetOverflowRule {
     const WIDE_BYTE: u8 = 8;
     const CTA_SMALL: u8 = 16;
     const NON_CTA_SMALL: u8 = 32;
-    const PLANES: usize = 6;
+    const DIV_QUOT: u8 = 64;
+    const DIV_PROD: u8 = 128;
+    const PLANES: usize = 8;
 
     let is_cta_small_special = |r: &str| {
       matches!(
@@ -1938,12 +1940,13 @@ impl Rule for U32GmemOffsetOverflowRule {
     #[derive(Clone, Copy)]
     enum U32OpKind {
       Clear,
+      Div32,
       MulMadLo { is_mad: bool, imm_ge2: bool },
       Shl32 { shift_ge1: bool, shift_le8: bool },
       Cvt64,
       MulMadWide { is_mad: bool },
       Prop64,
-      Prop32 { is_unary_cta: bool, is_bin_cta: bool },
+      Prop32 { is_unary_cta: bool, is_bin_cta: bool, is_sub: bool, is_mov: bool },
     }
     #[derive(Clone, Copy)]
     struct U32Op {
@@ -1976,6 +1979,8 @@ impl Rule for U32GmemOffsetOverflowRule {
 
       let kind = if dst_start == dst_end {
         U32OpKind::Clear
+      } else if inst.opcode == "div" && bits == 32 {
+        U32OpKind::Div32
       } else if matches!(inst.opcode, "mul" | "mad") && inst.has_exact_mod("lo") && bits == 32 {
         let imm = inst
           .operands
@@ -2005,6 +2010,8 @@ impl Rule for U32GmemOffsetOverflowRule {
           U32OpKind::Prop32 {
             is_unary_cta: matches!(inst.opcode, "mov" | "and" | "shr"),
             is_bin_cta: matches!(inst.opcode, "add" | "sub" | "or"),
+            is_sub: inst.opcode == "sub",
+            is_mov: inst.opcode == "mov",
           }
         } else {
           U32OpKind::Clear
@@ -2108,6 +2115,9 @@ impl Rule for U32GmemOffsetOverflowRule {
       let mut dst_taint = 0u8;
       match op.kind {
         U32OpKind::Clear => {}
+        U32OpKind::Div32 => {
+          dst_taint |= DIV_QUOT;
+        }
         U32OpKind::MulMadLo { is_mad, imm_ge2 } => {
           let t1 = op_taint(0, planes);
           let t2 = op_taint(1, planes);
@@ -2117,6 +2127,9 @@ impl Rule for U32GmemOffsetOverflowRule {
             any_cta_reg && op_is_cta_small_or_imm(0, planes) && op_is_cta_small_or_imm(1, planes);
           if op.op_is_reg[0] && op.op_is_reg[1] && !both_cta_small {
             dst_taint |= MUL32_DYN | ((t1 | t2 | t3) & (MUL32_DYN | MUL32_BYTE));
+            if !is_mad && ((t1 | t2) & DIV_QUOT) != 0 {
+              dst_taint |= DIV_PROD;
+            }
           } else if both_cta_small && (!is_mad || op_is_cta_small_or_imm(2, planes)) {
             dst_taint |= CTA_SMALL;
           } else {
@@ -2157,9 +2170,17 @@ impl Rule for U32GmemOffsetOverflowRule {
           let m = op_taint(0, planes) | op_taint(1, planes) | op_taint(2, planes);
           dst_taint |= m & (WIDE_ELEM | WIDE_BYTE);
         }
-        U32OpKind::Prop32 { is_unary_cta, is_bin_cta } => {
-          let m = op_taint(0, planes) | op_taint(1, planes) | op_taint(2, planes);
+        U32OpKind::Prop32 { is_unary_cta, is_bin_cta, is_sub, is_mov } => {
+          let t0 = op_taint(0, planes);
+          let t1 = op_taint(1, planes);
+          let t2 = op_taint(2, planes);
+          // NVCC lowers `x % d` as `div q, x, d; mul.lo prod, q, d; sub rem, x, prod`.
+          // Like native `rem`, the modulo result is bounded by `d` and clears `MUL32_*` taint.
+          let m = if is_sub && (t1 & DIV_PROD) != 0 { 0 } else { t0 | t1 | t2 };
           dst_taint |= m & (MUL32_DYN | MUL32_BYTE);
+          if is_mov {
+            dst_taint |= t0 & (DIV_QUOT | DIV_PROD);
+          }
           if (dst_taint & (MUL32_DYN | MUL32_BYTE)) == 0
             && ((is_unary_cta && op_reg_is_cta_small(0, planes))
               || (is_bin_cta

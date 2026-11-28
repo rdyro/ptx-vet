@@ -1694,3 +1694,188 @@ L_skip:
 "#;
   assert!(!has_rule(setp4_uni, "divergent-sync-hazard", Severity::Reject));
 }
+
+#[test]
+fn thunderkittens_and_mok_audit_regressions() {
+  use ptx_vet::ir::{Arch, GpuGen};
+
+  // 1a. WarpSim branch-narrowed lane-0 guard (`absmax_kernel` pattern): only lane 0 executes
+  //     `st.shared.b16 [base + (tid >> 4)]` -> even byte offset for lane 0 -> NO misalignment!
+  let lane0_st_b16 = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_lane0()
+.reqntid 256, 1, 1
+{
+  .shared .align 16 .b8 sbuf[64];
+  .reg .pred %p<2>;
+  .reg .b16 %rs<2>;
+  .reg .u32 %r<8>;
+  mov.u32 %r1, %tid.x;
+  and.b32 %r3, %r1, 31;
+  setp.ne.b32 %p0, %r3, 0;
+  @%p0 bra L_skip;
+  shr.u32 %r4, %r1, 4;
+  mov.u32 %r5, sbuf;
+  add.u32 %r6, %r5, %r4;
+  st.shared.b16 [%r6], %rs0;
+L_skip:
+  bar.sync 0;
+  ret;
+}
+"#;
+  assert!(
+    !has_rule(lane0_st_b16, "smem-bank-conflict-sim", Severity::Reject),
+    "lane-0 guarded st.shared.b16 must not report misalignment"
+  );
+
+  // 1b. Removing the branch guard exposes 16/32 misaligned lanes -> MUST still Reject!
+  let unguarded_st_b16 = lane0_st_b16.replace("@%p0 bra L_skip;", "");
+  assert!(has_rule(&unguarded_st_b16, "smem-bank-conflict-sim", Severity::Reject));
+
+  // 2. WarpSim 3-valued `or.pred` with unknown dynamic predicate + `lane_id != 0` (`MoK CLC_HANDLE` pattern).
+  let clc_or_pred = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_clc(.param .u32 p_flag)
+.reqntid 256, 1, 1
+{
+  .shared .align 16 .b8 clc[256];
+  .reg .pred %p<4>;
+  .reg .u32 %r<8>;
+  .reg .b128 %v<2>;
+  ld.param.u32 %r0, [p_flag];
+  mov.u32 %r1, %tid.x;
+  setp.eq.u32 %p0, %r0, 0;
+  not.pred %p1, %p0;
+  and.b32 %r2, %r1, 31;
+  setp.ne.b32 %p2, %r2, 0;
+  or.pred %p3, %p1, %p2;
+  @%p3 bra L_skip;
+  shr.u32 %r3, %r1, 1;
+  mov.u32 %r4, clc;
+  add.u32 %r5, %r4, %r3;
+  ld.shared.b128 %v0, [%r5];
+L_skip:
+  ret;
+}
+"#;
+  assert!(
+    !has_rule(clc_or_pred, "smem-bank-conflict-sim", Severity::Reject),
+    "partial-known or.pred lane-0 guard must narrow active_mask for ld.shared.b128"
+  );
+
+  // 3. NVCC `x % d` (`div + mul.lo + sub`) remainder must NOT taint 64-bit stride/byte offsets,
+  //    even when the dividend `x` itself comes from a 32-bit persistent `mad.lo` (`iter * nctaid + ctaid`).
+  let nvcc_rem_64bit = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_rem(.param .u64 p_out, .param .u32 p_d, .param .u32 p_stride, .param .u32 p_iter)
+.reqntid 128, 1, 1
+{
+  .reg .u32 %r<12>;
+  .reg .u64 %rd<8>;
+  ld.param.u64 %rd0, [p_out];
+  ld.param.u32 %r1, [p_d];
+  ld.param.u32 %r2, [p_stride];
+  ld.param.u32 %r7, [p_iter];
+  mov.u32 %r8, %nctaid.x;
+  mov.u32 %r9, %ctaid.x;
+  mad.lo.s32 %r0, %r7, %r8, %r9;
+  div.s32 %r3, %r0, %r1;
+  mul.lo.s32 %r4, %r3, %r1;
+  sub.s32 %r5, %r0, %r4;
+  shl.b32 %r6, %r5, 7;
+  cvt.s64.s32 %rd1, %r6;
+  cvt.s64.s32 %rd2, %r2;
+  mul.lo.s64 %rd3, %rd1, %rd2;
+  shl.b64 %rd4, %rd3, 2;
+  add.s64 %rd5, %rd0, %rd4;
+  st.global.b32 [%rd5], %r0;
+  ret;
+}
+"#;
+  assert!(
+    !has_rule(nvcc_rem_64bit, "u32-gmem-offset-overflow", Severity::Reject)
+      && !has_rule(nvcc_rem_64bit, "u32-gmem-offset-overflow", Severity::Warn),
+    "div+mul.lo+sub remainder widened before 64-bit stride/byte scaling must not trigger u32-gmem-offset-overflow"
+  );
+
+  // 4. TMA store global-visibility drain (`cp.async.bulk.wait_group 0`) before inter-SM `red.release.gpu.global.add`
+  //    is semantically mandatory (not unpipelined), and leader-guarded `red.release` warns instead of rejecting.
+  let publish_drain = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_pub(.param .u64 p_desc, .param .u64 p_bar, .param .u32 p_n)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[4096];
+  .reg .pred %p<3>;
+  .reg .u32 %r<8>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_desc];
+  ld.param.u64 %rd1, [p_bar];
+  ld.param.u32 %r0, [p_n];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, 0;
+  mov.u32 %r3, smem;
+L_lp:
+  cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group [%rd0, {%r2, %r2}], [%r3];
+  cp.async.bulk.commit_group;
+  cp.async.bulk.wait_group 0;
+  bar.sync 0;
+  setp.ne.b32 %p0, %r1, 0;
+  @%p0 bra L_skip_arr;
+  red.release.gpu.global.add.s32 [%rd1], 1;
+L_skip_arr:
+  add.u32 %r2, %r2, 1;
+  setp.lt.u32 %p1, %r2, %r0;
+  @%p1 bra L_lp;
+  ret;
+}
+"#;
+  assert!(
+    !has_rule(publish_drain, "unpipelined-async-wait", Severity::Reject),
+    "wait_group 0 before inter-SM red.release publish must not trigger unpipelined-async-wait"
+  );
+  assert!(
+    has_rule(publish_drain, "serializing-atomics-in-loop", Severity::Warn)
+      && !has_rule(publish_drain, "serializing-atomics-in-loop", Severity::Reject),
+    "leader-guarded inter-SM red.release should Warn, not Reject"
+  );
+  // `.read 0` (SMEM-read drain, NOT global-visibility drain) MUST still Reject even with red.release!
+  let read_drain = publish_drain.replace("cp.async.bulk.wait_group 0;", "cp.async.bulk.wait_group.read 0;");
+  assert!(has_rule(&read_drain, "unpipelined-async-wait", Severity::Reject));
+
+  // 5. Vera Rubin `sm_107a` / `vr200` arch classification and 327 KB SMEM limit.
+  let vr = Arch::parse("sm_107a").unwrap();
+  assert_eq!(vr.gen(), GpuGen::Rubin);
+  assert!(vr.has_tcgen05());
+  assert_eq!(vr.max_smem_bytes(), 327 * 1024);
+  assert_eq!(Arch::parse("vr200").unwrap(), vr);
+
+  // 6. Small <=32B `.local` array with low live regs clarifies dynamic stack array in diagnostic.
+  let small_local = r#"
+.version 8.8
+.target sm_100a
+.address_size 64
+.visible .entry k_loc()
+.reqntid 128, 1, 1
+{
+  .local .align 8 .b8 __local_depot[8];
+  .reg .u32 %r<4>;
+  .reg .u64 %rd<2>;
+  mov.u64 %rd0, __local_depot;
+  st.local.v2.b32 [%rd0], {%r0, %r1};
+  ld.local.b32 %r2, [%rd0];
+  ret;
+}
+"#;
+  let rep_loc = vet_ptx(small_local, &VetOptions::default()).unwrap();
+  let loc_f = rep_loc.findings.iter().find(|f| f.rule_id == "local-mem-spill").unwrap();
+  assert!(loc_f.why_slow.contains("dynamically indexed stack array"));
+}

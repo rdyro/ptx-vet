@@ -399,17 +399,32 @@ impl<'a> WarpSim<'a> {
   }
 
   #[inline]
+  fn eval_pred_3val(&self, op: &Operand<'a>, sc: usize) -> (u32, u32) {
+    match op {
+      Operand::Reg(r) => self
+        .lookup(r, sc)
+        .map_or((0, 0), |id| (self.state.pred_known[id], self.state.pred_val[id])),
+      _ => match op.as_i64() {
+        Some(0) => (0xFFFF_FFFFu32, 0),
+        Some(_) => (0xFFFF_FFFFu32, 0xFFFF_FFFFu32),
+        None => (0, 0),
+      },
+    }
+  }
+
+  #[inline]
   pub(crate) fn active_mask_for(&self, inst: &Instruction<'a>, sc: usize) -> u32 {
+    let base = self.state.active_mask;
     let Some(p) = &inst.predicate else {
-      return 0xFFFF_FFFFu32;
+      return base;
     };
     let Some(id) = self.lookup(p.reg, sc) else {
-      return 0xFFFF_FFFFu32;
+      return base;
     };
-    if !self.state.pred_known[id] {
-      return 0xFFFF_FFFFu32;
-    }
-    if p.negated { !self.state.pred_mask[id] } else { self.state.pred_mask[id] }
+    let k = self.state.pred_known[id];
+    let v = self.state.pred_val[id] & k;
+    let must_false = if p.negated { v } else { k & !v };
+    base & !must_false
   }
 
   #[inline]
@@ -433,9 +448,10 @@ impl<'a> WarpSim<'a> {
     let Some(id) = self.lookup(r, sc) else {
       return;
     };
-    self.state.pred_known[id] = false;
+    self.state.pred_known[id] = 0;
+    self.state.pred_val[id] = 0;
     self.clear_tags_masked(id, mask);
-    if mask == 0xFFFF_FFFFu32 {
+    if mask == 0xFFFF_FFFFu32 || mask == self.state.active_mask {
       self.state.reg_vals[id] = self.intern_slot(val);
     } else if mask != 0 {
       let cur = self.expand_val(self.state.reg_vals[id]);
@@ -456,7 +472,8 @@ impl<'a> WarpSim<'a> {
   #[inline]
   fn clear_pred(&mut self, r: &str, sc: usize) {
     if let Some(id) = self.lookup(r, sc) {
-      self.state.pred_known[id] = false;
+      self.state.pred_known[id] = 0;
+      self.state.pred_val[id] = 0;
     }
   }
 
@@ -508,13 +525,12 @@ impl<'a> WarpSim<'a> {
       "not" => {
         if let (Some(Operand::Reg(dst)), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
           if inst.dtype == Some(DataType::Pred) {
-            if let Operand::Reg(sr) = src {
-              if let (Some(did), Some(sid)) = (self.lookup(dst, sc), self.lookup(sr, sc)) {
-                if inst.predicate.is_none() && self.state.pred_known[sid] {
-                  self.state.pred_known[did] = true;
-                  self.state.pred_mask[did] = !self.state.pred_mask[sid];
-                  return;
-                }
+            if inst.predicate.is_none() {
+              if let Some(did) = self.lookup(dst, sc) {
+                let (k, v) = self.eval_pred_3val(src, sc);
+                self.state.pred_known[did] = k;
+                self.state.pred_val[did] = k & !v;
+                return;
               }
             }
             self.write_reg(dst, sc, RegSlot::default(), mask);
@@ -574,10 +590,11 @@ impl<'a> WarpSim<'a> {
               None
             };
             if let Some(em) = elected {
-              self.state.pred_known[id] = true;
-              self.state.pred_mask[id] = em;
+              self.state.pred_known[id] = 0xFFFF_FFFFu32;
+              self.state.pred_val[id] = em;
             } else {
-              self.state.pred_known[id] = false;
+              self.state.pred_known[id] = 0;
+              self.state.pred_val[id] = 0;
             }
           }
         }
@@ -665,13 +682,12 @@ impl<'a> WarpSim<'a> {
     match (op0, op1) {
       (Operand::Reg(dst), src) => {
         if inst.dtype == Some(DataType::Pred) {
-          if let Operand::Reg(sr) = src {
-            if let (Some(did), Some(sid)) = (self.lookup(dst, sc), self.lookup(sr, sc)) {
-              if inst.predicate.is_none() && self.state.pred_known[sid] {
-                self.state.pred_known[did] = true;
-                self.state.pred_mask[did] = self.state.pred_mask[sid];
-                return;
-              }
+          if inst.predicate.is_none() {
+            if let Some(did) = self.lookup(dst, sc) {
+              let (k, v) = self.eval_pred_3val(src, sc);
+              self.state.pred_known[did] = k;
+              self.state.pred_val[did] = v & k;
+              return;
             }
           }
           self.write_reg(dst, sc, RegSlot::default(), mask);
@@ -810,22 +826,28 @@ impl<'a> WarpSim<'a> {
     };
     if inst.dtype == Some(DataType::Pred) && matches!(inst.opcode, "and" | "or" | "xor") {
       if inst.predicate.is_none() {
-        if let (Operand::Reg(r1), Operand::Reg(r2)) = (op1, op2) {
-          if let (Some(did), Some(id1), Some(id2)) =
-            (self.lookup(dst, sc), self.lookup(r1, sc), self.lookup(r2, sc))
-          {
-            if self.state.pred_known[id1] && self.state.pred_known[id2] {
-              let m1 = self.state.pred_mask[id1];
-              let m2 = self.state.pred_mask[id2];
-              self.state.pred_known[did] = true;
-              self.state.pred_mask[did] = match inst.opcode {
-                "and" => m1 & m2,
-                "or" => m1 | m2,
-                _ => m1 ^ m2,
-              };
-              return;
+        if let Some(did) = self.lookup(dst, sc) {
+          let (ka, va) = self.eval_pred_3val(op1, sc);
+          let (kb, vb) = self.eval_pred_3val(op2, sc);
+          let (k_out, v_out) = match inst.opcode {
+            "and" => {
+              let k0 = (ka & !va) | (kb & !vb);
+              let k1 = (ka & va) & (kb & vb);
+              (k0 | k1, k1)
             }
-          }
+            "or" => {
+              let k1 = (ka & va) | (kb & vb);
+              let k0 = (ka & !va) & (kb & !vb);
+              (k0 | k1, k1)
+            }
+            _ => {
+              let k = ka & kb;
+              (k, k & (va ^ vb))
+            }
+          };
+          self.state.pred_known[did] = k_out;
+          self.state.pred_val[did] = v_out;
+          return;
         }
       }
       self.write_reg(dst, sc, RegSlot::default(), mask);
@@ -1084,10 +1106,12 @@ impl<'a> WarpSim<'a> {
     let id = self.lookup(dst, sc);
     let qid = secondary_pred.and_then(|q| self.lookup(q, sc));
     if let Some(i) = id {
-      self.state.pred_known[i] = false;
+      self.state.pred_known[i] = 0;
+      self.state.pred_val[i] = 0;
     }
     if let Some(qi) = qid {
-      self.state.pred_known[qi] = false;
+      self.state.pred_known[qi] = 0;
+      self.state.pred_val[qi] = 0;
     }
     if id.is_none() && qid.is_none() {
       return;
@@ -1153,12 +1177,12 @@ impl<'a> WarpSim<'a> {
       }
     }
     if let Some(i) = id {
-      self.state.pred_known[i] = true;
-      self.state.pred_mask[i] = m;
+      self.state.pred_known[i] = 0xFFFF_FFFFu32;
+      self.state.pred_val[i] = m;
     }
     if let Some(qi) = qid {
-      self.state.pred_known[qi] = true;
-      self.state.pred_mask[qi] = !m;
+      self.state.pred_known[qi] = 0xFFFF_FFFFu32;
+      self.state.pred_val[qi] = !m;
     }
   }
 
@@ -1173,8 +1197,10 @@ impl<'a> WarpSim<'a> {
     };
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
+    let pid_full = self
+      .lookup(pred, sc)
+      .filter(|&id| (self.state.pred_known[id] & mask) == mask);
     let saved_tags = if self.track_tags {
-      let pid_opt = self.lookup(pred, sc).filter(|&id| self.state.pred_known[id]);
       let id_a = match op1 {
         Operand::Reg(r) => self.lookup(r, sc),
         _ => None,
@@ -1183,8 +1209,8 @@ impl<'a> WarpSim<'a> {
         Operand::Reg(r) => self.lookup(r, sc),
         _ => None,
       };
-      if let Some(pid) = pid_opt {
-        let pm = self.state.pred_mask[pid];
+      if let Some(pid) = pid_full {
+        let pm = self.state.pred_val[pid];
         let mut out = [[0u64; 8]; 32];
         for (l, dst_l) in out.iter_mut().enumerate() {
           *dst_l = if (pm & (1u32 << l)) != 0 {
@@ -1202,11 +1228,11 @@ impl<'a> WarpSim<'a> {
     } else {
       None
     };
-    let res = if let Some(pid) = self.lookup(pred, sc).filter(|&id| self.state.pred_known[id]) {
-      let pm = self.state.pred_mask[pid];
-      if pm == 0xFFFF_FFFFu32 {
+    let res = if let Some(pid) = pid_full {
+      let pm = self.state.pred_val[pid];
+      if (pm & mask) == mask {
         a
-      } else if pm == 0 {
+      } else if (pm & mask) == 0 {
         b
       } else if a.kind == b.kind && a.kind != ValKind::Unknown {
         let lanes = Lanes::from_fn(|l| if (pm & (1u32 << l)) != 0 { a.lanes.0[l] } else { b.lanes.0[l] });

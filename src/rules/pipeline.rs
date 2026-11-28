@@ -118,6 +118,7 @@ impl Rule for UnpipelinedAsyncWaitRule {
       let mut has_own_tma_store = false;
       let mut has_own_wgmma = false;
       let mut has_softmax_ops = false;
+      let mut has_global_release_signal = false;
       let mut pipelined_cp_wait_blocks: Vec<usize> = Vec::new();
       let mut lp_waits: Vec<(&Instruction<'_>, WaitKind)> = Vec::new();
 
@@ -134,6 +135,12 @@ impl Rule for UnpipelinedAsyncWaitRule {
             has_own_wgmma = true;
           } else if inst.opcode == "ex2" {
             has_softmax_ops = true;
+          } else if (matches!(inst.opcode, "red" | "atom" | "st")
+            && matches!(inst.state_space, crate::ir::StateSpace::Global | crate::ir::StateSpace::Generic)
+            && (inst.has_mod("release") || inst.has_mod("acq_rel")))
+            || (inst.opcode == "fence" && inst.has_mod("acq_rel") && (inst.has_mod("gpu") || inst.has_mod("sys")))
+          {
+            has_global_release_signal = true;
           }
 
           let is_cp_bulk_wait_zero = inst.opcode == "cp"
@@ -179,7 +186,10 @@ impl Rule for UnpipelinedAsyncWaitRule {
             }
           }
           WaitKind::TmaBulk => {
-            if !has_nested_loop && has_own_tma_store {
+            // A full global-visibility TMA store drain (`cp.async.bulk.wait_group 0`, without `.read`)
+            // is required for memory ordering before an inter-SM release barrier arrival.
+            let is_publish_drain = has_global_release_signal && !inst.has_exact_mod("read");
+            if !has_nested_loop && has_own_tma_store && !is_publish_drain {
               hits.push((inst, Severity::Reject));
             }
           }
