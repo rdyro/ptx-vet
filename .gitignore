@@ -1,11 +1,41 @@
+# Rust / Cargo
 /target/
 **/target/
+**/*.rs.bk
+*.pdb
+.cargo/config.toml
+
+# Python
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
+*$py.class
 .pytest_cache/
 .ruff_cache/
-.cargo/config.toml
+.mypy_cache/
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# CUDA / PTX / Profiler outputs
 *.ptx.tmp
 *.cubin
+*.fatbin
+*.sass
+*.o
+*.so
+*.out
+*.ncu-rep
+*.nsys-rep
+*.qdrep
+*.sqlite
+
+# Editors / OS
 .DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
