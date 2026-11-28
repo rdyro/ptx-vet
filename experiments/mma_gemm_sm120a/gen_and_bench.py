@@ -12,16 +12,22 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 
 import torch
 
 EXP_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = EXP_DIR.parent.parent
 KERN_DIR = EXP_DIR / "kernels"
-PTXAS = "/usr/local/cuda/bin/ptxas"
-PTX_VET_BIN = pathlib.Path("/home/rdyro/.cache/cargo-target/ptx-vet/release/ptx-vet")
+PTXAS = os.environ.get("PTXAS", shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas")
+PTX_VET_BIN = pathlib.Path(
+  os.environ.get("PTX_VET_BIN") or shutil.which("ptx-vet") or (REPO_ROOT / "target" / "release" / "ptx-vet")
+)
 
 _LIBCUDA = ctypes.CDLL("libcuda.so.1")
 _LIBCUDA.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
@@ -826,8 +832,8 @@ def compile_and_bench(
   warp_proc = subprocess.run([str(PTX_VET_BIN), "--warp-report", "--json", str(ptx_path)], capture_output=True, text=True)
   warp_rep = json.loads(warp_proc.stdout)[0]
 
-  # 2. Assemble with ptxas into /tmp (never drop .cubin in Dropbox!)
-  cubin_path = pathlib.Path("/tmp") / f"mma_gemm_{entry}.cubin"
+  # 2. Assemble with ptxas into a temporary directory
+  cubin_path = pathlib.Path(tempfile.gettempdir()) / f"mma_gemm_{entry}.cubin"
   p = subprocess.run([PTXAS, "-O3", "-arch=sm_120a", str(ptx_path), "-o", str(cubin_path)], capture_output=True, text=True)
   if p.returncode != 0:
     raise RuntimeError(f"ptxas failed on {entry}:\n{p.stderr}")

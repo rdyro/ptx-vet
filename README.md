@@ -186,6 +186,18 @@ fix = "Feed fp16/bf16 directly into wgmma or tcgen05.mma."
 ptx-vet -j4 --ptxas --deny-warnings --check-funcs --json kernels/*.ptx
 ```
 
+## Lessons Learned Writing PTX by Hand
+
+Recurring failure modes encountered while authoring raw PTX kernels (FlashAttention prefill/decode, Q4/INT8 GEMV, FP16 Tensor Core GEMM, RMSNorm) and auditing NVCC/ThunderKittens/MoE megakernels, and the workflow habits that prevent them:
+
+- **Never hand-number virtual register pools**: manual `%r0..%r99` indexing is the top source of silent clobbers during refactors (especially overwriting loop-live-in SMEM/GMEM pointers or clobbering outer regs inside inline helpers). Author with descriptive names, scoped `{ .reg ... }` blocks, and `// @helper name out:%rA` annotations, then graph-color via `ptx-vet --alloc-regs kernel.ptx | ptx-vet --ptxas -` so `scoped-reg-collision` and `loop-ptr-reg-clobber` guard every boundary.
+- **Check `ptxas` CSE spill traps after every unroll or pipeline edit**: virtual PTX liveness (`--reg-report`) and physical `ptxas` register usage diverge when `ptxas` hoists repeated SMEM/GMEM address expressions across loops and blows past a `128r` or `255r` cliff. Keep per-step address math cheap and local, watch `threads * regs <= 65,536` per SM, and never chase theoretical occupancy with an overly tight `.maxnreg` that triggers spills.
+- **Avoid 32-bit stride/byte pointer offsets**: `mul.lo`/`mad.lo` + `shl.b32` widened via `cvt.u64.u32` silently wraps modulo `4 GB` (or `2^31` signed elements) on large batches/sequences. Widen early with `mul.wide.u32` / `mad.wide.u32`, `add.u64`, and `shl.b64`.
+- **Beware silent Tensor Core & SMEM layout bugs**: `ldmatrix`/`stmatrix` silently produce wrong math with zero hardware trap when two lanes alias the same 8x8 SMEM subtile (e.g., missing `(lane >> 3)` / `(lane >> 4)`), when `.trans` mismatches `mma.sync`, or when a virtual register named `%pm0..%pm7` shadows a PTX special register. Run `--tc-report`, `--warp-report`, and `--diff-layout edited.ptx orig.ptx` before touching the GPU.
+- **Verify `cp.async` ring steady state and WAR barriers**: off-by-one `cp.async.wait_group N` (draining to `0`, or `N >= in_flight` becoming a no-op on iteration 2) and missing `bar.sync` before cross-warp reads or next-iteration stage overwrite are subtle in multi-stage rings; inspect `--stage-report` (`smem-stage-race`, `smem-loop-barrier-hazard`). For OOB tail rows, pass `0` to `cp.async`'s 4th `src-size` operand so hardware zero-fills SMEM without divergent branches.
+- **Watch hidden local/generic aperture costs in CUDA/NVCC PTX**: dynamically indexed small local arrays (e.g., `uint32_t addr[2]`) lower to `.local` (`LDL`/`STL`) even at low register pressure (replace with `selp` or unrolling), and generic `ld`/`st` without explicit `.global`/`.shared` often survives into SASS (`LD.E`/`ST.E`). Add `.L1::no_allocate` / `.cs` / `.cg` on streaming wide loads (`v4`/`v8`) and `.approx.ftz.f32` on ML inner-loop transcendentals.
+- **Pair static verification with a non-uniform GPU oracle**: `ptx-vet` catches structural, layout, pipeline, and safety bugs in milliseconds, but always validate against an FP32 GPU reference on non-tile-multiple shapes (e.g., prime `M, N, K` or sequence lengths) to catch algorithmic sign, scale, or masking errors.
+
 ## Built-In Rules (37 Static + Opt-In `--ptxas`)
 
 Run `ptx-vet --list-rules` for exact severity, tier, and minimum SM per rule.

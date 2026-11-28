@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
 
@@ -15,9 +17,11 @@ import triton.language as tl
 
 EXP_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = EXP_DIR.parent.parent
-PTXAS = "/usr/local/cuda/bin/ptxas"
-NVDISASM = "/usr/local/cuda/bin/nvdisasm"
-PTX_VET_BIN = pathlib.Path("/home/rdyro/.cache/cargo-target/ptx-vet/release/ptx-vet")
+PTXAS = os.environ.get("PTXAS", shutil.which("ptxas") or "/usr/local/cuda/bin/ptxas")
+NVDISASM = os.environ.get("NVDISASM", shutil.which("nvdisasm") or "/usr/local/cuda/bin/nvdisasm")
+PTX_VET_BIN = pathlib.Path(
+  os.environ.get("PTX_VET_BIN") or shutil.which("ptx-vet") or (REPO_ROOT / "target" / "release" / "ptx-vet")
+)
 
 SHAPES = [
   ("dram_N4096", 32768, 4096),

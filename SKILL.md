@@ -5,19 +5,17 @@ description: Fast static PTX performance, correctness, 32-lane SMEM bank-conflic
 
 # ptx-vet Workflow Skill
 
-Use `ptx-vet` as your sub-millisecond inner feedback loop whenever authoring, refactoring, or hand-editing PTX kernels (or auditing emitted Mosaic GPU / Pallas PTX).
+Use `ptx-vet` as your millisecond inner feedback loop whenever authoring, refactoring, or hand-editing PTX kernels (or auditing NVCC, ThunderKittens, or Mosaic GPU / Pallas PTX).
 
-Binary location (built with `cargo build --release` in `/home/rdyro/Dropbox/projects/ptx-vet`):
-`/home/rdyro/.cache/cargo-target/ptx-vet/release/ptx-vet`
-
-Python bridge:
-`/home/rdyro/Dropbox/projects/ptx-vet/python/ptx_vet.py`
+Build once from the repository root (`cargo build --release`):
+- Binary: `target/release/ptx-vet` (or install onto `PATH`, or set `PTX_VET_BIN`)
+- Python bridge: `python/ptx_vet.py`
 
 ## 1. The Fast Edit-Verify-Benchmark Loop
 
 Run these checks in order after every PTX edit before spending GPU benchmark time:
 
-1. **Static verification (sub-millisecond, catches correctness + perf cliffs)**:
+1. **Static verification (catches correctness + perf cliffs in milliseconds)**:
    ```bash
    ptx-vet kernel.ptx
    ```
@@ -26,22 +24,32 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
    - Exit `2`: syntax/parse error or bad CLI flag.
    - Vet an entire directory in parallel: `ptx-vet -j 8 kernels/*.ptx`.
 
-2. **32-lane SMEM bank-conflict & alignment simulation (`--warp-report`)**:
+2. **Named-register authoring & live-register pressure (`--alloc-regs`, `--reg-report`)**:
+   ```bash
+   ptx-vet --alloc-regs kernel_named.ptx | ptx-vet --ptxas -
+   ptx-vet --reg-report kernel.ptx
+   ```
+   - Avoid hand-numbering `%r0..%r99` pools: author with named virtual registers, scoped `{ .reg ... }` blocks, and `// @helper name out:%rA` ... `// @endhelper` annotations so `scoped-reg-collision` and `loop-ptr-reg-clobber` catch accidental clobbers, then compact pools with `--alloc-regs`.
+   - Use `--reg-report` to pinpoint peak live pressure lines, per-prefix counts, live-across-backedge counts, and exact CTA/SM register occupancy cliffs (`threads * regs <= 65,536`).
+
+3. **32-lane SMEM bank-conflict, Tensor Core fragment, and stage-ring simulation (`--warp-report`, `--tc-report`, `--stage-report`)**:
    ```bash
    ptx-vet --warp-report --warp 0 kernel.ptx
+   ptx-vet --tc-report --warp 0 kernel.ptx
+   ptx-vet --stage-report kernel.ptx
    ```
-   - Inspects every `ld.shared`, `st.shared`, `ldmatrix`, and `stmatrix` in the warp.
-   - Reports exact wavefront counts (`1-way` = conflict-free, `8-way` = 8x SMEM stall!) and misaligned lanes.
-   - For warp-specialized kernels (where warps 0..3 are TMA producers and warps 4+ are MMA consumers), pass `--warp 4`.
+   - `--warp-report` inspects every `ld.shared`, `st.shared`, `ldmatrix`, and `stmatrix` in the warp, reporting exact wavefront counts (`1-way` = conflict-free, `8-way` = 8x SMEM stall) and misaligned lanes (use `--warp 4` for warp-specialized consumer warpgroups).
+   - `--tc-report` checks `ldmatrix` -> `mma.sync` -> `stmatrix` fragment provenance, `.trans` consistency, and duplicate 8x8 SMEM subtiles (silent wrong-math bugs with no hardware trap).
+   - `--stage-report` verifies `cp.async` prologue depth, `wait_group N` steady-state in-flight counts (catching iteration-2 no-op waits), and `bar.sync` / WAR barriers.
 
-3. **Layout-equivalence proof across edits (`--diff-layout`)**:
+4. **Layout-equivalence proof across edits (`--diff-layout`)**:
    ```bash
    ptx-vet --diff-layout edited.ptx --warp 0 orig.ptx
    ```
    - Tracks tagged SMEM byte offsets into every `mma` operand (`A`/`B` across all 32 lanes) and tagged MMA accumulator bytes into every SMEM epilogue store (`st.shared` / `stmatrix`).
-   - Use this whenever rewriting SMEM swizzles, switching `ld.shared` to `ldmatrix`, or switching `st.shared` to `stmatrix`: exit `0` (`LAYOUT MATCH`) proves 32-lane byte-level equivalence before compiling or running on GPU.
+   - Run whenever rewriting SMEM swizzles, switching `ld.shared` to `ldmatrix`, or switching `st.shared` to `stmatrix`: exit `0` (`LAYOUT MATCH`) proves 32-lane byte-level equivalence before compiling or running on GPU.
 
-4. **Physical register, spill, and SM occupancy ground truth (`--ptxas`)**:
+5. **Physical register, spill, and SM occupancy ground truth (`--ptxas`)**:
    ```bash
    ptx-vet --ptxas kernel.ptx
    ```
@@ -50,9 +58,9 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
    - Rejects with `ptxas-physical-spill` if `spill_stores > 0 || spill_loads > 0` (catches `ptxas` CSE register spills that virtual PTX liveness alone cannot see).
    - Use `--allow ptxas-physical-spill` only when intentionally inspecting stats while debugging a spilling kernel.
 
-5. **Real GPU correctness oracle + microbenchmark**:
-   - Validate numerical output against a high-precision reference (e.g. FP32 PyTorch oracle) across multiple shapes, edge sizes, and non-uniform inputs.
-   - Measure steady-state GPU latency with CUDA events (`L2-cold` and `L2-hot` as appropriate) and compare against hardware ceilings (DRAM bandwidth or Tensor Core TFLOP/s).
+6. **Real GPU correctness oracle + microbenchmark**:
+   - Validate numerical output against a high-precision reference (e.g. FP32 PyTorch/JAX oracle) across non-tile-multiple shapes (e.g. prime dimensions), edge sizes, and non-uniform inputs.
+   - Measure steady-state GPU latency with CUDA events (`L2-cold` and `L2-hot` as appropriate) and compare against hardware ceilings (DRAM bandwidth or Tensor Core TFLOPS).
 
 ## 2. Choosing Profiles and Flags
 
@@ -60,10 +68,10 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
 - `--profile memory`: memory, pipeline, spill, and occupancy checks for bandwidth-bound elementwise/norm/reduction kernels.
 - `--profile scientific`: `core` rules only (allows intentional FP64, exact IEEE `div.rn`/`sqrt.rn`, and scalar FMA solvers while still rejecting spills, bank conflicts, int div/rem, and sync hazards).
 - `--profile strict`: adds Hopper+/Blackwell architecture enforcement (`legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`).
-- `--arch <target>`: override SM target (`a100`, `sm_80`, `ada`, `h100`, `sm_90a`, `b200`, `sm_100a`, `rtx50`, `sm_120a`, `rubin`, `sm_130a`).
+- `--arch <target>`: override SM target (`a100`, `sm_80`, `ada`, `h100`, `sm_90a`, `b200`, `sm_100a`, `b300`, `sm_103a`, `rtx50`, `sm_120a`, `vr200`, `sm_107a`, `rubin`, `sm_130a`).
 - `--allow <ids>`, `--enable <ids>`, `--only <ids>`: fine-grained rule control.
 - `--rules <file.toml>`: load custom declarative IR rules and `[config]` overrides without recompiling Rust.
-- `--json`: machine-readable output for all modes (`vet`, `--list-rules`, `--warp-report`, `--diff-layout`, and multi-file sweeps).
+- `--json`: machine-readable output for all modes (`vet`, `--list-rules`, `--warp-report`, `--tc-report`, `--stage-report`, `--reg-report`, `--diff-layout`, and multi-file sweeps).
 
 ## 3. High-Leverage Rule Triage Guide
 

@@ -9,7 +9,7 @@ Baseline: cuBLAS `torch.matmul(A, B.T)` = `1.533 ms` (**89.7 TFLOP/s**).
 ## Reproduce
 
 ```bash
-/home/rdyro/venv/bin/python experiments/mma_gemm_sm120a/gen_and_bench.py
+python3 experiments/mma_gemm_sm120a/gen_and_bench.py
 ```
 
 ## Optimization Progression Driven by `ptx-vet`

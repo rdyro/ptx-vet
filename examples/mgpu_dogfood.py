@@ -1,7 +1,7 @@
 """Live Mosaic GPU (Pallas) dogfooding suite for ptx-vet (passing, subtle, and inline_mgpu examples).
 
 Run from repo root:
-  PYTHONPATH=. /home/rdyro/venv/bin/python examples/mgpu_dogfood.py
+  PYTHONPATH=. python3 examples/mgpu_dogfood.py
 """
 
 from __future__ import annotations
