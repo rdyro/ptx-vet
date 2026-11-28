@@ -1,0 +1,696 @@
+//! Symbolic Tensor Core fragment mapping verifier (`--tc-report` and `tc-fragment-mismatch`).
+//!
+//! Traces 32-lane `ldmatrix` -> `mma.sync` -> `cvt` -> `stmatrix` fragment provenance and SMEM tile
+//! geometry using `warp_sim`, reporting lane-to-tile strides and flagging structural fragment bugs
+//! (duplicate fragment registers, mixed `.trans` polarity, misaligned matrix addresses, and duplicate
+//! `ldmatrix` 8-row tile pointers).
+
+use std::collections::BTreeSet;
+
+use crate::ir::{KernelIr, Operand};
+use crate::report::json_escape;
+use crate::rules::{ArchContext, Finding, Rule, Severity};
+use crate::warp_sim::{
+  build_rpo_pos, compute_matrix_bank_ways, propagate_to_succs, WarpSim, WarpState,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FragOrigin {
+  Unknown,
+  LdMatrix {
+    line: usize,
+    trans: bool,
+    x_count: u8,
+    matrix_idx: u8,
+    smem_base: Option<u16>,
+    bank_ways: u32,
+  },
+  MmaAcc {
+    line: usize,
+    slot_idx: u8,
+  },
+  PackedFromAcc {
+    line: usize,
+  },
+}
+
+#[derive(Debug, Clone)]
+pub struct MatrixTileOp {
+  pub line: usize,
+  pub loop_depth: u32,
+  pub opcode: String,
+  pub is_store: bool,
+  pub trans: bool,
+  pub x_count: u8,
+  pub bank_ways: u32,
+  pub misaligned_lanes: u32,
+  pub row_stride_bytes: Option<i64>,
+  pub from_mma_acc: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MmaFragmentOp {
+  pub line: usize,
+  pub loop_depth: u32,
+  pub shape: String,
+  pub a_layout: String,
+  pub b_layout: String,
+  pub a_origin: String,
+  pub b_origin: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TcIssue {
+  pub severity: Severity,
+  pub line: usize,
+  pub loop_depth: u32,
+  pub instruction: String,
+  pub kind: String,
+  pub detail: String,
+  pub fix: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TcLayoutReport {
+  pub kernel: String,
+  pub warp_id: u32,
+  pub ldmatrix_ops: Vec<MatrixTileOp>,
+  pub stmatrix_ops: Vec<MatrixTileOp>,
+  pub mma_ops: Vec<MmaFragmentOp>,
+  pub issues: Vec<TcIssue>,
+}
+
+fn matrix_x_count(inst: &crate::ir::Instruction<'_>) -> u8 {
+  if inst.has_exact_mod("x4") {
+    4
+  } else if inst.has_exact_mod("x2") {
+    2
+  } else {
+    1
+  }
+}
+
+fn mma_shape_and_layouts(inst: &crate::ir::Instruction<'_>) -> (String, String, String) {
+  let shape = inst
+    .modifiers
+    .iter()
+    .copied()
+    .find(|m| m.starts_with('m') && m.contains('n') && m.contains('k'))
+    .unwrap_or("unknown")
+    .to_string();
+  let mut layouts: Vec<&str> = Vec::new();
+  for &m in &inst.modifiers {
+    if matches!(m, "row" | "col") {
+      layouts.push(m);
+    }
+  }
+  let a_layout = layouts.first().copied().unwrap_or("?").to_string();
+  let b_layout = layouts.get(1).copied().unwrap_or("?").to_string();
+  (shape, a_layout, b_layout)
+}
+
+fn infer_row_stride(addrs: &[u64; 32], active_mask: u32) -> Option<i64> {
+  if (active_mask & 0xFF) != 0xFF {
+    return None;
+  }
+  let d0 = addrs[1].wrapping_sub(addrs[0]) as i64;
+  if d0 == 0 {
+    return Some(0);
+  }
+  let uniform = (1..7).all(|r| (addrs[r + 1].wrapping_sub(addrs[r]) as i64) == d0);
+  if uniform {
+    return Some(d0);
+  }
+  // Handle XOR-swizzled rows (`row * stride ^ ((row & 7) << 4)`): check delta between row 0 and row 4
+  // or check high-bit row stride `(addrs[r] & !0x7F)` if monotonically spaced!
+  let hi0 = (addrs[1] & !0x7Fu64).wrapping_sub(addrs[0] & !0x7Fu64) as i64;
+  if hi0 != 0 && (1..7).all(|r| ((addrs[r + 1] & !0x7Fu64).wrapping_sub(addrs[r] & !0x7Fu64) as i64) == hi0) {
+    return Some(hi0);
+  }
+  None
+}
+
+fn summarize_operand_origins(origins: &[FragOrigin]) -> String {
+  if origins.is_empty() {
+    return "empty".into();
+  }
+  let mut ld_count = 0usize;
+  let mut trans_any = false;
+  let mut norm_any = false;
+  let mut x_cnt = 0u8;
+  let mut ways = 1u32;
+  let mut acc_count = 0usize;
+  for o in origins {
+    match o {
+      FragOrigin::LdMatrix { trans, x_count, bank_ways, .. } => {
+        ld_count += 1;
+        if *trans {
+          trans_any = true;
+        } else {
+          norm_any = true;
+        }
+        x_cnt = *x_count;
+        ways = ways.max(*bank_ways);
+      }
+      FragOrigin::MmaAcc { .. } | FragOrigin::PackedFromAcc { .. } => acc_count += 1,
+      FragOrigin::Unknown => {}
+    }
+  }
+  if ld_count == origins.len() {
+    let pol = match (norm_any, trans_any) {
+      (true, true) => "mixed-trans!",
+      (false, true) => "trans",
+      _ => "normal",
+    };
+    format!("ldmatrix.x{x_cnt} ({pol}, {ways}-way)")
+  } else if acc_count == origins.len() {
+    "mma-acc/packed".into()
+  } else if ld_count > 0 {
+    format!("partial-ldmatrix ({ld_count}/{})", origins.len())
+  } else {
+    "regs/packed".into()
+  }
+}
+
+fn merge_origins(dst: &mut [FragOrigin], other: &[FragOrigin]) {
+  for (a, b) in dst.iter_mut().zip(other.iter()) {
+    if *a != *b {
+      *a = FragOrigin::Unknown;
+    }
+  }
+}
+
+/// Analyze Tensor Core `ldmatrix`/`mma.sync`/`stmatrix` fragment mappings and verify consistency.
+pub fn analyze_tc_fragments(kernel: &KernelIr<'_>, warp_id: u32) -> TcLayoutReport {
+  let mut rep = TcLayoutReport {
+    kernel: kernel.name.to_string(),
+    warp_id,
+    ..TcLayoutReport::default()
+  };
+  let has_tc = kernel.caps.has_mma || kernel.caps.has_ldmatrix || kernel.caps.has_stmatrix;
+  if !has_tc || kernel.blocks.is_empty() || kernel.instructions.is_empty() {
+    return rep;
+  }
+
+  let n_regs = kernel.scoped_regs.num_regs;
+  let mut sim = WarpSim::new(kernel, warp_id, false);
+  let rpo_pos = build_rpo_pos(kernel);
+  let mut block_in: Vec<Option<WarpState>> = vec![None; kernel.blocks.len()];
+  let mut frag_in: Vec<Option<Vec<FragOrigin>>> = vec![None; kernel.blocks.len()];
+  let entry_bid = kernel.rpo[0];
+  block_in[entry_bid] = Some(std::mem::replace(&mut sim.state, WarpState::new(0, false)));
+  frag_in[entry_bid] = Some(vec![FragOrigin::Unknown; n_regs]);
+
+  for &bid in &kernel.rpo {
+    let Some(st) = block_in[bid].take() else {
+      continue;
+    };
+    let mut frags = frag_in[bid].take().unwrap_or_else(|| vec![FragOrigin::Unknown; n_regs]);
+    sim.state = st;
+
+    for idx in kernel.blocks[bid].inst_range.clone() {
+      let inst = &kernel.instructions[idx];
+      let sc = kernel.inst_scopes[idx];
+      let mask = sim.active_mask_for(inst, sc);
+
+      if matches!(inst.opcode, "ldmatrix" | "stmatrix") {
+        let is_store = inst.opcode == "stmatrix";
+        let trans = inst.has_exact_mod("trans");
+        let x_count = matrix_x_count(inst);
+        let groups = (usize::from(x_count) * if inst.has_exact_mod("m16n16") { 2 } else { 1 }).min(4);
+        let mat_mask = if groups == 4 { 0xFFFF_FFFFu32 } else { (1u32 << (groups * 8)) - 1 };
+        let eff = mask & mat_mask;
+
+        let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem { .. }));
+        let addr_info = mem_op.and_then(|o| sim.eval_mem_addr(o, sc));
+        let (smem_base, bank_ways, misaligned_lanes, row_stride_bytes, dup_pair) =
+          if let Some((base, addrs)) = addr_info {
+            let ways = compute_matrix_bank_ways(&addrs.0, eff, groups);
+            let mut mis = 0u32;
+            for (l, &a) in addrs.0.iter().enumerate() {
+              if (eff & (1u32 << l)) != 0 && (a & 15) != 0 {
+                mis += 1;
+              }
+            }
+            let stride = infer_row_stride(&addrs.0, eff);
+            let mut dup = None;
+            if !is_store && groups >= 2 && !inst.has_exact_mod("m16n16") {
+              'dup_chk: for m1 in 0..groups {
+                let m1_mask = 0xFFu32 << (m1 * 8);
+                if (eff & m1_mask) != m1_mask {
+                  continue;
+                }
+                for m2 in (m1 + 1)..groups {
+                  let m2_mask = 0xFFu32 << (m2 * 8);
+                  if (eff & m2_mask) != m2_mask {
+                    continue;
+                  }
+                  if addrs.0[m1 * 8..m1 * 8 + 8] == addrs.0[m2 * 8..m2 * 8 + 8] {
+                    dup = Some((m1, m2));
+                    break 'dup_chk;
+                  }
+                }
+              }
+            }
+            (Some(base), ways, mis, stride, dup)
+          } else {
+            (None, 1, 0, None, None)
+          };
+
+        if misaligned_lanes > 0 {
+          rep.issues.push(TcIssue {
+            severity: Severity::Reject,
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            instruction: inst.format_short(),
+            kind: "misaligned-matrix-addr".into(),
+            detail: format!(
+              "{} has {} active lane(s) with non-16B-aligned SMEM address (hardware requires 16-byte alignment).",
+              inst.raw_opcode, misaligned_lanes
+            ),
+            fix: "Align per-lane ldmatrix/stmatrix SMEM row pointers to 16-byte boundaries.".into(),
+          });
+        }
+        if let Some((m1, m2)) = dup_pair {
+          rep.issues.push(TcIssue {
+            severity: Severity::Warn,
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            instruction: inst.format_short(),
+            kind: "duplicate-ldmatrix-tile".into(),
+            detail: format!(
+              "{} matrices m{m1} and m{m2} address the exact same 8 SMEM rows (likely missing `(lane >> 3)` / `(lane >> 4)` tile offset).",
+              inst.raw_opcode
+            ),
+            fix: "Verify lanes 0..7, 8..15, 16..23, 24..31 point to distinct 8x8 SMEM subtiles.".into(),
+          });
+        }
+
+        if is_store {
+          let mut from_acc = false;
+          let mut seen_regs: BTreeSet<&str> = BTreeSet::new();
+          if let Some(src_op) = inst.operands.get(1) {
+            src_op.for_each_reg(|r| {
+              if !seen_regs.insert(r) {
+                rep.issues.push(TcIssue {
+                  severity: Severity::Reject,
+                  line: inst.line,
+                  loop_depth: inst.loop_depth,
+                  instruction: inst.format_short(),
+                  kind: "duplicate-fragment-reg".into(),
+                  detail: format!("stmatrix source tuple repeats register '{}' (copy-paste fragment typo).", r),
+                  fix: "Pass distinct packed accumulator registers to stmatrix.".into(),
+                });
+              }
+              if let Some(id) = sim.lookup(r, sc) {
+                if matches!(frags[id], FragOrigin::MmaAcc { .. } | FragOrigin::PackedFromAcc { .. }) {
+                  from_acc = true;
+                }
+              }
+            });
+          }
+          rep.stmatrix_ops.push(MatrixTileOp {
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            opcode: inst.raw_opcode.to_string(),
+            is_store: true,
+            trans,
+            x_count,
+            bank_ways,
+            misaligned_lanes,
+            row_stride_bytes,
+            from_mma_acc: from_acc,
+          });
+        } else {
+          let mut m_idx = 0u8;
+          inst.for_each_dst_reg(|r| {
+            if let Some(id) = sim.lookup(r, sc) {
+              frags[id] = FragOrigin::LdMatrix {
+                line: inst.line,
+                trans,
+                x_count,
+                matrix_idx: m_idx,
+                smem_base,
+                bank_ways,
+              };
+            }
+            m_idx = m_idx.saturating_add(1);
+          });
+          rep.ldmatrix_ops.push(MatrixTileOp {
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            opcode: inst.raw_opcode.to_string(),
+            is_store: false,
+            trans,
+            x_count,
+            bank_ways,
+            misaligned_lanes,
+            row_stride_bytes,
+            from_mma_acc: false,
+          });
+        }
+        sim.step_inst(inst, sc);
+        continue;
+      }
+
+      if inst.opcode == "mma" && inst.operands.len() >= 4 {
+        let (shape, a_layout, b_layout) = mma_shape_and_layouts(inst);
+        let mut check_operand = |op_idx: usize, role: &str| -> Vec<FragOrigin> {
+          let mut seen: BTreeSet<&str> = BTreeSet::new();
+          let mut origins: Vec<FragOrigin> = Vec::new();
+          let mut ld_tile_seen: BTreeSet<(usize, u8)> = BTreeSet::new();
+          inst.operands[op_idx].for_each_reg(|r| {
+            if !seen.insert(r) {
+              rep.issues.push(TcIssue {
+                severity: Severity::Reject,
+                line: inst.line,
+                loop_depth: inst.loop_depth,
+                instruction: inst.format_short(),
+                kind: "duplicate-fragment-reg".into(),
+                detail: format!(
+                  "mma.sync {role} operand repeats register '{}' within the same fragment tuple.",
+                  r
+                ),
+                fix: format!("Pass distinct fragment registers for mma.sync {role}."),
+              });
+            }
+            let orig = sim
+              .lookup(r, sc)
+              .map_or(FragOrigin::Unknown, |id| frags[id].clone());
+            if let FragOrigin::LdMatrix { line: ld_line, matrix_idx, .. } = orig {
+              if !ld_tile_seen.insert((ld_line, matrix_idx)) && seen.len() > 1 {
+                rep.issues.push(TcIssue {
+                  severity: Severity::Reject,
+                  line: inst.line,
+                  loop_depth: inst.loop_depth,
+                  instruction: inst.format_short(),
+                  kind: "duplicate-matrix-tile-in-mma".into(),
+                  detail: format!(
+                    "mma.sync {role} operand feeds matrix m{matrix_idx} from ldmatrix (line {ld_line}) multiple times."
+                  ),
+                  fix: format!("Feed distinct ldmatrix subtile registers into mma.sync {role}."),
+                });
+              }
+            }
+            origins.push(orig);
+          });
+
+          // Check mixed `.trans` vs non-`.trans` polarity inside the same A or B operand tuple.
+          let has_trans = origins
+            .iter()
+            .any(|o| matches!(o, FragOrigin::LdMatrix { trans: true, .. }));
+          let has_norm = origins
+            .iter()
+            .any(|o| matches!(o, FragOrigin::LdMatrix { trans: false, .. }));
+          if has_trans && has_norm {
+            rep.issues.push(TcIssue {
+              severity: Severity::Reject,
+              line: inst.line,
+              loop_depth: inst.loop_depth,
+              instruction: inst.format_short(),
+              kind: "mixed-trans-polarity".into(),
+              detail: format!(
+                "mma.sync {role} operand mixes transposed (.trans) and non-transposed ldmatrix registers in one fragment."
+              ),
+              fix: format!("Use consistent ldmatrix .trans polarity across all registers of mma.sync {role}."),
+            });
+          }
+          origins
+        };
+
+        let a_origins = check_operand(1, "A");
+        let b_origins = check_operand(2, "B");
+        // Also check D output tuple for duplicate register typos.
+        let mut d_seen: BTreeSet<&str> = BTreeSet::new();
+        inst.operands[0].for_each_reg(|r| {
+          if !d_seen.insert(r) {
+            rep.issues.push(TcIssue {
+              severity: Severity::Reject,
+              line: inst.line,
+              loop_depth: inst.loop_depth,
+              instruction: inst.format_short(),
+              kind: "duplicate-fragment-reg".into(),
+              detail: format!("mma.sync D accumulator repeats destination register '{}'.", r),
+              fix: "Use distinct destination registers for mma.sync D.".into(),
+            });
+          }
+        });
+
+        rep.mma_ops.push(MmaFragmentOp {
+          line: inst.line,
+          loop_depth: inst.loop_depth,
+          shape,
+          a_layout,
+          b_layout,
+          a_origin: summarize_operand_origins(&a_origins),
+          b_origin: summarize_operand_origins(&b_origins),
+        });
+
+        // Tag D registers as MmaAcc.
+        let mut slot = 0u8;
+        inst.operands[0].for_each_reg(|r| {
+          if let Some(id) = sim.lookup(r, sc) {
+            frags[id] = FragOrigin::MmaAcc { line: inst.line, slot_idx: slot };
+          }
+          slot = slot.saturating_add(1);
+        });
+        sim.step_inst(inst, sc);
+        continue;
+      }
+
+      // Propagate fragment provenance across `mov` and `cvt` (e.g. `cvt.rn.bf16x2.f32` packing MMA accumulators).
+      if inst.opcode == "mov" && inst.operands.len() == 2 {
+        let src_orig = match &inst.operands[1] {
+          Operand::Reg(sr) => sim.lookup(sr, sc).map_or(FragOrigin::Unknown, |id| frags[id].clone()),
+          _ => FragOrigin::Unknown,
+        };
+        inst.for_each_dst_reg(|d| {
+          if let Some(id) = sim.lookup(d, sc) {
+            frags[id] = src_orig.clone();
+          }
+        });
+      } else if inst.opcode == "cvt" {
+        let mut any_acc = false;
+        inst.for_each_src_reg(|sr| {
+          if let Some(id) = sim.lookup(sr, sc) {
+            if matches!(frags[id], FragOrigin::MmaAcc { .. } | FragOrigin::PackedFromAcc { .. }) {
+              any_acc = true;
+            }
+          }
+        });
+        inst.for_each_dst_reg(|d| {
+          if let Some(id) = sim.lookup(d, sc) {
+            frags[id] = if any_acc {
+              FragOrigin::PackedFromAcc { line: inst.line }
+            } else {
+              FragOrigin::Unknown
+            };
+          }
+        });
+      } else {
+        // Any other write clears provenance (unless in-place arithmetic on an accumulator, which keeps MmaAcc).
+        let is_acc_arith = matches!(inst.opcode, "mul" | "add" | "fma" | "mad" | "max" | "min");
+        let mut src_acc = false;
+        if is_acc_arith {
+          inst.for_each_src_reg(|sr| {
+            if let Some(id) = sim.lookup(sr, sc) {
+              if matches!(frags[id], FragOrigin::MmaAcc { .. }) {
+                src_acc = true;
+              }
+            }
+          });
+        }
+        inst.for_each_dst_reg(|d| {
+          if let Some(id) = sim.lookup(d, sc) {
+            if is_acc_arith && src_acc && matches!(frags[id], FragOrigin::MmaAcc { .. }) {
+              // Preserve MmaAcc across online-softmax rescaling (`mul.f32 %o0, %o0, %alpha`).
+            } else {
+              frags[id] = FragOrigin::Unknown;
+            }
+          }
+        });
+      }
+      sim.step_inst(inst, sc);
+    }
+
+    // Propagate WarpSim state and fragment provenance to forward RPO successors.
+    let cur_pos = rpo_pos[bid];
+    for &s in &kernel.blocks[bid].succs {
+      if rpo_pos[s] <= cur_pos {
+        continue;
+      }
+      if let Some(existing) = &mut frag_in[s] {
+        merge_origins(existing, &frags);
+      } else {
+        frag_in[s] = Some(frags.clone());
+      }
+    }
+    propagate_to_succs(kernel, &rpo_pos, bid, &mut sim, &mut block_in);
+  }
+
+  rep
+}
+
+impl TcLayoutReport {
+  pub fn format_pretty(&self) -> String {
+    let mut out = format!(
+      "tc-report [{}] (warp {}): {} ldmatrix, {} mma.sync, {} stmatrix | {} issue(s)\n",
+      self.kernel,
+      self.warp_id,
+      self.ldmatrix_ops.len(),
+      self.mma_ops.len(),
+      self.stmatrix_ops.len(),
+      self.issues.len()
+    );
+    for op in self.ldmatrix_ops.iter().take(12) {
+      let stride = op
+        .row_stride_bytes
+        .map_or_else(|| "dyn".into(), |s| format!("{s}B"));
+      let pol = if op.trans { "trans" } else { "normal" };
+      out.push_str(&format!(
+        "  [ldmatrix] L{:<5} d={} x{} {:<6} stride={:<6} banks={}-way misalign={}\n",
+        op.line, op.loop_depth, op.x_count, pol, stride, op.bank_ways, op.misaligned_lanes
+      ));
+    }
+    for m in self.mma_ops.iter().take(12) {
+      out.push_str(&format!(
+        "  [mma     ] L{:<5} d={} {} ({}.{}) A={} | B={}\n",
+        m.line, m.loop_depth, m.shape, m.a_layout, m.b_layout, m.a_origin, m.b_origin
+      ));
+    }
+    for op in self.stmatrix_ops.iter().take(8) {
+      let stride = op
+        .row_stride_bytes
+        .map_or_else(|| "dyn".into(), |s| format!("{s}B"));
+      let src = if op.from_mma_acc { "mma-acc" } else { "regs" };
+      out.push_str(&format!(
+        "  [stmatrix] L{:<5} d={} x{} src={:<7} stride={:<6} banks={}-way misalign={}\n",
+        op.line, op.loop_depth, op.x_count, src, stride, op.bank_ways, op.misaligned_lanes
+      ));
+    }
+    for iss in &self.issues {
+      out.push_str(&format!(
+        "  {}[{}] L{}: {} ({})\n",
+        iss.severity.as_str().to_ascii_uppercase(),
+        iss.kind,
+        iss.line,
+        iss.detail,
+        iss.instruction
+      ));
+    }
+    out
+  }
+
+  pub fn to_json(&self) -> String {
+    let mut s = format!(
+      "{{\"kernel\":{},\"warp_id\":{},\"ldmatrix_count\":{},\"mma_count\":{},\"stmatrix_count\":{},\"ldmatrix\":[",
+      json_escape(&self.kernel),
+      self.warp_id,
+      self.ldmatrix_ops.len(),
+      self.mma_ops.len(),
+      self.stmatrix_ops.len()
+    );
+    for (i, op) in self.ldmatrix_ops.iter().enumerate() {
+      if i > 0 {
+        s.push(',');
+      }
+      let stride = op.row_stride_bytes.map_or_else(|| "null".into(), |v| v.to_string());
+      s.push_str(&format!(
+        "{{\"line\":{},\"loop_depth\":{},\"opcode\":{},\"trans\":{},\"x_count\":{},\"bank_ways\":{},\"misaligned_lanes\":{},\"row_stride_bytes\":{stride}}}",
+        op.line, op.loop_depth, json_escape(&op.opcode), op.trans, op.x_count, op.bank_ways, op.misaligned_lanes
+      ));
+    }
+    s.push_str("],\"mma\":[");
+    for (i, m) in self.mma_ops.iter().enumerate() {
+      if i > 0 {
+        s.push(',');
+      }
+      s.push_str(&format!(
+        "{{\"line\":{},\"loop_depth\":{},\"shape\":{},\"a_layout\":{},\"b_layout\":{},\"a_origin\":{},\"b_origin\":{}}}",
+        m.line,
+        m.loop_depth,
+        json_escape(&m.shape),
+        json_escape(&m.a_layout),
+        json_escape(&m.b_layout),
+        json_escape(&m.a_origin),
+        json_escape(&m.b_origin)
+      ));
+    }
+    s.push_str("],\"stmatrix\":[");
+    for (i, op) in self.stmatrix_ops.iter().enumerate() {
+      if i > 0 {
+        s.push(',');
+      }
+      let stride = op.row_stride_bytes.map_or_else(|| "null".into(), |v| v.to_string());
+      s.push_str(&format!(
+        "{{\"line\":{},\"loop_depth\":{},\"opcode\":{},\"trans\":{},\"x_count\":{},\"bank_ways\":{},\"misaligned_lanes\":{},\"row_stride_bytes\":{stride},\"from_mma_acc\":{}}}",
+        op.line, op.loop_depth, json_escape(&op.opcode), op.trans, op.x_count, op.bank_ways, op.misaligned_lanes, op.from_mma_acc
+      ));
+    }
+    s.push_str("],\"issues\":[");
+    for (i, iss) in self.issues.iter().enumerate() {
+      if i > 0 {
+        s.push(',');
+      }
+      s.push_str(&format!(
+        "{{\"severity\":{},\"kind\":{},\"line\":{},\"loop_depth\":{},\"instruction\":{},\"detail\":{},\"fix\":{}}}",
+        json_escape(iss.severity.as_str()),
+        json_escape(&iss.kind),
+        iss.line,
+        iss.loop_depth,
+        json_escape(&iss.instruction),
+        json_escape(&iss.detail),
+        json_escape(&iss.fix)
+      ));
+    }
+    s.push_str("]}");
+    s
+  }
+}
+
+/// Built-in Tensor Core fragment integrity rule catching duplicate fragment regs, mixed `.trans`
+/// polarity, misaligned `ldmatrix`/`stmatrix` addresses, and duplicate `ldmatrix` 8-row tiles.
+pub struct TcFragmentMismatchRule;
+
+impl Rule for TcFragmentMismatchRule {
+  fn id(&self) -> &str {
+    "tc-fragment-mismatch"
+  }
+  fn summary(&self) -> &str {
+    "Verifies ldmatrix/mma.sync/stmatrix fragment provenance, .trans consistency, alignment, and distinct tile mapping"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if !kernel.caps.has_mma && !kernel.caps.has_ldmatrix && !kernel.caps.has_stmatrix {
+      return Vec::new();
+    }
+    let rep = analyze_tc_fragments(kernel, 0);
+    if rep.issues.is_empty() {
+      return Vec::new();
+    }
+    let worst_sev = if rep.issues.iter().any(|i| i.severity == Severity::Reject) {
+      Severity::Reject
+    } else {
+      Severity::Warn
+    };
+    let first = rep
+      .issues
+      .iter()
+      .find(|i| i.severity == worst_sev)
+      .unwrap_or(&rep.issues[0]);
+    vec![Finding {
+      rule_id: self.id().into(),
+      severity: worst_sev,
+      kernel: kernel.name.to_string(),
+      line: first.line,
+      loop_depth: first.loop_depth,
+      instruction: first.instruction.clone(),
+      count: rep.issues.len(),
+      why_slow: first.detail.clone(),
+      mgpu_fix: first.fix.clone(),
+    }]
+  }
+}

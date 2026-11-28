@@ -7,7 +7,7 @@ use super::{
 };
 
 impl<'a> WarpSim<'a> {
-  pub(super) fn new(kernel: &'a KernelIr<'a>, warp_id: u32, track_tags: bool) -> Self {
+  pub(crate) fn new(kernel: &'a KernelIr<'a>, warp_id: u32, track_tags: bool) -> Self {
     let cta_dims = match kernel.directives.reqntid.or(kernel.directives.maxntid) {
       Some(d) => [u64::from(d[0].max(1)), u64::from(d[1].max(1)), u64::from(d[2].max(1))],
       None => [u64::from(warp_id).saturating_add(1).saturating_mul(32).max(128), 1, 1],
@@ -62,7 +62,7 @@ impl<'a> WarpSim<'a> {
   }
 
   #[inline]
-  pub(super) fn lookup(&self, r: &str, sc: usize) -> Option<usize> {
+  pub(crate) fn lookup(&self, r: &str, sc: usize) -> Option<usize> {
     self.scoped_regs.lookup(r, sc)
   }
 
@@ -165,7 +165,7 @@ impl<'a> WarpSim<'a> {
     }
   }
 
-  pub(super) fn eval_mem_addr(&self, op: &Operand<'a>, sc: usize) -> Option<(u16, Lanes)> {
+  pub(crate) fn eval_mem_addr(&self, op: &Operand<'a>, sc: usize) -> Option<(u16, Lanes)> {
     let Operand::Mem { base, regs, offset, raw } = op else {
       return None;
     };
@@ -200,7 +200,7 @@ impl<'a> WarpSim<'a> {
   }
 
   #[inline]
-  pub(super) fn active_mask_for(&self, inst: &Instruction<'a>, sc: usize) -> u32 {
+  pub(crate) fn active_mask_for(&self, inst: &Instruction<'a>, sc: usize) -> u32 {
     let Some(p) = &inst.predicate else {
       return 0xFFFF_FFFFu32;
     };
@@ -261,7 +261,7 @@ impl<'a> WarpSim<'a> {
     }
   }
 
-  pub(super) fn step_inst(&mut self, inst: &Instruction<'a>, sc: usize) {
+  pub(crate) fn step_inst(&mut self, inst: &Instruction<'a>, sc: usize) {
     let mask = self.active_mask_for(inst, sc);
     if mask == 0 {
       return;

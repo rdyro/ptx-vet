@@ -163,6 +163,7 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
     Box::new(correctness::NamedBarrierInvalidRule),
     Box::new(correctness::LoopPtrRegClobberRule),
     Box::new(crate::reg_alloc::ScopedRegCollisionRule),
+    Box::new(crate::tc_layout::TcFragmentMismatchRule),
     Box::new(warp_layout::SmemBankConflictSimRule),
     // Opt-in Strict rules (enabled via `--profile strict` or `--enable <id>`):
     Box::new(tensor_core::LegacyMmaOnHopperPlusRule),

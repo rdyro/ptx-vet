@@ -234,7 +234,7 @@ pub(super) fn make_acc_tag(lane: usize, acc_id: u32, byte: usize) -> u64 {
 }
 
 #[derive(Clone)]
-pub(super) struct WarpState {
+pub(crate) struct WarpState {
   pub(super) reg_vals: Vec<RegVal>,
   pub(super) pred_known: Vec<bool>,
   pub(super) pred_mask: Vec<u32>,
@@ -242,7 +242,7 @@ pub(super) struct WarpState {
 }
 
 impl WarpState {
-  pub(super) fn new(n: usize, track_tags: bool) -> Self {
+  pub(crate) fn new(n: usize, track_tags: bool) -> Self {
     Self {
       reg_vals: vec![RegVal::Unknown; n],
       pred_known: vec![false; n],
@@ -288,19 +288,19 @@ impl WarpState {
 }
 
 /// Dense register-interned 32-lane evaluator state borrowing `kernel.scoped_regs` (zero re-interning).
-pub(super) struct WarpSim<'a> {
+pub(crate) struct WarpSim<'a> {
   pub(super) warp_id: u64,
   pub(super) cta_dims: [u64; 3],
   pub(super) scoped_regs: &'a ScopedRegIndex<'a>,
   pub(super) lane_pool: Vec<Lanes>,
-  pub(super) state: WarpState,
+  pub(crate) state: WarpState,
   pub(super) next_anon_base: u16,
   pub(super) track_tags: bool,
 }
 
 /// Propagate `sim.state` along forward RPO edges from block `bid`, pruning statically dead
 /// warp-specialized branch targets when the branch predicate is known uniform across all 32 lanes.
-pub(super) fn propagate_to_succs<'a>(
+pub(crate) fn propagate_to_succs<'a>(
   kernel: &'a KernelIr<'a>,
   rpo_pos: &[usize],
   bid: usize,
@@ -374,7 +374,7 @@ pub(super) fn propagate_to_succs<'a>(
   }
 }
 
-pub(super) fn build_rpo_pos(kernel: &KernelIr<'_>) -> Vec<usize> {
+pub(crate) fn build_rpo_pos(kernel: &KernelIr<'_>) -> Vec<usize> {
   let mut pos = vec![usize::MAX; kernel.blocks.len()];
   for (i, &bid) in kernel.rpo.iter().enumerate() {
     pos[bid] = i;
