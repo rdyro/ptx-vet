@@ -1100,6 +1100,14 @@ impl<'a> ScopedRegIndex<'a> {
 }
 
 #[derive(Debug, Clone)]
+pub struct HelperScope {
+  pub name: String,
+  pub start_line: usize,
+  pub end_line: usize,
+  pub allowed_outs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct KernelIr<'a> {
   pub name: &'a str,
   pub is_entry: bool,
@@ -1121,6 +1129,7 @@ pub struct KernelIr<'a> {
   pub loops: Vec<NaturalLoop>,
   pub rpo: Vec<usize>,
   pub caps: KernelCaps,
+  pub helper_scopes: Vec<HelperScope>,
 }
 
 #[derive(Debug, Clone)]

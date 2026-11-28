@@ -4,6 +4,7 @@ pub mod lexer;
 pub mod liveness_report;
 pub mod parser;
 pub mod ptxas;
+pub mod reg_alloc;
 pub mod report;
 pub mod rules;
 pub mod warp_sim;

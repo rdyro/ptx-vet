@@ -1,7 +1,7 @@
 use crate::cfg::{build_cfg_and_loops, build_scoped_reg_index, compute_max_live_32bit_regs};
 use crate::ir::{
-  parse_ptx_int, Arch, DataType, FastHashMap, Instruction, KernelCaps, KernelDirectives, KernelIr,
-  LocalDecl, Operand, Predicate, PtxModule, RegDeclTable, RegSummary, SharedDecl, StateSpace,
+  parse_ptx_int, Arch, DataType, FastHashMap, HelperScope, Instruction, KernelCaps, KernelDirectives,
+  KernelIr, LocalDecl, Operand, Predicate, PtxModule, RegDeclTable, RegSummary, SharedDecl, StateSpace,
 };
 use crate::lexer::{tokenize, LexError, Token, TokenKind};
 
@@ -32,7 +32,57 @@ impl From<LexError> for ParseError {
 pub fn parse_ptx(src: &str) -> Result<PtxModule<'_>, ParseError> {
   let tokens = tokenize(src)?;
   let mut p = Parser { tokens: &tokens, pos: 0 };
-  p.parse_module()
+  let mut module = p.parse_module()?;
+  if src.contains("@helper") {
+    attach_helper_scopes(src, &mut module);
+  }
+  Ok(module)
+}
+
+fn attach_helper_scopes(src: &str, module: &mut PtxModule<'_>) {
+  let mut stack: Vec<(String, usize, Vec<String>)> = Vec::new();
+  let mut scopes: Vec<HelperScope> = Vec::new();
+  for (idx, line_str) in src.lines().enumerate() {
+    let line_no = idx + 1;
+    let Some((_, comment)) = line_str.split_once("//") else {
+      continue;
+    };
+    let trimmed = comment.trim();
+    if let Some(rest) = trimmed.strip_prefix("@helper") {
+      let rest = rest.trim();
+      let mut parts = rest.split_whitespace();
+      let name = parts.next().unwrap_or("helper").to_string();
+      let mut outs: Vec<String> = Vec::new();
+      for tok in parts {
+        if let Some(list) = tok.strip_prefix("out:") {
+          for r in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            outs.push(r.to_string());
+          }
+        }
+      }
+      stack.push((name, line_no, outs));
+    } else if trimmed.starts_with("@endhelper") {
+      if let Some((name, start_line, allowed_outs)) = stack.pop() {
+        scopes.push(HelperScope { name, start_line, end_line: line_no, allowed_outs });
+      }
+    }
+  }
+  if scopes.is_empty() || module.kernels.is_empty() {
+    return;
+  }
+  let n = module.kernels.len();
+  for sc in scopes {
+    // Attach to the last kernel whose start line is <= sc.start_line.
+    let mut owner: Option<usize> = None;
+    for k_idx in 0..n {
+      if module.kernels[k_idx].line <= sc.start_line {
+        owner = Some(k_idx);
+      }
+    }
+    if let Some(k_idx) = owner {
+      module.kernels[k_idx].helper_scopes.push(sc);
+    }
+  }
 }
 
 struct Parser<'a, 't> {
@@ -586,6 +636,7 @@ impl<'a, 't> Parser<'a, 't> {
       loops,
       rpo,
       caps,
+      helper_scopes: Vec::new(),
     }))
   }
 

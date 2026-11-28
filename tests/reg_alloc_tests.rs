@@ -1,0 +1,154 @@
+use std::process::Command;
+
+use ptx_vet::reg_alloc::allocate_registers;
+use ptx_vet::rules::Severity;
+use ptx_vet::{vet_ptx, VetOptions};
+
+fn bin() -> &'static str {
+  env!("CARGO_BIN_EXE_ptx-vet")
+}
+
+#[test]
+fn graph_coloring_allocator_compacts_named_and_scoped_regs_and_passes_vet_and_ptxas() {
+  let ptx = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry named_regs_k(.param .u64 p_in, .param .u64 p_out)
+.reqntid 128, 1, 1
+{
+  .reg .u64 %ptr_in, %ptr_out, %byte_off;
+  .reg .u32 %lane_i, %stage0_tmp, %stage1_tmp, %stage2_tmp, %unused_dead;
+  .reg .f32 %val_a, %val_b, %acc0, %acc1;
+  .reg .pred %p_valid;
+
+  ld.param.u64 %ptr_in, [p_in];
+  ld.param.u64 %ptr_out, [p_out];
+  mov.u32 %lane_i, %tid.x;
+  setp.lt.u32 %p_valid, %lane_i, 64;
+  mul.wide.u32 %byte_off, %lane_i, 4;
+  add.u64 %ptr_in, %ptr_in, %byte_off;
+  add.u64 %ptr_out, %ptr_out, %byte_off;
+
+  // Non-overlapping temporaries across sequential blocks should coalesce into 1 register!
+  {
+    .reg .u32 %local_x;
+    add.u32 %local_x, %lane_i, 1;
+    add.u32 %stage0_tmp, %local_x, 2;
+  }
+  add.u32 %stage1_tmp, %stage0_tmp, 3;
+  add.u32 %stage2_tmp, %stage1_tmp, 4;
+
+  @%p_valid ld.global.f32 %val_a, [%ptr_in];
+  cvt.rn.f32.u32 %val_b, %stage2_tmp;
+  add.f32 %acc0, %val_a, %val_b;
+  mul.f32 %acc1, %acc0, 0f40000000;
+  @%p_valid st.global.f32 [%ptr_out], %acc1;
+  ret;
+}
+"#;
+  let res = allocate_registers(ptx).expect("allocation should succeed");
+  assert_eq!(res.kernels.len(), 1);
+  let k = &res.kernels[0];
+  assert!(
+    k.after_vregs < k.before_vregs,
+    "expected vreg reduction: before={} after={}\n{}",
+    k.before_vregs,
+    k.after_vregs,
+    res.output_ptx
+  );
+  // Original symbolic names should be rewritten cleanly; special reg `%tid.x` must remain untouched!
+  assert!(!res.output_ptx.contains("%stage0_tmp"));
+  assert!(!res.output_ptx.contains("%local_x"));
+  assert!(res.output_ptx.contains("%tid.x"));
+  assert!(res.output_ptx.contains(".reg .b32 %_r<"));
+  assert!(res.output_ptx.contains(".reg .f32 %_f<"));
+
+  // Rewritten PTX must pass ptx-vet (and ptxas -v if installed!) with 0 rejections.
+  let opts = VetOptions {
+    run_ptxas: std::path::Path::new("/usr/local/cuda/bin/ptxas").is_file(),
+    ..Default::default()
+  };
+  let vet = vet_ptx(&res.output_ptx, &opts).expect("allocated PTX must parse & assemble cleanly");
+  assert_eq!(
+    vet.reject_count(),
+    0,
+    "allocated PTX should have 0 rejections: {:?}\n{}",
+    vet.findings,
+    res.output_ptx
+  );
+
+  // Verify CLI `--alloc-regs --json` over stdin.
+  let mut child = Command::new(bin())
+    .args(["--alloc-regs", "--json", "-"])
+    .stdin(std::process::Stdio::piped())
+    .stdout(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+  use std::io::Write;
+  child.stdin.take().unwrap().write_all(ptx.as_bytes()).unwrap();
+  let out = child.wait_with_output().unwrap();
+  assert!(out.status.success());
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  assert!(stdout.contains("\"saved_vregs\":"));
+  assert!(stdout.contains("\"orig_name\":\"%stage0_tmp\""));
+}
+
+#[test]
+fn scoped_reg_collision_catches_helper_clobber_and_allows_declared_outs_and_local_shadows() {
+  // 1. Helper clobbers outer `%r54` which is read after `@endhelper` -> REJECT!
+  let bad_helper = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry helper_clobber(.param .u64 p_out)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 smem[256];
+  .reg .u32 %r<64>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p_out];
+  mov.u32 %r54, smem;
+  mov.u32 %r10, 42;
+  // @helper rope_rotate out:%r20
+  and.b32 %r54, %r10, 0xffff0000;
+  add.u32 %r20, %r54, 1;
+  // @endhelper
+  ld.shared.u32 %r30, [%r54];
+  add.u32 %r30, %r30, %r20;
+  st.global.u32 [%rd0], %r30;
+  ret;
+}
+"#;
+  let rep_bad = vet_ptx(bad_helper, &VetOptions::default()).unwrap();
+  assert!(
+    rep_bad
+      .findings
+      .iter()
+      .any(|f| f.rule_id == "scoped-reg-collision" && f.severity == Severity::Reject),
+    "expected scoped-reg-collision reject: {:?}",
+    rep_bad.findings
+  );
+
+  // 2. Same helper using a dead scratch `%r60` (or locally shadowed `{ .reg .u32 %r54; }`) -> PASS!
+  let good_helper = bad_helper
+    .replace("and.b32 %r54, %r10, 0xffff0000;", "and.b32 %r60, %r10, 0xffff0000;")
+    .replace("add.u32 %r20, %r54, 1;", "add.u32 %r20, %r60, 1;");
+  let rep_good = vet_ptx(&good_helper, &VetOptions::default()).unwrap();
+  assert!(
+    !rep_good.findings.iter().any(|f| f.rule_id == "scoped-reg-collision"),
+    "clean helper must not trigger scoped-reg-collision: {:?}",
+    rep_good.findings
+  );
+
+  let shadowed_helper = bad_helper.replace(
+    "  and.b32 %r54, %r10, 0xffff0000;\n  add.u32 %r20, %r54, 1;",
+    "  {\n    .reg .u32 %r54;\n    and.b32 %r54, %r10, 0xffff0000;\n    add.u32 %r20, %r54, 1;\n  }",
+  );
+  let rep_shadow = vet_ptx(&shadowed_helper, &VetOptions::default()).unwrap();
+  assert!(
+    !rep_shadow.findings.iter().any(|f| f.rule_id == "scoped-reg-collision"),
+    "locally shadowed helper reg must pass cleanly: {:?}",
+    rep_shadow.findings
+  );
+}

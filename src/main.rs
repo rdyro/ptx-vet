@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use ptx_vet::ir::Arch;
 use ptx_vet::liveness_report::{analyze_reg_pressure, RegPressureReport};
 use ptx_vet::parser::parse_ptx;
+use ptx_vet::reg_alloc::allocate_registers;
 use ptx_vet::report::{json_escape, VetReport};
 use ptx_vet::rules::custom::parse_rule_file;
 use ptx_vet::rules::{Profile, Severity};
@@ -30,6 +31,7 @@ fn print_usage() {
        --only <r1,r2,...>        Run only specified rule IDs (comma-separated, repeatable)\n  \
        --ptxas                   Also run `ptxas -v` ground-truth pass (physical regs, real spills, SMEM, occupancy %)\n  \
        --reg-report              Print per-line live-register heatmap, peak hotspots, and occupancy cliff hints\n  \
+       --alloc-regs              Graph-color named/scoped virtual registers into minimal compact PTX register pools\n  \
        --warp-report             Print 32-lane SMEM bank-conflict and alignment simulation summary and exit\n  \
        --diff-layout <file.ptx>  Compare 32-lane MMA input & SMEM store layouts of <orig.ptx> against <file.ptx>\n  \
        --warp <id>               Warp ID to simulate for --warp-report and --diff-layout (default: 0)\n  \
@@ -122,6 +124,7 @@ fn main() -> ExitCode {
   let mut deny_warnings = false;
   let mut list_rules = false;
   let mut reg_report = false;
+  let mut alloc_regs = false;
   let mut warp_report = false;
   let mut diff_layout_path: Option<String> = None;
   let mut warp_id: u32 = 0;
@@ -208,6 +211,12 @@ fn main() -> ExitCode {
           return code;
         }
         reg_report = true;
+      }
+      "--alloc-regs" => {
+        if let Err(code) = reject_val(flag, inline_val) {
+          return code;
+        }
+        alloc_regs = true;
       }
       "--warp-report" => {
         if let Err(code) = reject_val(flag, inline_val) {
@@ -420,15 +429,45 @@ fn main() -> ExitCode {
     return ExitCode::from(2);
   }
 
-  let report_modes = usize::from(diff_layout_path.is_some()) + usize::from(warp_report) + usize::from(reg_report);
+  let report_modes = usize::from(diff_layout_path.is_some())
+    + usize::from(warp_report)
+    + usize::from(reg_report)
+    + usize::from(alloc_regs);
   if report_modes > 1 {
-    eprintln!("error: --diff-layout, --warp-report, and --reg-report are mutually exclusive");
+    eprintln!("error: --diff-layout, --warp-report, --reg-report, and --alloc-regs are mutually exclusive");
     return ExitCode::from(2);
   }
 
   if input_paths.len() > 1 && input_paths.iter().any(|p| p == "-") {
     eprintln!("error: cannot combine stdin '-' with multiple input files");
     return ExitCode::from(2);
+  }
+
+  if alloc_regs {
+    if input_paths.len() > 1 {
+      eprintln!("error: --alloc-regs expects a single input file or stdin '-'");
+      return ExitCode::from(2);
+    }
+    let src = match read_single_input(input_paths.first().map(String::as_str)) {
+      Ok(s) => s,
+      Err(msg) => {
+        eprintln!("{msg}");
+        return ExitCode::from(2);
+      }
+    };
+    let res = match allocate_registers(&src) {
+      Ok(r) => r,
+      Err(e) => {
+        eprintln!("error: {e}");
+        return ExitCode::from(2);
+      }
+    };
+    if json_out {
+      println!("{}", res.to_json());
+    } else {
+      print!("{}", res.output_ptx);
+    }
+    return ExitCode::SUCCESS;
   }
 
   if reg_report {
