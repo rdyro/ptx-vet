@@ -287,16 +287,20 @@ fn detect_natural_loops(
   for (pos, &bid) in rpo.iter().enumerate() {
     rpo_pos[bid] = pos;
   }
+  let mut out: Vec<NaturalLoop> = by_header
+    .into_iter()
+    .map(|(header, body)| NaturalLoop { header, body, depth: 1 })
+    .collect();
   for scc in tarjan_sccs(blocks, idom) {
     let is_cyclic = scc.len() >= 2 || blocks[scc[0]].succs.contains(&scc[0]);
     if !is_cyclic || scc.iter().all(|b| covered.contains(b)) {
       continue;
     }
     let header = scc.iter().copied().min_by_key(|&b| rpo_pos[b]).unwrap_or(scc[0]);
-    by_header.entry(header).or_default().extend(scc);
+    out.push(NaturalLoop { header, body: scc.into_iter().collect(), depth: 1 });
   }
 
-  by_header.into_iter().map(|(header, body)| NaturalLoop { header, body, depth: 1 }).collect()
+  out
 }
 
 fn tarjan_sccs(blocks: &[BasicBlock<'_>], idom: &[Option<usize>]) -> Vec<Vec<usize>> {
@@ -464,7 +468,24 @@ pub fn build_scoped_reg_index<'a>(
   crate::ir::ScopedRegIndex { map: use_map, num_regs: decl_map.len() }
 }
 
-pub(crate) fn compute_max_live_32bit_regs<'a>(
+/// Shared CFG reaching-defs + backward liveness result reused by `compute_max_live_32bit_regs`,
+/// `liveness_report`, `reg_alloc`, and `ScopedRegCollisionRule`.
+pub(crate) struct CfgLiveness<'a> {
+  pub num_regs: usize,
+  pub words: usize,
+  pub id_slots: Vec<u32>,
+  pub id_names: Vec<(usize, &'a str)>,
+  pub def_offs: Vec<u32>,
+  /// Packed `(reg_id << 1) | kills`, where `kills == 1` iff the def kills any prior value of `reg_id`.
+  pub def_data: Vec<u32>,
+  pub use_offs: Vec<u32>,
+  pub use_data: Vec<u32>,
+  pub live_in: Vec<u64>,
+  pub live_out: Vec<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_cfg_liveness<'a>(
   instructions: &[Instruction<'a>],
   inst_scopes: &[usize],
   blocks: &[BasicBlock<'a>],
@@ -472,16 +493,29 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
   scope_parents: &[Option<usize>],
   reg_decls: &RegDeclTable<'a>,
   entry_defined_regs: &[&'a str],
-) -> u32 {
+  include_predicates: bool,
+) -> CfgLiveness<'a> {
   if blocks.is_empty() || instructions.is_empty() {
-    return 0;
+    return CfgLiveness {
+      num_regs: 0,
+      words: 1,
+      id_slots: Vec::new(),
+      id_names: Vec::new(),
+      def_offs: Vec::new(),
+      def_data: Vec::new(),
+      use_offs: Vec::new(),
+      use_data: Vec::new(),
+      live_in: Vec::new(),
+      live_out: Vec::new(),
+    };
   }
 
   let mut reg_to_id: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
   let mut use_cache: FastHashMap<(usize, &'a str), Option<u32>> = FastHashMap::default();
   let mut id_slots: Vec<u32> = Vec::new();
+  let mut id_names: Vec<(usize, &'a str)> = Vec::new();
   let mut intern = |r: &'a str, scope_id: usize| -> Option<u32> {
-    if is_ptx_special_reg(r) {
+    if r == "_" || is_ptx_special_reg(r) {
       return None;
     }
     let canonical = strip_vec_lane(r);
@@ -504,7 +538,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
       use_cache.insert((scope_id, canonical), None);
       return None;
     };
-    if slots == 0 {
+    if slots == 0 && !include_predicates {
       use_cache.insert((scope_id, canonical), None);
       return None;
     }
@@ -514,6 +548,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
       let id = id_slots.len() as u32;
       reg_to_id.insert((decl_scope, canonical), id);
       id_slots.push(slots);
+      id_names.push((decl_scope, canonical));
       id
     };
     use_cache.insert((scope_id, canonical), Some(id));
@@ -522,7 +557,6 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
 
   let entry_ids: Vec<u32> = entry_defined_regs.iter().filter_map(|&r| intern(r, 0)).collect();
   let n_inst = instructions.len();
-  // Pack per-instruction defs `(id << 1) | is_partial` and uses into flat CSR arrays.
   let mut def_offs = Vec::with_capacity(n_inst + 1);
   let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
   let mut use_offs = Vec::with_capacity(n_inst + 1);
@@ -547,7 +581,18 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
 
   let num_regs = id_slots.len();
   if num_regs == 0 {
-    return 0;
+    return CfgLiveness {
+      num_regs: 0,
+      words: 1,
+      id_slots,
+      id_names,
+      def_offs,
+      def_data,
+      use_offs,
+      use_data,
+      live_in: Vec::new(),
+      live_out: Vec::new(),
+    };
   }
   let words = num_regs.div_ceil(64);
   let nb = blocks.len();
@@ -617,7 +662,7 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     }
   }
 
-  // Per-instruction kill decision packed in-place into `def_data` (reusing the low bit = is_kill).
+  // Per-instruction kill decision packed in-place into `def_data` (low bit = kills).
   let mut cur_reach = vec![0u64; words];
   for (bid, b) in blocks.iter().enumerate() {
     let row = bid * words;
@@ -687,48 +732,96 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
     }
   }
 
+  CfgLiveness {
+    num_regs,
+    words,
+    id_slots,
+    id_names,
+    def_offs,
+    def_data,
+    use_offs,
+    use_data,
+    live_in,
+    live_out,
+  }
+}
+
+pub(crate) fn compute_max_live_32bit_regs<'a>(
+  instructions: &[Instruction<'a>],
+  inst_scopes: &[usize],
+  blocks: &[BasicBlock<'a>],
+  rpo: &[usize],
+  scope_parents: &[Option<usize>],
+  reg_decls: &RegDeclTable<'a>,
+  entry_defined_regs: &[&'a str],
+) -> u32 {
+  let liv = compute_cfg_liveness(
+    instructions,
+    inst_scopes,
+    blocks,
+    rpo,
+    scope_parents,
+    reg_decls,
+    entry_defined_regs,
+    false,
+  );
+  if liv.num_regs == 0 {
+    return 0;
+  }
+
   let mut peak = 0u32;
-  let mut cur = vec![0u64; words];
+  let mut cur = vec![0u64; liv.words];
+  let mut newly_added: Vec<usize> = Vec::new();
   for (bid, b) in blocks.iter().enumerate() {
-    let row = bid * words;
-    cur.copy_from_slice(&live_out[row..row + words]);
+    let row = bid * liv.words;
+    cur.copy_from_slice(&liv.live_out[row..row + liv.words]);
     let mut cur_slots = 0u32;
     for (w, &word) in cur.iter().enumerate() {
       let mut x = word;
       while x != 0 {
         let tz = x.trailing_zeros() as usize;
-        cur_slots = cur_slots.saturating_add(id_slots[w * 64 + tz]);
+        cur_slots = cur_slots.saturating_add(liv.id_slots[w * 64 + tz]);
         x &= x - 1;
       }
     }
     peak = peak.max(cur_slots);
     for idx in b.inst_range.clone().rev() {
-      let dr = def_offs[idx] as usize..def_offs[idx + 1] as usize;
-      for &packed in &def_data[dr.clone()] {
+      let dr = liv.def_offs[idx] as usize..liv.def_offs[idx + 1] as usize;
+      newly_added.clear();
+      for &packed in &liv.def_data[dr.clone()] {
         let d = (packed >> 1) as usize;
         let (w, bit) = (d / 64, 1u64 << (d % 64));
         if (cur[w] & bit) == 0 {
           cur[w] |= bit;
-          cur_slots = cur_slots.saturating_add(id_slots[d]);
+          cur_slots = cur_slots.saturating_add(liv.id_slots[d]);
+          newly_added.push(d);
         }
       }
       peak = peak.max(cur_slots);
-      for &packed in &def_data[dr] {
+      // Clear every killing def AND every dead def that was only temporarily added for this inst's output slot.
+      for &packed in &liv.def_data[dr] {
         if (packed & 1) != 0 {
           let d = (packed >> 1) as usize;
           let (w, bit) = (d / 64, 1u64 << (d % 64));
           if (cur[w] & bit) != 0 {
             cur[w] &= !bit;
-            cur_slots = cur_slots.saturating_sub(id_slots[d]);
+            cur_slots = cur_slots.saturating_sub(liv.id_slots[d]);
           }
         }
       }
-      for &u in &use_data[use_offs[idx] as usize..use_offs[idx + 1] as usize] {
+      for &d in &newly_added {
+        let (w, bit) = (d / 64, 1u64 << (d % 64));
+        if (cur[w] & bit) != 0 {
+          cur[w] &= !bit;
+          cur_slots = cur_slots.saturating_sub(liv.id_slots[d]);
+        }
+      }
+      for &u in &liv.use_data[liv.use_offs[idx] as usize..liv.use_offs[idx + 1] as usize] {
         let u = u as usize;
         let (w, bit) = (u / 64, 1u64 << (u % 64));
         if (cur[w] & bit) == 0 {
           cur[w] |= bit;
-          cur_slots = cur_slots.saturating_add(id_slots[u]);
+          cur_slots = cur_slots.saturating_add(liv.id_slots[u]);
         }
       }
       peak = peak.max(cur_slots);

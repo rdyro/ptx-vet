@@ -269,12 +269,17 @@ impl Rule for HotLoopLayoutRelayoutRule {
       })
       .collect();
 
-    let has_inner_dynamic = dynamic_shfl_idx.iter().any(|i| !is_in_outer_loop_only(kernel, i));
-    if dynamic_shfl_idx.len() >= 2 || (has_inner_dynamic && kernel.caps.has_any_tensor_core()) {
-      let first = dynamic_shfl_idx[0];
+    let inner_dynamic: Vec<&Instruction<'_>> = dynamic_shfl_idx
+      .iter()
+      .copied()
+      .filter(|i| !is_in_outer_loop_only(kernel, i))
+      .collect();
+    if dynamic_shfl_idx.len() >= 2 || (!inner_dynamic.is_empty() && kernel.caps.has_any_tensor_core()) {
+      let sev = if inner_dynamic.is_empty() { Severity::Warn } else { Severity::Reject };
+      let first = inner_dynamic.first().copied().unwrap_or(dynamic_shfl_idx[0]);
       return vec![Finding {
         rule_id: self.id().into(),
-        severity: Severity::Reject,
+        severity: sev,
         kernel: kernel.name.to_string(),
         line: first.line,
         loop_depth: first.loop_depth,
@@ -362,10 +367,10 @@ impl Rule for F32FmaLoopMissedTcRule {
       if is_mbarrier_spin_loop(kernel, lp) {
         continue;
       }
-      // Pass 1: collect all FMA destinations and propagate across `mov` aliases (handles rotated blocks and phi-movs),
-      // and detect narrow FP16/BF16/FP8 unpack converts so packed 128-bit loads count actual unpacked element lanes.
-      let mut fma_defs: HashSet<&str> = HashSet::new();
-      let mut loop_insts: Vec<&Instruction<'_>> = Vec::new();
+      // Pass 1: collect all FMA destinations (scoped!) and propagate across `mov` aliases,
+      // and detect narrow FP16/BF16/FP8/FP6/FP4/INT8 unpack converts so packed 128-bit loads count actual lanes.
+      let mut fma_defs: HashSet<usize> = HashSet::new();
+      let mut loop_insts: Vec<(usize, &Instruction<'_>)> = Vec::new();
       let mut min_elem_bits = 32u32;
       let mut bit_unpacked_16 = false;
       let mut has_prmt = false;
@@ -374,27 +379,31 @@ impl Rule for F32FmaLoopMissedTcRule {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
         }
-        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
-          loop_insts.push(inst);
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          let inst = &kernel.instructions[idx];
+          let sc = kernel.inst_scopes[idx];
+          loop_insts.push((idx, inst));
           if let Some((_, packed16)) = is_reg_reg_fp_fma(inst) {
             if packed16 {
               min_elem_bits = min_elem_bits.min(16);
             }
-            for d in inst.dst_regs() {
-              fma_defs.insert(d);
-            }
+            inst.for_each_dst_reg(|d| {
+              if let Some(id) = kernel.scoped_regs.lookup(d, sc) {
+                fma_defs.insert(id);
+              }
+            });
           } else if inst.opcode == "cvt" {
-            if inst.modifiers.iter().any(|m| {
-              let l = m.to_ascii_lowercase();
-              l.starts_with("e4m3") || l.starts_with("e5m2")
-            }) {
-              min_elem_bits = min_elem_bits.min(8);
-            } else if inst.has_exact_mod("bf16")
-              || inst.has_exact_mod("f16")
-              || inst.has_exact_mod("bf16x2")
-              || inst.has_exact_mod("f16x2")
-            {
-              min_elem_bits = min_elem_bits.min(16);
+            for &m in &inst.modifiers {
+              if let Some(dt) = DataType::parse(m) {
+                let b = match dt {
+                  DataType::E2m1 | DataType::E2m1x2 | DataType::E2m1x4 => 4,
+                  DataType::E2m3 | DataType::E2m3x2 | DataType::E2m3x4 | DataType::E3m2 | DataType::E3m2x2 | DataType::E3m2x4 | DataType::S2f6x2 => 6,
+                  DataType::E4m3 | DataType::E4m3x2 | DataType::E4m3x4 | DataType::E5m2 | DataType::E5m2x2 | DataType::E5m2x4 | DataType::S8 | DataType::U8 => 8,
+                  DataType::F16 | DataType::F16x2 | DataType::Bf16 | DataType::Bf16x2 => 16,
+                  _ => 32,
+                };
+                min_elem_bits = min_elem_bits.min(b);
+              }
             }
           } else if (inst.opcode == "shl"
             && matches!(inst.dtype, Some(DataType::B32 | DataType::U32 | DataType::S32))
@@ -407,8 +416,6 @@ impl Rule for F32FmaLoopMissedTcRule {
                 .and_then(Operand::as_i64)
                 .is_some_and(|m| m == 0xFFFF_0000 || m == -65536))
           {
-            // 32-bit bit-unpacked BF16x2 (`shl.b32 ..., 16` / `and.b32 ..., 0xffff0000`)
-            // carries 16-bit elements inside untyped `.b*/.u*/.s*` loads without clamping `.f32` loads.
             bit_unpacked_16 = true;
           } else if inst.opcode == "prmt" {
             bit_unpacked_16 = true;
@@ -426,13 +433,24 @@ impl Rule for F32FmaLoopMissedTcRule {
       if fma_defs.is_empty() {
         continue;
       }
-      for inst in &loop_insts {
+      for &(idx, inst) in &loop_insts {
         if inst.opcode == "mov" {
+          let sc = kernel.inst_scopes[idx];
           if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-            if src.regs().iter().any(|r| fma_defs.contains(r)) {
-              for d in dst.regs() {
-                fma_defs.insert(d);
+            let mut src_hit = false;
+            src.for_each_reg(|r| {
+              if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+                if fma_defs.contains(&id) {
+                  src_hit = true;
+                }
               }
+            });
+            if src_hit {
+              dst.for_each_reg(|d| {
+                if let Some(id) = kernel.scoped_regs.lookup(d, sc) {
+                  fma_defs.insert(id);
+                }
+              });
             }
           }
         }
@@ -447,14 +465,24 @@ impl Rule for F32FmaLoopMissedTcRule {
       let mut has_warp_shfl = false;
       let mut has_online_exp = false;
 
-      for inst in &loop_insts {
+      for &(idx, inst) in &loop_insts {
         if let Some((weight, _)) = is_reg_reg_fp_fma(inst) {
+          let sc = kernel.inst_scopes[idx];
           if first_fma.is_none() {
             first_fma = Some(inst);
           }
           fma_ops += weight;
-          let addend = inst.operands.get(3).map(|o| o.regs()).unwrap_or_default();
-          if addend.iter().any(|a| fma_defs.contains(a)) {
+          let mut addend_hit = false;
+          if let Some(op3) = inst.operands.get(3) {
+            op3.for_each_reg(|a| {
+              if let Some(id) = kernel.scoped_regs.lookup(a, sc) {
+                if fma_defs.contains(&id) {
+                  addend_hit = true;
+                }
+              }
+            });
+          }
+          if addend_hit {
             accum_fmas += weight;
           }
         } else if inst.opcode == "ld" && matches!(inst.state_space, StateSpace::Global | StateSpace::Shared) {

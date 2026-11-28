@@ -148,4 +148,38 @@ fn tc_fragment_mismatch_catches_dup_reg_mixed_trans_misaligned_and_dup_tile() {
 "#;
   let rep3 = vet_ptx(dup_tile, &VetOptions::default()).unwrap();
   assert!(rep3.findings.iter().any(|f| f.rule_id == "tc-fragment-mismatch" && f.severity == Severity::Warn));
+
+  // 4. Duplicate 8-row SMEM tile in `stmatrix.x2` (overwrites same SMEM tile!) -> Reject!
+  let dup_st = dup_tile.replace(
+    "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%b0,%b1}, [%r2];",
+    "stmatrix.sync.aligned.m8n8.x2.shared.b16 [%r2], {%b0,%b1};",
+  );
+  let rep4 = vet_ptx(&dup_st, &VetOptions::default()).unwrap();
+  assert!(
+    rep4.findings.iter().any(|f| f.rule_id == "tc-fragment-mismatch" && f.severity == Severity::Reject),
+    "stmatrix duplicate SMEM tile must reject: {:?}",
+    rep4.findings
+  );
+
+  // 5. Uniform constant broadcast register (e.g. `mov.b32 %b0, 0x3f803f80`) repeated in MMA B tuple is legal!
+  let const_bcast = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry tc_bcast(.param .u64 p)
+.reqntid 32, 1, 1
+{
+  .reg .b32 %a<4>, %b<2>;
+  .reg .f32 %c<4>;
+  mov.b32 %b0, 0x3f803f80;
+  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b0}, {%c0,%c1,%c2,%c3};
+  ret;
+}
+"#;
+  let rep5 = vet_ptx(const_bcast, &VetOptions::default()).unwrap();
+  assert!(
+    !rep5.findings.iter().any(|f| f.rule_id == "tc-fragment-mismatch"),
+    "uniform constant broadcast in MMA operand must not false-reject: {:?}",
+    rep5.findings
+  );
 }

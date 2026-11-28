@@ -127,15 +127,27 @@ pub fn vet_ptx_with_rules(
     } else {
       opts.enable_rules.contains("ptxas-physical-spill")
     };
-  let want_ptxas = opts.run_ptxas || ptxas_selected;
+  let want_ptxas = (opts.run_ptxas || ptxas_selected) && !module.kernels.is_empty();
   let ptxas_stats = if want_ptxas {
     let kernel_threads: Vec<(String, u32)> = module
       .kernels
       .iter()
       .map(|k| (k.name.to_string(), k.directives.threads_per_cta().unwrap_or(256)))
       .collect();
-    let stats = ptxas::run_ptxas_check(src, arch, &kernel_threads)
+    let ptxas_src: std::borrow::Cow<'_, str> = if let Some(ov) = opts.arch_override {
+      if ov != module.arch {
+        std::borrow::Cow::Owned(rewrite_ptx_target_for_ptxas(src, ov))
+      } else {
+        std::borrow::Cow::Borrowed(src)
+      }
+    } else {
+      std::borrow::Cow::Borrowed(src)
+    };
+    let mut stats = ptxas::run_ptxas_check(&ptxas_src, arch, &kernel_threads)
       .map_err(|message| ParseError { line: 0, message })?;
+    for st in &mut stats {
+      st.has_dynamic_smem = module.has_extern_shared;
+    }
     let ptxas_rule_enabled = !opts.allow_rules.contains("ptxas-physical-spill")
       && (opts.only_rules.is_empty() || opts.only_rules.contains("ptxas-physical-spill"));
     if ptxas_rule_enabled {
@@ -242,6 +254,24 @@ pub fn all_rule_metadata(extra: &[CustomRuleSpec]) -> Vec<RuleMeta> {
       min_sm: r.effective_min_sm(),
       summary: r.summary.clone(),
     });
+  }
+  out
+}
+
+fn rewrite_ptx_target_for_ptxas(src: &str, arch: Arch) -> String {
+  let label = arch.label();
+  let mut out = String::with_capacity(src.len() + 16);
+  for line in src.split_inclusive('\n') {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix(".target") {
+      if rest.starts_with(char::is_whitespace) {
+        let indent = &line[..line.len() - trimmed.len()];
+        let nl = if line.ends_with('\n') { "\n" } else { "" };
+        out.push_str(&format!("{indent}.target {label}{nl}"));
+        continue;
+      }
+    }
+    out.push_str(line);
   }
   out
 }

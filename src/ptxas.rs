@@ -21,9 +21,11 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct PtxasKernelStats {
   pub name: String,
   pub registers: u32,
+  pub barriers: u32,
   pub spill_stores: u32,
   pub spill_loads: u32,
   pub smem_bytes: u64,
+  pub has_dynamic_smem: bool,
   pub cmem_bytes: u64,
   pub active_ctas_per_sm: u32,
   pub occupancy_pct: u32,
@@ -32,12 +34,14 @@ pub struct PtxasKernelStats {
 impl PtxasKernelStats {
   pub fn to_json(&self) -> String {
     format!(
-      "{{\"name\":{},\"registers\":{},\"spill_stores\":{},\"spill_loads\":{},\"smem_bytes\":{},\"cmem_bytes\":{},\"active_ctas_per_sm\":{},\"occupancy_pct\":{}}}",
+      "{{\"name\":{},\"registers\":{},\"barriers\":{},\"spill_stores\":{},\"spill_loads\":{},\"smem_bytes\":{},\"has_dynamic_smem\":{},\"cmem_bytes\":{},\"active_ctas_per_sm\":{},\"occupancy_pct\":{}}}",
       json_escape(&self.name),
       self.registers,
+      self.barriers,
       self.spill_stores,
       self.spill_loads,
       self.smem_bytes,
+      self.has_dynamic_smem,
       self.cmem_bytes,
       self.active_ctas_per_sm,
       self.occupancy_pct
@@ -75,8 +79,17 @@ fn find_ptxas() -> PathBuf {
 
 /// Hardware-accurate SM occupancy returning `(active_ctas_per_sm, occupancy_pct)`, modeling
 /// 4-SMSP register partitioning (16,384 regs/SMSP, 8-reg/thread warp allocation granularity),
-/// per-arch max threads/CTAs, and SMEM allocation granularity.
-pub fn estimate_occupancy(arch: Arch, regs_per_thread: u32, threads_per_cta: u32, smem_bytes: u64) -> (u32, u32) {
+/// per-arch max threads/CTAs, SMEM allocation granularity, and optional hardware barriers.
+pub fn estimate_occupancy_with_barriers(
+  arch: Arch,
+  regs_per_thread: u32,
+  threads_per_cta: u32,
+  smem_bytes: u64,
+  barriers: u32,
+) -> (u32, u32) {
+  if threads_per_cta > 1024 || regs_per_thread > 256 {
+    return (0, 0);
+  }
   let max_threads_per_sm: u32 = match arch.gen() {
     GpuGen::Turing => 1024,
     GpuGen::Ampere if arch.sm != 80 => 1536,
@@ -87,7 +100,7 @@ pub fn estimate_occupancy(arch: Arch, regs_per_thread: u32, threads_per_cta: u32
     GpuGen::Turing => 16,
     GpuGen::Ampere if arch.sm != 80 => 16,
     GpuGen::Ada | GpuGen::BlackwellConsumer => 24,
-    GpuGen::BlackwellDc if arch.sm == 110 => 24,
+    GpuGen::BlackwellDc if matches!(arch.sm, 101 | 110) => 24,
     _ => 32,
   };
   let cta_threads = threads_per_cta.clamp(32, 1024);
@@ -113,11 +126,17 @@ pub fn estimate_occupancy(arch: Arch, regs_per_thread: u32, threads_per_cta: u32
     .max_smem_bytes()
     .checked_div(smem_aligned)
     .map_or(max_ctas_per_sm, |v| v.min(u64::from(max_ctas_per_sm)) as u32);
+  let by_barriers = max_ctas_per_sm.checked_div(barriers).unwrap_or(max_ctas_per_sm);
 
-  let active_ctas = by_regs.min(by_threads).min(by_smem).min(max_ctas_per_sm);
+  let active_ctas = by_regs.min(by_threads).min(by_smem).min(by_barriers).min(max_ctas_per_sm);
   let active_warps = active_ctas.saturating_mul(warps_per_cta).min(max_warps_per_sm);
   let occ_pct = ((active_warps * 100) / max_warps_per_sm.max(1)).min(100);
   (active_ctas, occ_pct)
+}
+
+/// Hardware-accurate SM occupancy returning `(active_ctas_per_sm, occupancy_pct)`.
+pub fn estimate_occupancy(arch: Arch, regs_per_thread: u32, threads_per_cta: u32, smem_bytes: u64) -> (u32, u32) {
+  estimate_occupancy_with_barriers(arch, regs_per_thread, threads_per_cta, smem_bytes, 0)
 }
 
 /// Hardware-accurate SM occupancy percentage.
@@ -136,7 +155,8 @@ pub fn parse_ptxas_stderr(stderr: &str, arch: Arch, kernel_threads: &[(String, u
         .iter()
         .find(|(n, _)| n == &st.name)
         .map_or(256, |&(_, t)| t);
-      let (ctas, occ) = estimate_occupancy(arch, st.registers, threads, st.smem_bytes);
+      let (ctas, occ) =
+        estimate_occupancy_with_barriers(arch, st.registers, threads, st.smem_bytes, st.barriers);
       st.active_ctas_per_sm = ctas;
       st.occupancy_pct = occ;
       out.push(st);
@@ -150,9 +170,11 @@ pub fn parse_ptxas_stderr(stderr: &str, arch: Arch, kernel_threads: &[(String, u
         cur = Some(PtxasKernelStats {
           name: name.to_string(),
           registers: 0,
+          barriers: 0,
           spill_stores: 0,
           spill_loads: 0,
           smem_bytes: 0,
+          has_dynamic_smem: false,
           cmem_bytes: 0,
           active_ctas_per_sm: 0,
           occupancy_pct: 0,
@@ -174,15 +196,36 @@ pub fn parse_ptxas_stderr(stderr: &str, arch: Arch, kernel_threads: &[(String, u
         st.registers = val;
       }
     }
+    if let Some(val) = extract_u32_before(line, " barrier") {
+      st.barriers = st.barriers.max(val);
+    }
     if let Some(val) = extract_u64_before(line, " bytes smem") {
       st.smem_bytes = st.smem_bytes.saturating_add(val);
     }
-    if let Some(val) = extract_u64_before(line, " bytes cmem[0]") {
-      st.cmem_bytes = st.cmem_bytes.saturating_add(val);
-    }
+    st.cmem_bytes = st.cmem_bytes.saturating_add(sum_u64_before(line, " bytes cmem["));
   }
   flush(&mut cur, &mut out);
   out
+}
+
+fn sum_u64_before(mut line: &str, suffix: &str) -> u64 {
+  let mut total = 0u64;
+  while let Some((before, after)) = line.split_once(suffix) {
+    let digits: String = before
+      .trim_end()
+      .chars()
+      .rev()
+      .take_while(|c| c.is_ascii_digit())
+      .collect::<String>()
+      .chars()
+      .rev()
+      .collect();
+    if let Ok(v) = digits.parse::<u64>() {
+      total = total.saturating_add(v);
+    }
+    line = after;
+  }
+  total
 }
 
 fn extract_u32_after(line: &str, prefix: &str) -> Option<u32> {

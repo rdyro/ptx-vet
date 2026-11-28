@@ -103,8 +103,9 @@ impl VetReport {
       let tag = if k.is_entry { "entry" } else { "func" };
       let ptxas_suffix = k.ptxas.as_ref().map_or_else(String::new, |p| {
         let cta_unit = if p.active_ctas_per_sm == 1 { "CTA" } else { "CTAs" };
+        let dyn_tag = if p.has_dynamic_smem { "+dyn" } else { "" };
         format!(
-          " | ptxas: {}r, {}B/{}B spill, {}B smem, {} {cta_unit}/SM ({}% occ)",
+          " | ptxas: {}r, {}B/{}B spill, {}B{dyn_tag} smem, {} {cta_unit}/SM ({}% occ)",
           p.registers, p.spill_stores, p.spill_loads, p.smem_bytes, p.active_ctas_per_sm, p.occupancy_pct
         )
       });
@@ -125,17 +126,27 @@ impl VetReport {
       ));
     }
 
+    let skipped_funcs = self.kernels.len().saturating_sub(self.checked_kernels);
     if self.findings.is_empty() {
       if self.checked_kernels == 0 && !self.kernels.is_empty() {
         out.push_str(&format!(
           "\n{dim}note: 0 .entry kernels checked ({} .func body/bodies skipped; pass --check-funcs to inspect){reset}\n",
           self.kernels.len()
         ));
+      } else if skipped_funcs > 0 {
+        out.push_str(&format!(
+          "\n{dim}note: {skipped_funcs} .func body/bodies skipped (pass --check-funcs to inspect){reset}\n"
+        ));
       }
       out.push_str(&format!("\n{green}{bold}PASS{reset}: 0 rejections, 0 warnings\n"));
       return out;
     }
 
+    if skipped_funcs > 0 {
+      out.push_str(&format!(
+        "\n{dim}note: {skipped_funcs} .func body/bodies skipped (pass --check-funcs to inspect){reset}\n"
+      ));
+    }
     out.push('\n');
     for f in &self.findings {
       let (sev_color, sev_label) = match f.severity {
@@ -176,6 +187,7 @@ impl VetReport {
     }
     s.push_str(&format!("\"reject_count\":{},", self.reject_count()));
     s.push_str(&format!("\"warn_count\":{},", self.warn_count()));
+    s.push_str(&format!("\"checked_kernels\":{},", self.checked_kernels));
     s.push_str("\"kernels\":[");
     for (i, k) in self.kernels.iter().enumerate() {
       if i > 0 {

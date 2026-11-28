@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::cfg::{has_vec_lane_suffix, is_ptx_special_reg, strip_vec_lane};
-use crate::ir::{Arch, FastHashMap, KernelIr};
+use crate::cfg::compute_cfg_liveness;
+use crate::ir::{Arch, KernelIr};
 use crate::ptxas::estimate_occupancy;
 use crate::report::json_escape;
 
@@ -65,7 +65,6 @@ fn compute_next_cliff(
   smem_bytes: u64,
 ) -> Option<OccupancyCliffHint> {
   let (cur_ctas, _) = estimate_occupancy(arch, peak_regs, threads_per_cta, smem_bytes);
-  // Search downward in 8-register hardware allocation steps for the nearest cliff gaining >= 1 CTA/SM.
   let start = peak_regs.saturating_sub(1) / 8 * 8;
   let mut r = start;
   while r >= 16 {
@@ -86,262 +85,43 @@ fn compute_next_cliff(
   None
 }
 
+fn empty_report(kernel: &KernelIr<'_>, arch: Arch, threads: u32, smem: u64) -> RegPressureReport {
+  let (ctas, occ) = estimate_occupancy(arch, 1, threads, smem);
+  RegPressureReport {
+    kernel: kernel.name.to_string(),
+    arch: arch.label(),
+    threads_per_cta: threads,
+    shared_bytes: smem,
+    virtual_32bit_regs: kernel.regs.virtual_32bit_slots(),
+    peak_live_32bit_regs: 0,
+    peak_line: kernel.line,
+    peak_instruction: String::new(),
+    est_active_ctas_per_sm: ctas,
+    est_occupancy_pct: occ,
+    next_cliff: None,
+    peak_live_groups: Vec::new(),
+    loops: Vec::new(),
+    hotspots: Vec::new(),
+    line_profile: Vec::new(),
+  }
+}
+
 /// Analyze exact per-instruction 32-bit register liveness across the kernel CFG.
-pub fn analyze_reg_pressure<'a>(kernel: &KernelIr<'a>, arch: Arch) -> RegPressureReport {
+pub fn analyze_reg_pressure(kernel: &KernelIr<'_>, arch: Arch) -> RegPressureReport {
   let threads = kernel.directives.threads_per_cta().unwrap_or(256);
   let smem = kernel.shared_bytes;
-  let virtual_32bit_regs = kernel.regs.virtual_32bit_slots();
-
-  if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
-    let (ctas, occ) = estimate_occupancy(arch, 1, threads, smem);
-    return RegPressureReport {
-      kernel: kernel.name.to_string(),
-      arch: arch.label(),
-      threads_per_cta: threads,
-      shared_bytes: smem,
-      virtual_32bit_regs,
-      peak_live_32bit_regs: 0,
-      peak_line: kernel.line,
-      peak_instruction: String::new(),
-      est_active_ctas_per_sm: ctas,
-      est_occupancy_pct: occ,
-      next_cliff: None,
-      peak_live_groups: Vec::new(),
-      loops: Vec::new(),
-      hotspots: Vec::new(),
-      line_profile: Vec::new(),
-    };
-  }
-
-  let mut reg_to_id: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-  let mut use_cache: FastHashMap<(usize, &'a str), Option<u32>> = FastHashMap::default();
-  let mut id_slots: Vec<u32> = Vec::new();
-  let mut id_names: Vec<&'a str> = Vec::new();
-  let mut intern = |r: &'a str, scope_id: usize| -> Option<u32> {
-    if is_ptx_special_reg(r) || r == "_" {
-      return None;
-    }
-    let canonical = strip_vec_lane(r);
-    if let Some(&cached) = use_cache.get(&(scope_id, canonical)) {
-      return cached;
-    }
-    let (decl_scope, slots) = if let Some((sc, s, _)) =
-      kernel.reg_decls.resolve(&kernel.scope_parents, scope_id, canonical)
-    {
-      (sc, s)
-    } else if canonical.starts_with('%') {
-      let prefix = canonical.trim_end_matches(|c: char| c.is_ascii_digit());
-      let s = if prefix == "%p" || prefix == "%pred" {
-        0
-      } else if matches!(prefix, "%rd" | "%fd" | "%ud" | "%sd") {
-        2
-      } else {
-        1
-      };
-      (0, s)
-    } else {
-      use_cache.insert((scope_id, canonical), None);
-      return None;
-    };
-    if slots == 0 {
-      use_cache.insert((scope_id, canonical), None);
-      return None;
-    }
-    let id = if let Some(&id) = reg_to_id.get(&(decl_scope, canonical)) {
-      id
-    } else {
-      let id = id_slots.len() as u32;
-      reg_to_id.insert((decl_scope, canonical), id);
-      id_slots.push(slots);
-      id_names.push(canonical);
-      id
-    };
-    use_cache.insert((scope_id, canonical), Some(id));
-    Some(id)
-  };
-
-  let entry_ids: Vec<u32> = kernel.entry_defined_regs.iter().filter_map(|&r| intern(r, 0)).collect();
-  let n_inst = kernel.instructions.len();
-  let mut def_offs = Vec::with_capacity(n_inst + 1);
-  let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
-  let mut use_offs = Vec::with_capacity(n_inst + 1);
-  let mut use_data: Vec<u32> = Vec::with_capacity(n_inst * 3);
-  def_offs.push(0u32);
-  use_offs.push(0u32);
-  for (idx, inst) in kernel.instructions.iter().enumerate() {
-    let sc = kernel.inst_scopes[idx];
-    inst.for_each_dst_reg(|r| {
-      if let Some(id) = intern(r, sc) {
-        def_data.push((id << 1) | u32::from(has_vec_lane_suffix(r)));
-      }
-    });
-    def_offs.push(def_data.len() as u32);
-    inst.for_each_src_reg(|r| {
-      if let Some(id) = intern(r, sc) {
-        use_data.push(id);
-      }
-    });
-    use_offs.push(use_data.len() as u32);
-  }
-
-  let num_regs = id_slots.len();
-  if num_regs == 0 {
-    let (ctas, occ) = estimate_occupancy(arch, 1, threads, smem);
-    return RegPressureReport {
-      kernel: kernel.name.to_string(),
-      arch: arch.label(),
-      threads_per_cta: threads,
-      shared_bytes: smem,
-      virtual_32bit_regs,
-      peak_live_32bit_regs: 0,
-      peak_line: kernel.line,
-      peak_instruction: String::new(),
-      est_active_ctas_per_sm: ctas,
-      est_occupancy_pct: occ,
-      next_cliff: None,
-      peak_live_groups: Vec::new(),
-      loops: Vec::new(),
-      hotspots: Vec::new(),
-      line_profile: Vec::new(),
-    };
-  }
-
-  let words = num_regs.div_ceil(64);
-  let nb = kernel.blocks.len();
-  let total_words = nb * words;
-  let max_iters = nb.saturating_mul(2).max(256);
-
-  let mut entry_seed = vec![0u64; words];
-  for id in entry_ids {
-    entry_seed[(id as usize) / 64] |= 1u64 << ((id as usize) % 64);
-  }
-  let mut blk_gen_def = vec![0u64; total_words];
-  let mut ever_def = entry_seed.clone();
-  for (bid, b) in kernel.blocks.iter().enumerate() {
-    let row = bid * words;
-    for idx in b.inst_range.clone() {
-      for &packed in &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize] {
-        let d = (packed >> 1) as usize;
-        let (w, bit) = (d / 64, 1u64 << (d % 64));
-        blk_gen_def[row + w] |= bit;
-        ever_def[w] |= bit;
-      }
-    }
-  }
-
-  let mut rpo_all: Vec<usize> = kernel.rpo.clone();
-  if rpo_all.len() < nb {
-    let mut in_rpo = vec![false; nb];
-    for &b in &kernel.rpo {
-      in_rpo[b] = true;
-    }
-    for (bid, &present) in in_rpo.iter().enumerate() {
-      if !present {
-        rpo_all.push(bid);
-      }
-    }
-  }
-
-  let mut reach_in = vec![0u64; total_words];
-  let mut reach_out = vec![0u64; total_words];
-  let mut tmp = vec![0u64; words];
-  let mut changed = true;
-  let mut iters = 0usize;
-  while changed && iters < max_iters {
-    changed = false;
-    iters += 1;
-    for &bid in &rpo_all {
-      let row = bid * words;
-      if bid == 0 {
-        tmp.copy_from_slice(&entry_seed);
-      } else {
-        tmp.fill(0);
-      }
-      for &p in &kernel.blocks[bid].preds {
-        let prow = p * words;
-        for w in 0..words {
-          tmp[w] |= reach_out[prow + w];
-        }
-      }
-      for w in 0..words {
-        let in_w = tmp[w];
-        let out_w = in_w | blk_gen_def[row + w];
-        if in_w != reach_in[row + w] || out_w != reach_out[row + w] {
-          reach_in[row + w] = in_w;
-          reach_out[row + w] = out_w;
-          changed = true;
-        }
-      }
-    }
-  }
-
-  let mut cur_reach = vec![0u64; words];
-  for (bid, b) in kernel.blocks.iter().enumerate() {
-    let row = bid * words;
-    cur_reach.copy_from_slice(&reach_in[row..row + words]);
-    for idx in b.inst_range.clone() {
-      let is_pred = kernel.instructions[idx].predicate.is_some();
-      let range = def_offs[idx] as usize..def_offs[idx + 1] as usize;
-      for packed in &mut def_data[range] {
-        let d = (*packed >> 1) as usize;
-        let is_partial = (*packed & 1) != 0;
-        let (w, bit) = (d / 64, 1u64 << (d % 64));
-        let had_prior = (cur_reach[w] & bit) != 0;
-        let kills = (!is_partial && !is_pred) || !had_prior;
-        *packed = ((d as u32) << 1) | u32::from(kills);
-        cur_reach[w] |= bit;
-      }
-    }
-  }
-
-  let mut blk_use = vec![0u64; total_words];
-  let mut blk_def = vec![0u64; total_words];
-  for (bid, b) in kernel.blocks.iter().enumerate() {
-    let row = bid * words;
-    for idx in b.inst_range.clone() {
-      for &u in &use_data[use_offs[idx] as usize..use_offs[idx + 1] as usize] {
-        let (w, bit) = ((u as usize) / 64, 1u64 << ((u as usize) % 64));
-        if (blk_def[row + w] & bit) == 0 {
-          blk_use[row + w] |= bit;
-        }
-      }
-      for &packed in &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize] {
-        if (packed & 1) != 0 {
-          let d = (packed >> 1) as usize;
-          blk_def[row + d / 64] |= 1u64 << (d % 64);
-        }
-      }
-    }
-  }
-
-  let postorder: Vec<usize> = rpo_all.iter().rev().copied().collect();
-  let mut live_in = vec![0u64; total_words];
-  let mut live_out = vec![0u64; total_words];
-  changed = true;
-  iters = 0;
-  while changed && iters < max_iters {
-    changed = false;
-    iters += 1;
-    for &bid in &postorder {
-      let row = bid * words;
-      tmp.fill(0);
-      for &s in &kernel.blocks[bid].succs {
-        let srow = s * words;
-        for w in 0..words {
-          tmp[w] |= live_in[srow + w];
-        }
-      }
-      for w in 0..words {
-        let undef_mask = !ever_def[w];
-        let out_w = tmp[w] & (reach_out[row + w] | undef_mask);
-        let in_w = (blk_use[row + w] | (out_w & !blk_def[row + w])) & (reach_in[row + w] | undef_mask);
-        if out_w != live_out[row + w] || in_w != live_in[row + w] {
-          live_out[row + w] = out_w;
-          live_in[row + w] = in_w;
-          changed = true;
-        }
-      }
-    }
+  let liv = compute_cfg_liveness(
+    &kernel.instructions,
+    &kernel.inst_scopes,
+    &kernel.blocks,
+    &kernel.rpo,
+    &kernel.scope_parents,
+    &kernel.reg_decls,
+    &kernel.entry_defined_regs,
+    false,
+  );
+  if liv.num_regs == 0 {
+    return empty_report(kernel, arch, threads, smem);
   }
 
   let count_slots = |bits: &[u64]| -> u32 {
@@ -350,57 +130,69 @@ pub fn analyze_reg_pressure<'a>(kernel: &KernelIr<'a>, arch: Arch) -> RegPressur
       let mut x = word;
       while x != 0 {
         let tz = x.trailing_zeros() as usize;
-        s = s.saturating_add(id_slots[w * 64 + tz]);
+        s = s.saturating_add(liv.id_slots[w * 64 + tz]);
         x &= x - 1;
       }
     }
     s
   };
 
+  let n_inst = kernel.instructions.len();
   let mut inst_live = vec![0u32; n_inst];
   let mut inst_before = vec![0u32; n_inst];
+  let mut inst_after = vec![0u32; n_inst];
   let mut peak = 0u32;
   let mut peak_idx = 0usize;
-  let mut peak_bitset = vec![0u64; words];
-  let mut cur = vec![0u64; words];
+  let mut peak_bitset = vec![0u64; liv.words];
+  let mut cur = vec![0u64; liv.words];
+  let mut newly_added: Vec<usize> = Vec::new();
 
   for (bid, b) in kernel.blocks.iter().enumerate() {
-    let row = bid * words;
-    cur.copy_from_slice(&live_out[row..row + words]);
+    let row = bid * liv.words;
+    cur.copy_from_slice(&liv.live_out[row..row + liv.words]);
     let mut cur_slots = count_slots(&cur);
     for idx in b.inst_range.clone().rev() {
-      let dr = def_offs[idx] as usize..def_offs[idx + 1] as usize;
-      for &packed in &def_data[dr.clone()] {
+      inst_after[idx] = cur_slots;
+      let dr = liv.def_offs[idx] as usize..liv.def_offs[idx + 1] as usize;
+      newly_added.clear();
+      for &packed in &liv.def_data[dr.clone()] {
         let d = (packed >> 1) as usize;
         let (w, bit) = (d / 64, 1u64 << (d % 64));
         if (cur[w] & bit) == 0 {
           cur[w] |= bit;
-          cur_slots = cur_slots.saturating_add(id_slots[d]);
+          cur_slots = cur_slots.saturating_add(liv.id_slots[d]);
+          newly_added.push(d);
         }
       }
-      let after_def_slots = cur_slots;
-      let mut best_for_inst = after_def_slots;
-      if after_def_slots > peak {
-        peak = after_def_slots;
+      let mut best_for_inst = cur_slots;
+      if cur_slots > peak {
+        peak = cur_slots;
         peak_idx = idx;
         peak_bitset.copy_from_slice(&cur);
       }
-      for &packed in &def_data[dr] {
+      for &packed in &liv.def_data[dr] {
         if (packed & 1) != 0 {
           let d = (packed >> 1) as usize;
           let (w, bit) = (d / 64, 1u64 << (d % 64));
           if (cur[w] & bit) != 0 {
             cur[w] &= !bit;
-            cur_slots = cur_slots.saturating_sub(id_slots[d]);
+            cur_slots = cur_slots.saturating_sub(liv.id_slots[d]);
           }
         }
       }
-      for &u in &use_data[use_offs[idx] as usize..use_offs[idx + 1] as usize] {
+      for &d in &newly_added {
+        let (w, bit) = (d / 64, 1u64 << (d % 64));
+        if (cur[w] & bit) != 0 {
+          cur[w] &= !bit;
+          cur_slots = cur_slots.saturating_sub(liv.id_slots[d]);
+        }
+      }
+      for &u in &liv.use_data[liv.use_offs[idx] as usize..liv.use_offs[idx + 1] as usize] {
         let u = u as usize;
         let (w, bit) = (u / 64, 1u64 << (u % 64));
         if (cur[w] & bit) == 0 {
           cur[w] |= bit;
-          cur_slots = cur_slots.saturating_add(id_slots[u]);
+          cur_slots = cur_slots.saturating_add(liv.id_slots[u]);
         }
       }
       inst_before[idx] = cur_slots;
@@ -416,25 +208,23 @@ pub fn analyze_reg_pressure<'a>(kernel: &KernelIr<'a>, arch: Arch) -> RegPressur
     }
   }
 
-  // Group registers live at peak by prefix (e.g. `%o`, `%a`, `%b`, `%r`, `%rd`).
   let mut group_counts: BTreeMap<String, u32> = BTreeMap::new();
   for (w, &word) in peak_bitset.iter().enumerate() {
     let mut x = word;
     while x != 0 {
       let tz = x.trailing_zeros() as usize;
       let id = w * 64 + tz;
-      *group_counts.entry(reg_prefix(id_names[id])).or_insert(0) += id_slots[id];
+      *group_counts.entry(reg_prefix(liv.id_names[id].1)).or_insert(0) += liv.id_slots[id];
       x &= x - 1;
     }
   }
   let mut peak_live_groups: Vec<(String, u32)> = group_counts.into_iter().collect();
   peak_live_groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-  // Per-source-line profile (max live pressure if multiple instructions share one line).
   let mut by_line: BTreeMap<usize, LinePressureSample> = BTreeMap::new();
   for (idx, inst) in kernel.instructions.iter().enumerate() {
     let live = inst_live[idx];
-    let delta = live as i32 - inst_before[idx] as i32;
+    let delta = inst_after[idx] as i32 - inst_before[idx] as i32;
     let entry = by_line.entry(inst.line).or_insert_with(|| LinePressureSample {
       line: inst.line,
       loop_depth: inst.loop_depth,
@@ -450,7 +240,6 @@ pub fn analyze_reg_pressure<'a>(kernel: &KernelIr<'a>, arch: Arch) -> RegPressur
   }
   let line_profile: Vec<LinePressureSample> = by_line.into_values().collect();
 
-  // Top hotspots sorted by peak live regs descending, then largest positive spike, then line.
   let mut hotspots = line_profile.clone();
   hotspots.sort_by(|a, b| {
     b.live_32bit_regs
@@ -460,7 +249,6 @@ pub fn analyze_reg_pressure<'a>(kernel: &KernelIr<'a>, arch: Arch) -> RegPressur
   });
   hotspots.truncate(12);
 
-  // Per-loop pressure summary.
   let mut loops: Vec<LoopPressureInfo> = Vec::with_capacity(kernel.loops.len());
   for lp in &kernel.loops {
     let hdr_blk = &kernel.blocks[lp.header];
@@ -469,7 +257,15 @@ pub fn analyze_reg_pressure<'a>(kernel: &KernelIr<'a>, arch: Arch) -> RegPressur
       .inst_range
       .clone()
       .next()
-      .map_or(kernel.line, |i| kernel.instructions[i].line);
+      .map(|i| kernel.instructions[i].line)
+      .or_else(|| {
+        lp.body
+          .iter()
+          .filter_map(|&b| kernel.blocks[b].inst_range.clone().next())
+          .map(|i| kernel.instructions[i].line)
+          .min()
+      })
+      .unwrap_or(kernel.line);
     let mut lp_peak = 0u32;
     let mut lp_peak_line = header_line;
     for &bid in &lp.body {
@@ -480,7 +276,7 @@ pub fn analyze_reg_pressure<'a>(kernel: &KernelIr<'a>, arch: Arch) -> RegPressur
         }
       }
     }
-    let backedge_live = count_slots(&live_in[lp.header * words..(lp.header + 1) * words]);
+    let backedge_live = count_slots(&liv.live_in[lp.header * liv.words..(lp.header + 1) * liv.words]);
     loops.push(LoopPressureInfo {
       header_label,
       header_line,
@@ -500,7 +296,7 @@ pub fn analyze_reg_pressure<'a>(kernel: &KernelIr<'a>, arch: Arch) -> RegPressur
     arch: arch.label(),
     threads_per_cta: threads,
     shared_bytes: smem,
-    virtual_32bit_regs,
+    virtual_32bit_regs: kernel.regs.virtual_32bit_slots(),
     peak_live_32bit_regs: peak,
     peak_line: peak_inst.line,
     peak_instruction: peak_inst.format_short(),

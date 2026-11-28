@@ -1,6 +1,3 @@
-use std::collections::HashSet;
-
-use crate::cfg::strip_vec_lane;
 use crate::ir::{Instruction, KernelIr, StateSpace};
 use crate::rules::pipeline::{
   has_nested_compute_loop, innermost_compute_loop, is_in_outer_loop_only, is_mbarrier_spin_loop,
@@ -96,7 +93,7 @@ impl Rule for NarrowSmemStoreRule {
       "st.shared.v4.b32 / st.shared.v2.b32"
     };
 
-    let mut best_warn: Option<(&Instruction<'_>, usize)> = None;
+    let mut best_warn: Option<(&Instruction<'_>, usize, bool)> = None;
     for lp in &kernel.loops {
       if is_mbarrier_spin_loop(kernel, lp) {
         continue;
@@ -116,9 +113,12 @@ impl Rule for NarrowSmemStoreRule {
       let thresh = if is_outer { 4 } else { loop_threshold };
       if unpred_narrow.len() >= thresh {
         let first = unpred_narrow[0];
+        let eff_smem = kernel
+          .shared_bytes
+          .max(kernel.shared_decls.iter().fold(0u64, |acc, d| acc.saturating_add(d.bytes)));
         let is_small_reduction_meta = !kernel.caps.has_any_tensor_core()
-          && kernel.shared_bytes > 0
-          && kernel.shared_bytes <= 8192
+          && eff_smem > 0
+          && eff_smem <= 8192
           && unpred_narrow.len() <= 2
           && kernel.instructions.iter().any(|i| i.opcode == "shfl" && i.has_mod("sync"));
         if !is_outer && !is_small_reduction_meta {
@@ -138,12 +138,13 @@ impl Rule for NarrowSmemStoreRule {
           }];
         }
         if best_warn.is_none() {
-          best_warn = Some((first, unpred_narrow.len()));
+          best_warn = Some((first, unpred_narrow.len(), is_outer));
         }
       }
     }
 
-    if let Some((first, count)) = best_warn {
+    if let Some((first, count, is_outer)) = best_warn {
+      let loc = if is_outer { "outer loop" } else { "loop" };
       return vec![Finding {
         rule_id: self.id().into(),
         severity: Severity::Warn,
@@ -153,7 +154,7 @@ impl Rule for NarrowSmemStoreRule {
         instruction: first.format_short(),
         count,
         why_slow: format!(
-          "Narrow {}-bit shared-memory store inside outer loop wastes 4x LSU issue slots and frequently triggers SMEM bank conflicts instead of {}.",
+          "Narrow {}-bit shared-memory store inside {loc} wastes 4x LSU issue slots and frequently triggers SMEM bank conflicts instead of {}.",
           first.transfer_bits(), target_hint
         ),
         mgpu_fix: "Attach plgpu.TilingTransform + plgpu.SwizzleTransform to the SMEM ref and match producer register fragment layout so Mosaic lowers to stmatrix or 128-bit st.shared.v4.".into(),
@@ -363,89 +364,127 @@ impl Rule for ManualGmemToSmemRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
-    if !ctx.arch.has_cp_async() {
+    if !ctx.arch.has_cp_async() || kernel.scoped_regs.num_regs == 0 {
       return Vec::new();
     }
 
-    fn step_inst<'a>(inst: &Instruction<'a>, tainted: &mut HashSet<&'a str>) {
+    let num_regs = kernel.scoped_regs.num_regs;
+    let step_inst = |idx: usize, tainted: &mut [bool]| {
+      let inst = &kernel.instructions[idx];
+      let sc = kernel.inst_scopes[idx];
       if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
-        for r in inst.dst_regs() {
-          tainted.insert(strip_vec_lane(r));
-        }
+        inst.for_each_dst_reg(|r| {
+          if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+            tainted[id] = true;
+          }
+        });
         return;
       }
       if inst.opcode == "mov" {
         if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-          if src.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))) {
-            for r in dst.regs() {
-              tainted.insert(strip_vec_lane(r));
+          let mut src_taint = false;
+          src.for_each_reg(|r| {
+            if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+              if tainted[id] {
+                src_taint = true;
+              }
             }
+          });
+          if src_taint {
+            dst.for_each_reg(|r| {
+              if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+                tainted[id] = true;
+              }
+            });
             return;
           }
         }
       } else if inst.opcode == "selp" {
-        let a_taint = inst
-          .operands
-          .get(1)
-          .is_some_and(|o| o.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))));
-        let b_taint = inst
-          .operands
-          .get(2)
-          .is_some_and(|o| o.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))));
-        if a_taint || b_taint {
-          for r in inst.dst_regs() {
-            tainted.insert(strip_vec_lane(r));
+        let mut src_taint = false;
+        for oi in [1usize, 2usize] {
+          if let Some(op) = inst.operands.get(oi) {
+            op.for_each_reg(|r| {
+              if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+                if tainted[id] {
+                  src_taint = true;
+                }
+              }
+            });
           }
+        }
+        if src_taint {
+          inst.for_each_dst_reg(|r| {
+            if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+              tainted[id] = true;
+            }
+          });
           return;
         }
       }
       if inst.predicate.is_none() {
-        for r in inst.dst_regs() {
-          tainted.remove(strip_vec_lane(r));
-        }
+        inst.for_each_dst_reg(|r| {
+          if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+            tainted[id] = false;
+          }
+        });
       }
-    }
+    };
 
     let nb = kernel.blocks.len();
-    let mut out_states: Vec<HashSet<&str>> = vec![HashSet::new(); nb];
+    let mut out_states: Vec<Vec<bool>> = vec![vec![false; num_regs]; nb];
+    let mut cur = vec![false; num_regs];
     let max_iters = nb.saturating_mul(2).max(32);
     let mut changed = true;
     let mut iter = 0usize;
     while changed && iter < max_iters {
       changed = false;
       iter += 1;
-      for block in &kernel.blocks {
-        let mut tainted: HashSet<&str> = HashSet::new();
-        for &p in &block.preds {
-          tainted.extend(out_states[p].iter().copied());
+      for &bid in &kernel.rpo {
+        cur.fill(false);
+        for &p in &kernel.blocks[bid].preds {
+          for (c, &pv) in cur.iter_mut().zip(out_states[p].iter()) {
+            *c |= pv;
+          }
         }
-        for inst in &kernel.instructions[block.inst_range.clone()] {
-          step_inst(inst, &mut tainted);
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          step_inst(idx, &mut cur);
         }
-        if out_states[block.id] != tainted {
-          out_states[block.id] = tainted;
+        if out_states[bid] != cur {
+          out_states[bid].copy_from_slice(&cur);
           changed = true;
         }
       }
     }
 
     let mut hits: Vec<&Instruction<'_>> = Vec::new();
-    for block in &kernel.blocks {
-      let mut tainted: HashSet<&str> = HashSet::new();
-      for &p in &block.preds {
-        tainted.extend(out_states[p].iter().copied());
+    for &bid in &kernel.rpo {
+      cur.fill(false);
+      for &p in &kernel.blocks[bid].preds {
+        for (c, &pv) in cur.iter_mut().zip(out_states[p].iter()) {
+          *c |= pv;
+        }
       }
-      for inst in &kernel.instructions[block.inst_range.clone()] {
+      for idx in kernel.blocks[bid].inst_range.clone() {
+        let inst = &kernel.instructions[idx];
+        let sc = kernel.inst_scopes[idx];
         let is_smem_sink =
           (inst.opcode == "st" && inst.state_space == StateSpace::Shared) || inst.opcode == "stmatrix";
         if is_smem_sink {
           if let Some(val_op) = inst.operands.get(1) {
-            if val_op.regs().iter().any(|r| tainted.contains(strip_vec_lane(r))) {
+            let mut hit = false;
+            val_op.for_each_reg(|r| {
+              if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+                if cur[id] {
+                  hit = true;
+                }
+              }
+            });
+            if hit {
               hits.push(inst);
             }
           }
         } else {
-          step_inst(inst, &mut tainted);
+          step_inst(idx, &mut cur);
         }
       }
     }
@@ -742,7 +781,7 @@ impl Rule for StreamingGmemL1PolicyRule {
     Severity::Warn
   }
   fn tier(&self) -> RuleTier {
-    RuleTier::Ml
+    RuleTier::Core
   }
   fn min_sm(&self) -> u32 {
     80
@@ -752,15 +791,13 @@ impl Rule for StreamingGmemL1PolicyRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    if !kernel.caps.has_any_tensor_core() && kernel.shared_bytes < 16384 {
-      return Vec::new();
-    }
+    let eff_smem = kernel
+      .shared_bytes
+      .max(kernel.shared_decls.iter().fold(0u64, |acc, d| acc.saturating_add(d.bytes)));
     let has_streaming_hint = |i: &Instruction<'_>| {
       i.has_exact_mod("cs")
         || i.has_exact_mod("lu")
         || i.has_exact_mod("cg")
-        || i.has_mod("no_allocate")
-        || i.has_mod("evict_first")
         || i.has_mod("L1::no_allocate")
         || i.has_mod("L1::evict_first")
     };
@@ -780,7 +817,7 @@ impl Rule for StreamingGmemL1PolicyRule {
           if inst.opcode == "ld" && inst.state_space == StateSpace::Global && inst.transfer_bits() >= 128 {
             if has_streaming_hint(inst) {
               any_hinted = true;
-            } else {
+            } else if kernel.caps.has_any_tensor_core() || eff_smem >= 16384 {
               wide_no_hint.push(inst);
               if inst.transfer_bits() >= 256 {
                 v8_no_hint.push(inst);

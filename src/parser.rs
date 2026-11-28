@@ -40,48 +40,96 @@ pub fn parse_ptx(src: &str) -> Result<PtxModule<'_>, ParseError> {
 }
 
 fn attach_helper_scopes(src: &str, module: &mut PtxModule<'_>) {
-  let mut stack: Vec<(String, usize, Vec<String>)> = Vec::new();
-  let mut scopes: Vec<HelperScope> = Vec::new();
+  if module.kernels.is_empty() {
+    return;
+  }
+  let mut scopes: Vec<(usize, HelperScope)> = Vec::new();
+  let mut stack: Vec<(usize, String, usize, Vec<String>)> = Vec::new();
+  let mut in_block_comment = false;
+  let mut cur_kernel: Option<usize> = None;
+
   for (idx, line_str) in src.lines().enumerate() {
     let line_no = idx + 1;
-    let Some((_, comment)) = line_str.split_once("//") else {
+    // Advance owning kernel and flush unclosed helpers at kernel boundaries.
+    for (ki, k) in module.kernels.iter().enumerate() {
+      if k.line == line_no {
+        stack.clear();
+        cur_kernel = Some(ki);
+      }
+    }
+    // Extract trailing `//` comment outside `/* ... */` block comments and string literals.
+    let bytes = line_str.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut line_comment: Option<&str> = None;
+    while i < bytes.len() {
+      if in_block_comment {
+        if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+          in_block_comment = false;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      } else if in_str {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+          i += 2;
+        } else {
+          if bytes[i] == b'"' {
+            in_str = false;
+          }
+          i += 1;
+        }
+      } else if bytes[i] == b'"' {
+        in_str = true;
+        i += 1;
+      } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        in_block_comment = true;
+        i += 2;
+      } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+        line_comment = Some(&line_str[i + 2..]);
+        break;
+      } else {
+        i += 1;
+      }
+    }
+    let Some(comment) = line_comment else {
       continue;
     };
     let trimmed = comment.trim();
-    if let Some(rest) = trimmed.strip_prefix("@helper") {
-      let rest = rest.trim();
-      let mut parts = rest.split_whitespace();
-      let name = parts.next().unwrap_or("helper").to_string();
-      let mut outs: Vec<String> = Vec::new();
-      for tok in parts {
-        if let Some(list) = tok.strip_prefix("out:") {
-          for r in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            outs.push(r.to_string());
-          }
+    fn starts_word<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+      let rest = s.strip_prefix(kw)?;
+      if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
+        Some(rest.trim())
+      } else {
+        None
+      }
+    }
+    if let Some(rest) = starts_word(trimmed, "@helper") {
+      if let Some(ki) = cur_kernel {
+        let (head, outs) = if let Some((h, o)) = rest.split_once("out:") {
+          let list = o
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+          (h.trim(), list)
+        } else {
+          (rest, Vec::new())
+        };
+        let name = head.split_whitespace().next().unwrap_or("helper").to_string();
+        stack.push((ki, name, line_no, outs));
+      }
+    } else if starts_word(trimmed, "@endhelper").is_some() {
+      if let Some((ki, name, start_line, allowed_outs)) = stack.pop() {
+        if Some(ki) == cur_kernel {
+          scopes.push((ki, HelperScope { name, start_line, end_line: line_no, allowed_outs }));
         }
       }
-      stack.push((name, line_no, outs));
-    } else if trimmed.starts_with("@endhelper") {
-      if let Some((name, start_line, allowed_outs)) = stack.pop() {
-        scopes.push(HelperScope { name, start_line, end_line: line_no, allowed_outs });
-      }
     }
   }
-  if scopes.is_empty() || module.kernels.is_empty() {
-    return;
-  }
-  let n = module.kernels.len();
-  for sc in scopes {
-    // Attach to the last kernel whose start line is <= sc.start_line.
-    let mut owner: Option<usize> = None;
-    for k_idx in 0..n {
-      if module.kernels[k_idx].line <= sc.start_line {
-        owner = Some(k_idx);
-      }
-    }
-    if let Some(k_idx) = owner {
-      module.kernels[k_idx].helper_scopes.push(sc);
-    }
+  for (ki, sc) in scopes {
+    module.kernels[ki].helper_scopes.push(sc);
   }
 }
 
@@ -271,6 +319,7 @@ impl<'a, 't> Parser<'a, 't> {
     let mut global_shared_bytes = 0u64;
     let mut global_shared_decls: Vec<SharedDecl<'a>> = Vec::new();
     let mut global_total_shared_decls = 0usize;
+    let mut has_extern_shared = false;
     let mut kernels = Vec::new();
     let mut saw_extern = false;
 
@@ -335,6 +384,9 @@ impl<'a, 't> Parser<'a, 't> {
           let decl_line = tok.line;
           let is_extern = saw_extern;
           saw_extern = false;
+          if is_extern {
+            has_extern_shared = true;
+          }
           for (name, bytes, is_sized_array) in self.parse_mem_decl() {
             global_total_shared_decls += 1;
             global_shared_bytes = global_shared_bytes.saturating_add(bytes);
@@ -377,7 +429,7 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
     let arch = parsed_arch.unwrap_or_default();
-    Ok(PtxModule { version, target, arch, address_size, global_shared_bytes, kernels })
+    Ok(PtxModule { version, target, arch, address_size, global_shared_bytes, has_extern_shared, kernels })
   }
 
   fn parse_kernel(&mut self, is_entry: bool) -> Result<Option<KernelIr<'a>>, ParseError> {

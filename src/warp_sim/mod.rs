@@ -110,9 +110,47 @@ pub struct WarpAnalysis {
   pub accesses: Vec<SmemAccessInfo>,
 }
 
-/// Compute exact NVIDIA SMEM bank-conflict wavefront count for `ld.shared`/`st.shared`
+/// Return the representative warp IDs to probe for a CTA of `cta_threads` threads
+/// (covers warp-0 producer, warp-4 / warp-1 consumer, and warp-8 3rd-warpgroup epilogue).
+pub(crate) fn probe_warps(cta_threads: u32) -> ([u32; 3], usize) {
+  let mut probes = [0u32; 3];
+  let mut n = 1usize;
+  if cta_threads >= 160 {
+    probes[n] = 4;
+    n += 1;
+    if cta_threads >= 384 {
+      probes[n] = 8;
+      n += 1;
+    }
+  } else if cta_threads >= 64 {
+    probes[n] = 1;
+    n += 1;
+  }
+  (probes, n)
+}
+
+/// Matrix SMEM row geometry for `ldmatrix`/`stmatrix`: `(row_bytes, align, active_lane_mask, groups_8lane)`.
+pub(crate) fn matrix_smem_geometry(inst: &crate::ir::Instruction<'_>) -> (u32, u64, u32, usize) {
+  let x_mult: usize = if inst.has_exact_mod("x4") {
+    4
+  } else if inst.has_exact_mod("x2") {
+    2
+  } else {
+    1
+  };
+  let is_8b_row = inst.has_exact_mod("m16n8") || inst.has_exact_mod("b4x16_p64");
+  let row_bytes = if is_8b_row { 8u32 } else { 16u32 };
+  let align = u64::from(row_bytes);
+  let lanes_per_x = if inst.has_exact_mod("m16n16") || inst.has_exact_mod("m16n8") { 16usize } else { 8usize };
+  let total_lanes = (x_mult * lanes_per_x).min(32);
+  let mat_mask = if total_lanes >= 32 { 0xFFFF_FFFFu32 } else { (1u32 << total_lanes) - 1 };
+  let groups = total_lanes.div_ceil(8).min(4);
+  (row_bytes, align, mat_mask, groups)
+}
+
+/// Compute exact NVIDIA SMEM bank-conflict wavefront count for `ld.shared`/`st.shared`/`ldmatrix`/`stmatrix`
 /// (32 banks, 4-byte bank width, broadcast coalescing for identical 4B word addresses,
-/// 32-lane phase for <=4B, 16-lane phases for 8B, 8-lane phases for 16B).
+/// 32-lane phase for <=4B, 16-lane phases for 8B, 8-lane phases for 16B, 4-lane phases for 32B).
 #[inline]
 pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32) -> u32 {
   if active_mask == 0 || bytes == 0 {
@@ -121,7 +159,8 @@ pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32)
   let phase_lanes: usize = match bytes {
     1..=4 => 32,
     5..=8 => 16,
-    _ => 8,
+    9..=16 => 8,
+    _ => 4,
   };
   let mut worst = 1u32;
   let mut seen_words = [[0u64; 32]; 32];
@@ -162,53 +201,6 @@ pub fn compute_smem_bank_ways(offsets: &[u64; 32], active_mask: u32, bytes: u32)
       }
     }
     phase_start += phase_lanes;
-  }
-  worst
-}
-
-/// Compute exact bank-conflict wavefront count for `ldmatrix` / `stmatrix` (`.m8n8.x{1,2,4}.b16`).
-/// Each active lane in an 8-lane matrix group addresses a 16-byte (4-word) row.
-#[inline]
-pub fn compute_matrix_bank_ways(offsets: &[u64; 32], active_mask: u32, num_matrices: usize) -> u32 {
-  if active_mask == 0 {
-    return 1;
-  }
-  let mut worst = 1u32;
-  let mut seen_words = [[0u64; 8]; 32];
-  for m in 0..num_matrices.min(4) {
-    let base_lane = m * 8;
-    let mut bank_counts = [0u8; 32];
-    for (row, &addr) in offsets[base_lane..base_lane + 8].iter().enumerate() {
-      if (active_mask & (1u32 << (base_lane + row))) == 0 {
-        continue;
-      }
-      let w0 = addr >> 2;
-      for dw in 0..4u64 {
-        let w = w0 + dw;
-        let bank = (w & 31) as usize;
-        let cnt = bank_counts[bank] as usize;
-        let mut dup = false;
-        let lim = cnt.min(8);
-        let mut k = 0;
-        while k < lim {
-          if seen_words[bank][k] == w {
-            dup = true;
-            break;
-          }
-          k += 1;
-        }
-        if !dup {
-          if cnt < 8 {
-            seen_words[bank][cnt] = w;
-          }
-          let new_cnt = cnt + 1;
-          bank_counts[bank] = new_cnt.min(255) as u8;
-          if new_cnt as u32 > worst {
-            worst = new_cnt as u32;
-          }
-        }
-      }
-    }
   }
   worst
 }
@@ -299,22 +291,28 @@ pub(crate) struct WarpSim<'a> {
 }
 
 /// Propagate `sim.state` along forward RPO edges from block `bid`, pruning statically dead
-/// warp-specialized branch targets when the branch predicate is known uniform across all 32 lanes.
+/// warp-specialized branch targets (and uniform early `@%p ret/exit/trap`) when known across all 32 lanes.
+/// Returns the list of live forward successor block IDs.
 pub(crate) fn propagate_to_succs<'a>(
   kernel: &'a KernelIr<'a>,
   rpo_pos: &[usize],
   bid: usize,
   sim: &mut WarpSim<'a>,
   block_in: &mut [Option<WarpState>],
-) {
+) -> Vec<usize> {
   let b = &kernel.blocks[bid];
   if b.succs.is_empty() {
-    return;
+    return Vec::new();
   }
   let mut taken_only: Option<&str> = None;
   let mut skip_target: Option<&str> = None;
   if let Some(last_idx) = b.inst_range.end.checked_sub(1).filter(|&i| i >= b.inst_range.start) {
     let last = &kernel.instructions[last_idx];
+    if matches!(last.opcode, "ret" | "exit" | "trap")
+      && sim.active_mask_for(last, kernel.inst_scopes[last_idx]) == 0xFFFF_FFFFu32
+    {
+      return Vec::new();
+    }
     if last.opcode == "bra" {
       if let (Some(p), Some(Operand::Ident(target))) = (&last.predicate, last.operands.first()) {
         if let Some(pid) = sim.lookup(p.reg, kernel.inst_scopes[last_idx]) {
@@ -332,8 +330,7 @@ pub(crate) fn propagate_to_succs<'a>(
   }
 
   let cur_pos = rpo_pos[bid];
-  let mut live_succs = [0usize; 8];
-  let mut n_live = 0usize;
+  let mut live_succs: Vec<usize> = Vec::new();
   let forward_taken_exists = taken_only
     .is_some_and(|tgt| b.succs.iter().any(|&x| rpo_pos[x] > cur_pos && kernel.blocks[x].label == Some(tgt)));
   for &s in &b.succs {
@@ -354,16 +351,10 @@ pub(crate) fn propagate_to_succs<'a>(
         }
       }
     }
-    if n_live < live_succs.len() {
-      live_succs[n_live] = s;
-      n_live += 1;
-    } else if let Some(existing) = &mut block_in[s] {
-      existing.merge_from(&sim.state, &sim.lane_pool);
-    } else {
-      block_in[s] = Some(sim.state.clone());
-    }
+    live_succs.push(s);
   }
-  for (i, &s) in live_succs[..n_live].iter().enumerate() {
+  let n_live = live_succs.len();
+  for (i, &s) in live_succs.iter().enumerate() {
     if let Some(existing) = &mut block_in[s] {
       existing.merge_from(&sim.state, &sim.lane_pool);
     } else if i + 1 == n_live {
@@ -372,6 +363,7 @@ pub(crate) fn propagate_to_succs<'a>(
       block_in[s] = Some(sim.state.clone());
     }
   }
+  live_succs
 }
 
 pub(crate) fn build_rpo_pos(kernel: &KernelIr<'_>) -> Vec<usize> {
@@ -416,23 +408,18 @@ pub fn analyze_warp_smem(kernel: &KernelIr<'_>, warp_id: u32) -> WarpAnalysis {
         matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Shared;
       let is_matrix = matches!(inst.opcode, "ldmatrix" | "stmatrix");
       if is_smem_ld_st || is_matrix {
+        let mask = sim.active_mask_for(inst, sc);
+        if mask == 0 {
+          continue;
+        }
         let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem { .. }));
         if let Some(mem_op) = mem_op {
           if let Some((_, addrs)) = sim.eval_mem_addr(mem_op, sc) {
-            let mask = sim.active_mask_for(inst, sc);
             let (bytes, align, bank_ways, active_mask) = if is_matrix {
-              let num_m = if inst.has_exact_mod("x4") {
-                4
-              } else if inst.has_exact_mod("x2") {
-                2
-              } else {
-                1
-              };
-              let groups = (num_m * if inst.has_exact_mod("m16n16") { 2 } else { 1 }).min(4);
-              let mat_mask = if groups == 4 { 0xFFFF_FFFFu32 } else { (1u32 << (groups * 8)) - 1 };
+              let (row_bytes, align, mat_mask, _) = matrix_smem_geometry(inst);
               let eff = mask & mat_mask;
-              let ways = compute_matrix_bank_ways(&addrs.0, eff, groups);
-              (16u32, 16u64, ways, eff)
+              let ways = compute_smem_bank_ways(&addrs.0, eff, row_bytes);
+              (row_bytes, align, ways, eff)
             } else {
               let bytes = inst.transfer_bits().div_ceil(8);
               let align = u64::from(bytes.min(16));

@@ -50,6 +50,16 @@ ptxas info    : Used 40 registers, used 0 barriers, 0 bytes smem, 384 bytes cmem
   // sm_120a: 128T @ 216r + 39296B SMEM runs 2 CTAs/SM (16% occ) vs 256T runs 1 CTA/SM (16% occ).
   assert_eq!(estimate_occupancy(arch, 216, 128, 39296), (2, 16));
   assert_eq!(estimate_occupancy(arch, 216, 256, 39296), (1, 16));
+  // Out-of-spec threads > 1024 or regs > 256 -> (0, 0); barriers cap active CTAs; multi-bank cmem summed.
+  assert_eq!(estimate_occupancy(arch, 32, 2048, 0), (0, 0));
+  assert_eq!(estimate_occupancy(arch, 257, 128, 0), (0, 0));
+  let bar_stderr = "\
+ptxas info    : Compiling entry function 'bar_k' for 'sm_120a'\n\
+ptxas info    : Used 32 registers, used 16 barriers, 0 bytes smem, 384 bytes cmem[0], 64 bytes cmem[2]\n";
+  let bar_stats = parse_ptxas_stderr(bar_stderr, arch, &[("bar_k".into(), 128)]);
+  assert_eq!(bar_stats[0].barriers, 16);
+  assert_eq!(bar_stats[0].cmem_bytes, 448);
+  assert_eq!(bar_stats[0].active_ctas_per_sm, 1);
 }
 
 #[test]
@@ -233,7 +243,8 @@ fn multi_file_parallel_cli_runs_and_reports_pass_and_reject() {
 
 #[test]
 fn live_ptxas_flag_detects_real_spills_when_ptxas_installed() {
-  let has_ptxas = Path::new("/usr/local/cuda/bin/ptxas").exists()
+  let has_ptxas = std::env::var_os("PTXAS").is_some_and(|p| Path::new(&p).is_file())
+    || Path::new("/usr/local/cuda/bin/ptxas").exists()
     || Command::new("ptxas").arg("--version").output().is_ok_and(|o| o.status.success());
   if !has_ptxas {
     return;

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use ptx_vet::ir::Arch;
+use ptx_vet::ir::{Arch, KernelIr};
 use ptx_vet::liveness_report::{analyze_reg_pressure, RegPressureReport};
 use ptx_vet::parser::parse_ptx;
 use ptx_vet::reg_alloc::allocate_registers;
@@ -23,7 +23,7 @@ fn print_usage() {
     "ptx-vet - fast, opinionated PTX performance & correctness verifier for Mosaic GPU (Pallas) kernels\n\n\
      USAGE:\n  \
        ptx-vet [OPTIONS] <file.ptx ... | ->\n  \
-       ptx-vet --diff-layout <edited.ptx> [--warp <id>] <orig.ptx>\n\n\
+       ptx-vet --diff-layout <edited.ptx | -> [--warp <id>] <orig.ptx | ->\n\n\
      OPTIONS:\n  \
        --arch <target>           Override SM arch or alias (e.g. a100, sm_80, ada, h100, sm_90a, b200, sm_100a, b300, rtx50, sm_120a, rubin, sm_130a)\n  \
        --profile <name>          Rule profile: default (core+ml), scientific (core only), memory (mem/pipe/reg), strict (all)\n  \
@@ -38,15 +38,78 @@ fn print_usage() {
        --stage-report            Print static SMEM cp.async/barrier stage-liveness timeline and ring race checks\n  \
        --warp-report             Print 32-lane SMEM bank-conflict and alignment simulation summary and exit\n  \
        --diff-layout <file.ptx>  Compare 32-lane MMA input & SMEM store layouts of <orig.ptx> against <file.ptx>\n  \
-       --warp <id>               Warp ID to simulate for --warp-report and --diff-layout (default: 0)\n  \
+       --warp <id>               Warp ID to simulate for --warp-report, --tc-report, and --diff-layout (default: 0)\n  \
        -j, --jobs <N>            Worker threads when vetting multiple files (default: CPU count)\n  \
        --check-funcs             Also check non-.entry device .func bodies\n  \
        --deny-warnings           Exit non-zero on warnings as well as rejections\n  \
-       --json                    Emit machine-readable JSON report (also works with --list-rules, --warp-report, --diff-layout)\n  \
+       --json                    Emit machine-readable JSON (works with vet, --list-rules, --reg-report, --alloc-regs, --tc-report, --stage-report, --warp-report, --diff-layout)\n  \
        --no-color                Disable ANSI colors\n  \
        --list-rules              Print all available rules (including loaded --rules) and exit\n  \
        -h, --help                Show this help"
   );
+}
+
+#[derive(PartialEq, Eq)]
+enum Mode {
+  Vet,
+  ListRules,
+  RegReport,
+  AllocRegs,
+  TcReport,
+  StageReport,
+  WarpReport,
+  DiffLayout(String),
+}
+
+enum CliRuleOp {
+  Allow(String),
+  Enable(String),
+  Only(String),
+}
+
+struct Cli {
+  mode: Mode,
+  opts: VetOptions,
+  input_paths: Vec<String>,
+  json_out: bool,
+  deny_warnings: bool,
+  warp_id: u32,
+  jobs: usize,
+  no_color: bool,
+}
+
+trait KernelReport: Send {
+  fn to_json(&self) -> String;
+  fn format_pretty(&self) -> String;
+}
+
+impl KernelReport for RegPressureReport {
+  fn to_json(&self) -> String { RegPressureReport::to_json(self) }
+  fn format_pretty(&self) -> String { RegPressureReport::format_pretty(self) }
+}
+impl KernelReport for TcLayoutReport {
+  fn to_json(&self) -> String { TcLayoutReport::to_json(self) }
+  fn format_pretty(&self) -> String { TcLayoutReport::format_pretty(self) }
+}
+impl KernelReport for StageTimelineReport {
+  fn to_json(&self) -> String { StageTimelineReport::to_json(self) }
+  fn format_pretty(&self) -> String { StageTimelineReport::format_pretty(self) }
+}
+impl KernelReport for WarpAnalysis {
+  fn to_json(&self) -> String { WarpAnalysis::to_json(self) }
+  fn format_pretty(&self) -> String { WarpAnalysis::format_pretty(self) }
+}
+
+fn json_array<T>(items: &[T], fmt: impl Fn(&T) -> String) -> String {
+  let mut s = String::from("[");
+  for (i, item) in items.iter().enumerate() {
+    if i > 0 {
+      s.push(',');
+    }
+    s.push_str(&fmt(item));
+  }
+  s.push(']');
+  s
 }
 
 fn split_flag_value(args: &[String], i: usize) -> Option<(&str, Option<&str>)> {
@@ -55,16 +118,15 @@ fn split_flag_value(args: &[String], i: usize) -> Option<(&str, Option<&str>)> {
     if let Some((flag, val)) = arg.split_once('=') {
       return Some((flag, Some(val)));
     }
+  } else if let Some(rest) = arg.strip_prefix("-j") {
+    if !rest.is_empty() {
+      return Some(("-j", Some(rest.strip_prefix('=').unwrap_or(rest))));
+    }
   }
   Some((arg, None))
 }
 
-fn take_value<'a>(
-  args: &'a [String],
-  i: &mut usize,
-  inline: Option<&'a str>,
-  flag: &str,
-) -> Result<&'a str, ExitCode> {
+fn take_value<'a>(args: &'a [String], i: &mut usize, inline: Option<&'a str>, flag: &str) -> Result<&'a str, ExitCode> {
   if let Some(v) = inline {
     return Ok(v);
   }
@@ -75,10 +137,21 @@ fn take_value<'a>(
   })
 }
 
-enum CliRuleOp {
-  Allow(String),
-  Enable(String),
-  Only(String),
+fn reject_val(flag: &str, v: Option<&str>) -> Result<(), ExitCode> {
+  if let Some(val) = v {
+    eprintln!("error: flag '{flag}' does not take a value (got '={val}')");
+    return Err(ExitCode::from(2));
+  }
+  Ok(())
+}
+
+fn parse_id_list(flag: &str, val: &str) -> Result<Vec<String>, ExitCode> {
+  let raw: Vec<&str> = val.split(',').map(str::trim).collect();
+  if raw.is_empty() || raw.iter().any(|s| s.is_empty()) {
+    eprintln!("error: {flag} requires non-empty comma-separated rule IDs");
+    return Err(ExitCode::from(2));
+  }
+  Ok(raw.into_iter().map(ToString::to_string).collect())
 }
 
 fn parallel_map<T, R, F>(items: &[T], jobs: usize, f: F) -> Vec<R>
@@ -101,8 +174,7 @@ where
         if idx >= n {
           break;
         }
-        let res = f(&items[idx]);
-        *results[idx].lock().unwrap() = Some(res);
+        *results[idx].lock().unwrap() = Some(f(&items[idx]));
       });
     }
   });
@@ -120,19 +192,12 @@ fn read_single_input(path: Option<&str>) -> Result<String, String> {
   }
 }
 
-fn main() -> ExitCode {
-  let args: Vec<String> = env::args().skip(1).collect();
+fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
   let mut opts = VetOptions::default();
   let mut input_paths: Vec<String> = Vec::new();
   let mut json_out = false;
   let mut deny_warnings = false;
-  let mut list_rules = false;
-  let mut reg_report = false;
-  let mut alloc_regs = false;
-  let mut tc_report = false;
-  let mut stage_report = false;
-  let mut warp_report = false;
-  let mut diff_layout_path: Option<String> = None;
+  let mut mode: Option<Mode> = None;
   let mut warp_id: u32 = 0;
   let mut jobs: usize = std::thread::available_parallelism().map_or(1, usize::from);
   let mut no_color = !io::stdout().is_terminal() || env::var_os("NO_COLOR").is_some();
@@ -140,7 +205,17 @@ fn main() -> ExitCode {
   let mut cli_profile: Option<Profile> = None;
   let mut cli_rule_ops: Vec<CliRuleOp> = Vec::new();
   let mut saw_cli_only = false;
+  let mut saw_cli_enable = false;
   let mut end_of_opts = false;
+
+  let set_mode = |slot: &mut Option<Mode>, next: Mode| -> Result<(), ExitCode> {
+    if slot.is_some() {
+      eprintln!("error: --list-rules, --diff-layout, --warp-report, --reg-report, --alloc-regs, --tc-report, and --stage-report are mutually exclusive");
+      return Err(ExitCode::from(2));
+    }
+    *slot = Some(next);
+    Ok(())
+  };
 
   let mut i = 0;
   while i < args.len() {
@@ -149,219 +224,132 @@ fn main() -> ExitCode {
       i += 1;
       continue;
     }
-    let Some((flag, inline_val)) = split_flag_value(&args, i) else {
+    let Some((flag, inline_val)) = split_flag_value(args, i) else {
       break;
-    };
-    let reject_val = |flag: &str, v: Option<&str>| -> Result<(), ExitCode> {
-      if let Some(val) = v {
-        eprintln!("error: flag '{flag}' does not take a value (got '={val}')");
-        return Err(ExitCode::from(2));
-      }
-      Ok(())
-    };
-    let parse_id_list = |flag: &str, val: &str| -> Result<Vec<String>, ExitCode> {
-      let raw: Vec<&str> = val.split(',').map(str::trim).collect();
-      if raw.is_empty() || raw.iter().any(|s| s.is_empty()) {
-        eprintln!("error: {flag} requires non-empty comma-separated rule IDs");
-        return Err(ExitCode::from(2));
-      }
-      Ok(raw.into_iter().map(ToString::to_string).collect())
     };
     match flag {
       "--" => end_of_opts = true,
       "-h" | "--help" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
+        reject_val(flag, inline_val)?;
         print_usage();
-        return ExitCode::SUCCESS;
+        return Ok(None);
       }
       "--list-rules" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
-        list_rules = true;
+        reject_val(flag, inline_val)?;
+        set_mode(&mut mode, Mode::ListRules)?;
       }
       "--json" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
+        reject_val(flag, inline_val)?;
         json_out = true;
       }
       "--deny-warnings" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
+        reject_val(flag, inline_val)?;
         deny_warnings = true;
       }
       "--no-color" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
+        reject_val(flag, inline_val)?;
         no_color = true;
       }
       "--check-funcs" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
+        reject_val(flag, inline_val)?;
         opts.check_device_funcs = true;
       }
       "--ptxas" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
+        reject_val(flag, inline_val)?;
         opts.run_ptxas = true;
       }
       "--reg-report" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
-        reg_report = true;
+        reject_val(flag, inline_val)?;
+        set_mode(&mut mode, Mode::RegReport)?;
       }
       "--alloc-regs" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
-        alloc_regs = true;
+        reject_val(flag, inline_val)?;
+        set_mode(&mut mode, Mode::AllocRegs)?;
       }
       "--tc-report" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
-        tc_report = true;
+        reject_val(flag, inline_val)?;
+        set_mode(&mut mode, Mode::TcReport)?;
       }
       "--stage-report" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
-        stage_report = true;
+        reject_val(flag, inline_val)?;
+        set_mode(&mut mode, Mode::StageReport)?;
       }
       "--warp-report" => {
-        if let Err(code) = reject_val(flag, inline_val) {
-          return code;
-        }
-        warp_report = true;
+        reject_val(flag, inline_val)?;
+        set_mode(&mut mode, Mode::WarpReport)?;
       }
       "--diff-layout" => {
-        let path = match take_value(&args, &mut i, inline_val, "--diff-layout") {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
-        diff_layout_path = Some(path.to_string());
+        let path = take_value(args, &mut i, inline_val, "--diff-layout")?;
+        set_mode(&mut mode, Mode::DiffLayout(path.to_string()))?;
       }
       "--warp" => {
-        let val = match take_value(&args, &mut i, inline_val, "--warp") {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
-        match val.parse::<u32>() {
-          Ok(w) => warp_id = w,
-          Err(_) => {
-            eprintln!("error: invalid --warp value '{val}' (expected non-negative integer)");
-            return ExitCode::from(2);
-          }
-        }
+        let val = take_value(args, &mut i, inline_val, "--warp")?;
+        warp_id = val.parse::<u32>().map_err(|_| {
+          eprintln!("error: invalid --warp value '{val}' (expected non-negative integer)");
+          ExitCode::from(2)
+        })?;
       }
       "-j" | "--jobs" => {
-        let val = match take_value(&args, &mut i, inline_val, flag) {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
-        match val.parse::<usize>().ok().filter(|&n| n >= 1) {
-          Some(n) => jobs = n,
-          None => {
-            eprintln!("error: invalid {flag} value '{val}' (expected integer >= 1)");
-            return ExitCode::from(2);
-          }
-        }
+        let val = take_value(args, &mut i, inline_val, flag)?;
+        jobs = val.parse::<usize>().ok().filter(|&n| n >= 1).ok_or_else(|| {
+          eprintln!("error: invalid {flag} value '{val}' (expected integer >= 1)");
+          ExitCode::from(2)
+        })?;
       }
       "--arch" => {
-        let val = match take_value(&args, &mut i, inline_val, "--arch") {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
-        match Arch::parse(val) {
-          Some(a) => opts.arch_override = Some(a),
-          None => {
-            eprintln!("error: invalid --arch value '{val}' (expected e.g. sm_80, sm_90a, sm_100a, sm_120a, sm_130a, a100, h100, b200, rubin)");
-            return ExitCode::from(2);
-          }
-        }
+        let val = take_value(args, &mut i, inline_val, "--arch")?;
+        opts.arch_override = Some(Arch::parse(val).ok_or_else(|| {
+          eprintln!("error: invalid --arch value '{val}' (expected e.g. sm_80, sm_90a, sm_100a, sm_120a, sm_130a, a100, h100, b200, rubin)");
+          ExitCode::from(2)
+        })?);
       }
       "--profile" => {
-        let val = match take_value(&args, &mut i, inline_val, "--profile") {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
-        match Profile::parse(val) {
-          Some(p) => cli_profile = Some(p),
-          None => {
-            eprintln!("error: invalid --profile '{val}' (expected default, scientific, memory, or strict)");
-            return ExitCode::from(2);
-          }
-        }
+        let val = take_value(args, &mut i, inline_val, "--profile")?;
+        cli_profile = Some(Profile::parse(val).ok_or_else(|| {
+          eprintln!("error: invalid --profile '{val}' (expected default, scientific, memory, or strict)");
+          ExitCode::from(2)
+        })?);
       }
       "--rules" => {
-        let path = match take_value(&args, &mut i, inline_val, "--rules") {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
-        let text = match fs::read_to_string(path) {
-          Ok(t) => t,
-          Err(e) => {
-            eprintln!("error reading rules file '{path}': {e}");
-            return ExitCode::from(2);
-          }
-        };
-        match parse_rule_file(&text) {
-          Ok(loaded) => opts.apply_rule_file(loaded),
-          Err(e) => {
-            eprintln!("error in rules file '{path}': {e}");
-            return ExitCode::from(2);
-          }
-        }
+        let path = take_value(args, &mut i, inline_val, "--rules")?;
+        let text = fs::read_to_string(path).map_err(|e| {
+          eprintln!("error reading rules file '{path}': {e}");
+          ExitCode::from(2)
+        })?;
+        let loaded = parse_rule_file(&text).map_err(|e| {
+          eprintln!("error in rules file '{path}': {e}");
+          ExitCode::from(2)
+        })?;
+        opts.apply_rule_file(loaded);
       }
       "--allow" => {
-        let val = match take_value(&args, &mut i, inline_val, "--allow") {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
-        match parse_id_list("--allow", val) {
-          Ok(ids) => cli_rule_ops.extend(ids.into_iter().map(CliRuleOp::Allow)),
-          Err(code) => return code,
-        }
+        let val = take_value(args, &mut i, inline_val, "--allow")?;
+        cli_rule_ops.extend(parse_id_list("--allow", val)?.into_iter().map(CliRuleOp::Allow));
       }
       "--enable" => {
-        let val = match take_value(&args, &mut i, inline_val, "--enable") {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
-        match parse_id_list("--enable", val) {
-          Ok(ids) => cli_rule_ops.extend(ids.into_iter().map(CliRuleOp::Enable)),
-          Err(code) => return code,
-        }
+        let val = take_value(args, &mut i, inline_val, "--enable")?;
+        saw_cli_enable = true;
+        cli_rule_ops.extend(parse_id_list("--enable", val)?.into_iter().map(CliRuleOp::Enable));
       }
       "--only" => {
-        let val = match take_value(&args, &mut i, inline_val, "--only") {
-          Ok(v) => v,
-          Err(code) => return code,
-        };
+        let val = take_value(args, &mut i, inline_val, "--only")?;
         saw_cli_only = true;
-        match parse_id_list("--only", val) {
-          Ok(ids) => cli_rule_ops.extend(ids.into_iter().map(CliRuleOp::Only)),
-          Err(code) => return code,
-        }
+        cli_rule_ops.extend(parse_id_list("--only", val)?.into_iter().map(CliRuleOp::Only));
       }
       other if other.starts_with('-') && other != "-" => {
         eprintln!("error: unknown option '{other}'");
         print_usage();
-        return ExitCode::from(2);
+        return Err(ExitCode::from(2));
       }
       path => input_paths.push(path.to_string()),
     }
     i += 1;
   }
 
+  if saw_cli_only && saw_cli_enable {
+    eprintln!("error: cannot combine --only with --enable (pass all desired rule IDs to --only)");
+    return Err(ExitCode::from(2));
+  }
   if let Some(p) = cli_profile {
     opts.profile = p;
   }
@@ -384,545 +372,123 @@ fn main() -> ExitCode {
   }
   if saw_cli_only && opts.only_rules.is_empty() {
     eprintln!("error: --only rule set is empty after applying --allow (0 rules would run)");
-    return ExitCode::from(2);
+    return Err(ExitCode::from(2));
   }
-
   if let Err(msg) = opts.validate_custom_rules() {
     eprintln!("error: {msg}");
-    return ExitCode::from(2);
+    return Err(ExitCode::from(2));
   }
 
-  let mut metas = all_rule_metadata(&opts.custom_rules);
-  for m in &mut metas {
-    if let Some(&sev) = opts.severity_overrides.get(&m.id) {
-      m.severity = sev;
-    }
-  }
-  let valid_rules: BTreeSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
-  if let Some(unknown) = opts
-    .allow_rules
-    .iter()
-    .chain(opts.enable_rules.iter())
-    .chain(opts.only_rules.iter())
-    .chain(opts.severity_overrides.keys())
-    .find(|id| !valid_rules.contains(id.as_str()))
-  {
-    eprintln!("error: unknown rule ID '{unknown}' (run --list-rules to see valid rule IDs)");
-    return ExitCode::from(2);
+  let mode = mode.unwrap_or(Mode::Vet);
+  if mode != Mode::Vet && (opts.run_ptxas || deny_warnings) {
+    eprintln!("error: --ptxas and --deny-warnings are only valid in default vetting mode");
+    return Err(ExitCode::from(2));
   }
 
-  if list_rules {
-    if json_out {
-      let mut s = String::from("[");
-      for (idx, m) in metas.iter().enumerate() {
-        if idx > 0 {
-          s.push(',');
-        }
-        s.push_str(&format!(
-          "{{\"id\":{},\"severity\":{},\"tier\":{},\"min_sm\":{},\"summary\":{}}}",
-          json_escape(&m.id),
-          json_escape(m.severity.as_str()),
-          json_escape(m.tier.as_str()),
-          m.min_sm,
-          json_escape(&m.summary)
-        ));
-      }
-      s.push(']');
-      println!("{s}");
-    } else {
-      for m in &metas {
-        let sev = match m.severity {
-          Severity::Reject => "reject",
-          Severity::Warn => "warn  ",
-        };
-        let sm = if m.min_sm > 0 { format!("sm>={:<3}", m.min_sm) } else { "any-sm ".into() };
-        println!("{:<28} [{sev}] [{:<6}] [{sm}]  {}", m.id, m.tier.as_str(), m.summary);
-      }
-    }
-    return ExitCode::SUCCESS;
-  }
+  Ok(Some(Cli { mode, opts, input_paths, json_out, deny_warnings, warp_id, jobs, no_color }))
+}
 
-  if input_paths.is_empty() && io::stdin().is_terminal() {
-    print_usage();
-    return ExitCode::from(2);
-  }
-
-  let report_modes = usize::from(diff_layout_path.is_some())
-    + usize::from(warp_report)
-    + usize::from(reg_report)
-    + usize::from(alloc_regs)
-    + usize::from(tc_report)
-    + usize::from(stage_report);
-  if report_modes > 1 {
-    eprintln!("error: --diff-layout, --warp-report, --reg-report, --alloc-regs, --tc-report, and --stage-report are mutually exclusive");
-    return ExitCode::from(2);
-  }
-
-  if input_paths.len() > 1 && input_paths.iter().any(|p| p == "-") {
-    eprintln!("error: cannot combine stdin '-' with multiple input files");
-    return ExitCode::from(2);
-  }
-
-  if stage_report {
-    if input_paths.len() <= 1 {
-      let src = match read_single_input(input_paths.first().map(String::as_str)) {
-        Ok(s) => s,
-        Err(msg) => {
-          eprintln!("{msg}");
-          return ExitCode::from(2);
-        }
-      };
-      let module = match parse_ptx(&src) {
-        Ok(m) => m,
-        Err(e) => {
-          eprintln!("error: {e}");
-          return ExitCode::from(2);
-        }
-      };
-      if module.kernels.is_empty() && module.version.is_none() {
-        eprintln!("error: input contains no PTX directives or kernels");
-        return ExitCode::from(2);
-      }
-      let reports: Vec<StageTimelineReport> = module
-        .kernels
-        .iter()
-        .filter(|k| k.is_entry || opts.check_device_funcs)
-        .map(analyze_stage_timeline)
-        .collect();
-      if json_out {
-        let mut s = String::from("[");
-        for (idx, r) in reports.iter().enumerate() {
-          if idx > 0 {
-            s.push(',');
-          }
-          s.push_str(&r.to_json());
-        }
-        s.push(']');
-        println!("{s}");
-      } else {
-        for r in &reports {
-          print!("{}", r.format_pretty());
-        }
-      }
-      return ExitCode::SUCCESS;
+fn run_kernel_report<R, F>(cli: &Cli, analyze: F) -> ExitCode
+where
+  R: KernelReport,
+  F: Fn(&KernelIr<'_>, Arch) -> R + Sync,
+{
+  let analyze_src = |src: &str, prefix: &str| -> Result<(Vec<R>, usize), String> {
+    let module = parse_ptx(src).map_err(|e| format!("{prefix}{e}"))?;
+    if module.kernels.is_empty() && module.version.is_none() {
+      return Err(format!("{prefix}input contains no PTX directives or kernels"));
     }
+    let arch = cli.opts.arch_override.unwrap_or(module.arch);
+    let reps: Vec<R> = module
+      .kernels
+      .iter()
+      .filter(|k| k.is_entry || cli.opts.check_device_funcs)
+      .map(|k| analyze(k, arch))
+      .collect();
+    let skipped = module.kernels.len().saturating_sub(reps.len());
+    Ok((reps, skipped))
+  };
 
-    let results: Vec<Result<(String, Vec<StageTimelineReport>), String>> =
-      parallel_map(&input_paths, jobs, |path| {
-        let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-        let module = parse_ptx(&src).map_err(|e| format!("error in '{path}': {e}"))?;
-        if module.kernels.is_empty() && module.version.is_none() {
-          return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
-        }
-        let reps = module
-          .kernels
-          .iter()
-          .filter(|k| k.is_entry || opts.check_device_funcs)
-          .map(analyze_stage_timeline)
-          .collect();
-        Ok((path.clone(), reps))
-      });
-    let mut all_ok = Vec::with_capacity(results.len());
-    for res in results {
-      match res {
-        Ok(pair) => all_ok.push(pair),
-        Err(msg) => {
-          eprintln!("{msg}");
-          return ExitCode::from(2);
-        }
-      }
-    }
-    if json_out {
-      let mut s = String::from("[");
-      for (idx, (path, reps)) in all_ok.iter().enumerate() {
-        if idx > 0 {
-          s.push(',');
-        }
-        s.push_str(&format!("{{\"file\":{},\"kernels\":[", json_escape(path)));
-        for (kidx, r) in reps.iter().enumerate() {
-          if kidx > 0 {
-            s.push(',');
-          }
-          s.push_str(&r.to_json());
-        }
-        s.push_str("]}");
-      }
-      s.push(']');
-      println!("{s}");
-    } else {
-      for (path, reps) in &all_ok {
-        println!("=== {path} ===");
-        for r in reps {
-          print!("{}", r.format_pretty());
-        }
-      }
-    }
-    return ExitCode::SUCCESS;
-  }
-
-  if tc_report {
-    if input_paths.len() <= 1 {
-      let src = match read_single_input(input_paths.first().map(String::as_str)) {
-        Ok(s) => s,
-        Err(msg) => {
-          eprintln!("{msg}");
-          return ExitCode::from(2);
-        }
-      };
-      let module = match parse_ptx(&src) {
-        Ok(m) => m,
-        Err(e) => {
-          eprintln!("error: {e}");
-          return ExitCode::from(2);
-        }
-      };
-      if module.kernels.is_empty() && module.version.is_none() {
-        eprintln!("error: input contains no PTX directives or kernels");
-        return ExitCode::from(2);
-      }
-      let reports: Vec<TcLayoutReport> = module
-        .kernels
-        .iter()
-        .filter(|k| k.is_entry || opts.check_device_funcs)
-        .map(|k| analyze_tc_fragments(k, warp_id))
-        .collect();
-      if json_out {
-        let mut s = String::from("[");
-        for (idx, r) in reports.iter().enumerate() {
-          if idx > 0 {
-            s.push(',');
-          }
-          s.push_str(&r.to_json());
-        }
-        s.push(']');
-        println!("{s}");
-      } else {
-        for r in &reports {
-          print!("{}", r.format_pretty());
-        }
-      }
-      return ExitCode::SUCCESS;
-    }
-
-    let results: Vec<Result<(String, Vec<TcLayoutReport>), String>> =
-      parallel_map(&input_paths, jobs, |path| {
-        let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-        let module = parse_ptx(&src).map_err(|e| format!("error in '{path}': {e}"))?;
-        if module.kernels.is_empty() && module.version.is_none() {
-          return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
-        }
-        let reps = module
-          .kernels
-          .iter()
-          .filter(|k| k.is_entry || opts.check_device_funcs)
-          .map(|k| analyze_tc_fragments(k, warp_id))
-          .collect();
-        Ok((path.clone(), reps))
-      });
-    let mut all_ok = Vec::with_capacity(results.len());
-    for res in results {
-      match res {
-        Ok(pair) => all_ok.push(pair),
-        Err(msg) => {
-          eprintln!("{msg}");
-          return ExitCode::from(2);
-        }
-      }
-    }
-    if json_out {
-      let mut s = String::from("[");
-      for (idx, (path, reps)) in all_ok.iter().enumerate() {
-        if idx > 0 {
-          s.push(',');
-        }
-        s.push_str(&format!("{{\"file\":{},\"kernels\":[", json_escape(path)));
-        for (kidx, r) in reps.iter().enumerate() {
-          if kidx > 0 {
-            s.push(',');
-          }
-          s.push_str(&r.to_json());
-        }
-        s.push_str("]}");
-      }
-      s.push(']');
-      println!("{s}");
-    } else {
-      for (path, reps) in &all_ok {
-        println!("=== {path} ===");
-        for r in reps {
-          print!("{}", r.format_pretty());
-        }
-      }
-    }
-    return ExitCode::SUCCESS;
-  }
-
-  if alloc_regs {
-    if input_paths.len() > 1 {
-      eprintln!("error: --alloc-regs expects a single input file or stdin '-'");
-      return ExitCode::from(2);
-    }
-    let src = match read_single_input(input_paths.first().map(String::as_str)) {
+  if cli.input_paths.len() <= 1 {
+    let src = match read_single_input(cli.input_paths.first().map(String::as_str)) {
       Ok(s) => s,
       Err(msg) => {
         eprintln!("{msg}");
         return ExitCode::from(2);
       }
     };
-    let res = match allocate_registers(&src) {
-      Ok(r) => r,
-      Err(e) => {
-        eprintln!("error: {e}");
+    let (reports, skipped) = match analyze_src(&src, "error: ") {
+      Ok(v) => v,
+      Err(msg) => {
+        eprintln!("{msg}");
         return ExitCode::from(2);
       }
     };
-    if json_out {
-      println!("{}", res.to_json());
+    if cli.json_out {
+      println!("{}", json_array(&reports, KernelReport::to_json));
     } else {
-      print!("{}", res.output_ptx);
-    }
-    return ExitCode::SUCCESS;
-  }
-
-  if reg_report {
-    if input_paths.len() <= 1 {
-      let src = match read_single_input(input_paths.first().map(String::as_str)) {
-        Ok(s) => s,
-        Err(msg) => {
-          eprintln!("{msg}");
-          return ExitCode::from(2);
-        }
-      };
-      let module = match parse_ptx(&src) {
-        Ok(m) => m,
-        Err(e) => {
-          eprintln!("error: {e}");
-          return ExitCode::from(2);
-        }
-      };
-      if module.kernels.is_empty() && module.version.is_none() {
-        eprintln!("error: input contains no PTX directives or kernels");
-        return ExitCode::from(2);
+      for r in &reports {
+        print!("{}", r.format_pretty());
       }
-      let arch = opts.arch_override.unwrap_or(module.arch);
-      let reports: Vec<RegPressureReport> = module
-        .kernels
-        .iter()
-        .filter(|k| k.is_entry || opts.check_device_funcs)
-        .map(|k| analyze_reg_pressure(k, arch))
-        .collect();
-      if json_out {
-        let mut s = String::from("[");
-        for (idx, r) in reports.iter().enumerate() {
-          if idx > 0 {
-            s.push(',');
-          }
-          s.push_str(&r.to_json());
-        }
-        s.push(']');
-        println!("{s}");
-      } else {
-        for r in &reports {
-          print!("{}", r.format_pretty());
-        }
-      }
-      return ExitCode::SUCCESS;
-    }
-
-    let results: Vec<Result<(String, Vec<RegPressureReport>), String>> =
-      parallel_map(&input_paths, jobs, |path| {
-        let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-        let module = parse_ptx(&src).map_err(|e| format!("error in '{path}': {e}"))?;
-        if module.kernels.is_empty() && module.version.is_none() {
-          return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
-        }
-        let arch = opts.arch_override.unwrap_or(module.arch);
-        let reps = module
-          .kernels
-          .iter()
-          .filter(|k| k.is_entry || opts.check_device_funcs)
-          .map(|k| analyze_reg_pressure(k, arch))
-          .collect();
-        Ok((path.clone(), reps))
-      });
-    let mut all_ok = Vec::with_capacity(results.len());
-    for res in results {
-      match res {
-        Ok(pair) => all_ok.push(pair),
-        Err(msg) => {
-          eprintln!("{msg}");
-          return ExitCode::from(2);
-        }
-      }
-    }
-    if json_out {
-      let mut s = String::from("[");
-      for (idx, (path, reps)) in all_ok.iter().enumerate() {
-        if idx > 0 {
-          s.push(',');
-        }
-        s.push_str(&format!("{{\"file\":{},\"kernels\":[", json_escape(path)));
-        for (kidx, r) in reps.iter().enumerate() {
-          if kidx > 0 {
-            s.push(',');
-          }
-          s.push_str(&r.to_json());
-        }
-        s.push_str("]}");
-      }
-      s.push(']');
-      println!("{s}");
-    } else {
-      for (path, reps) in &all_ok {
-        println!("=== {path} ===");
-        for r in reps {
-          print!("{}", r.format_pretty());
-        }
+      if reports.is_empty() && skipped > 0 {
+        println!("note: 0 .entry kernels analyzed ({skipped} .func body/bodies skipped; pass --check-funcs to inspect)");
       }
     }
     return ExitCode::SUCCESS;
   }
 
-  if let Some(edited_path) = diff_layout_path {
-    if input_paths.len() > 1 {
-      eprintln!("error: --diff-layout expects a single original input path");
-      return ExitCode::from(2);
+  let results = parallel_map(&cli.input_paths, cli.jobs, |path| -> Result<_, String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
+    let (reps, skipped) = analyze_src(&src, &format!("error in '{path}': "))?;
+    Ok((path.clone(), reps, skipped))
+  });
+  let mut all_ok = Vec::with_capacity(results.len());
+  let mut had_error = false;
+  for res in results {
+    match res {
+      Ok(v) => all_ok.push(v),
+      Err(msg) => {
+        eprintln!("{msg}");
+        had_error = true;
+      }
     }
-    let orig_src = match read_single_input(input_paths.first().map(String::as_str)) {
+  }
+  if had_error {
+    return ExitCode::from(2);
+  }
+  if cli.json_out {
+    println!(
+      "{}",
+      json_array(&all_ok, |(path, reps, _)| format!(
+        "{{\"file\":{},\"kernels\":{}}}",
+        json_escape(path),
+        json_array(reps, KernelReport::to_json)
+      ))
+    );
+  } else {
+    for (path, reps, skipped) in &all_ok {
+      println!("=== {path} ===");
+      for r in reps {
+        print!("{}", r.format_pretty());
+      }
+      if reps.is_empty() && *skipped > 0 {
+        println!("note: 0 .entry kernels analyzed ({skipped} .func body/bodies skipped; pass --check-funcs to inspect)");
+      }
+    }
+  }
+  ExitCode::SUCCESS
+}
+
+fn run_vet(cli: &Cli) -> ExitCode {
+  if cli.input_paths.len() <= 1 {
+    let src = match read_single_input(cli.input_paths.first().map(String::as_str)) {
       Ok(s) => s,
       Err(msg) => {
         eprintln!("{msg}");
         return ExitCode::from(2);
       }
     };
-    let edited_src = match fs::read_to_string(&edited_path) {
-      Ok(s) => s,
-      Err(e) => {
-        eprintln!("error reading '{edited_path}': {e}");
-        return ExitCode::from(2);
-      }
-    };
-    let diff = match diff_warp_layouts(&orig_src, &edited_src, warp_id) {
-      Ok(d) => d,
-      Err(e) => {
-        eprintln!("error: {e}");
-        return ExitCode::from(2);
-      }
-    };
-    if json_out {
-      println!("{}", diff.to_json());
-    } else {
-      print!("{}", diff.format_pretty());
-    }
-    return if diff.matched { ExitCode::SUCCESS } else { ExitCode::from(1) };
-  }
-
-  if warp_report {
-    if input_paths.len() <= 1 {
-      let src = match read_single_input(input_paths.first().map(String::as_str)) {
-        Ok(s) => s,
-        Err(msg) => {
-          eprintln!("{msg}");
-          return ExitCode::from(2);
-        }
-      };
-      let module = match parse_ptx(&src) {
-        Ok(m) => m,
-        Err(e) => {
-          eprintln!("error: {e}");
-          return ExitCode::from(2);
-        }
-      };
-      if module.kernels.is_empty() && module.version.is_none() {
-        eprintln!("error: input contains no PTX directives or kernels");
-        return ExitCode::from(2);
-      }
-      let reports: Vec<_> = module
-        .kernels
-        .iter()
-        .filter(|k| k.is_entry || opts.check_device_funcs)
-        .map(|k| analyze_warp_smem(k, warp_id))
-        .collect();
-      if json_out {
-        let mut s = String::from("[");
-        for (idx, r) in reports.iter().enumerate() {
-          if idx > 0 {
-            s.push(',');
-          }
-          s.push_str(&r.to_json());
-        }
-        s.push(']');
-        println!("{s}");
-      } else {
-        for r in &reports {
-          print!("{}", r.format_pretty());
-        }
-      }
-      return ExitCode::SUCCESS;
-    }
-
-    let results: Vec<Result<(String, Vec<WarpAnalysis>), String>> = parallel_map(&input_paths, jobs, |path| {
-      let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-      let module = parse_ptx(&src).map_err(|e| format!("error in '{path}': {e}"))?;
-      if module.kernels.is_empty() && module.version.is_none() {
-        return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
-      }
-      let reps = module
-        .kernels
-        .iter()
-        .filter(|k| k.is_entry || opts.check_device_funcs)
-        .map(|k| analyze_warp_smem(k, warp_id))
-        .collect();
-      Ok((path.clone(), reps))
-    });
-    let mut all_ok = Vec::with_capacity(results.len());
-    for res in results {
-      match res {
-        Ok(pair) => all_ok.push(pair),
-        Err(msg) => {
-          eprintln!("{msg}");
-          return ExitCode::from(2);
-        }
-      }
-    }
-    if json_out {
-      let mut s = String::from("[");
-      for (idx, (path, reps)) in all_ok.iter().enumerate() {
-        if idx > 0 {
-          s.push(',');
-        }
-        s.push_str(&format!("{{\"file\":{},\"kernels\":[", json_escape(path)));
-        for (kidx, r) in reps.iter().enumerate() {
-          if kidx > 0 {
-            s.push(',');
-          }
-          s.push_str(&r.to_json());
-        }
-        s.push_str("]}");
-      }
-      s.push(']');
-      println!("{s}");
-    } else {
-      for (path, reps) in &all_ok {
-        println!("=== {path} ===");
-        for r in reps {
-          print!("{}", r.format_pretty());
-        }
-      }
-    }
-    return ExitCode::SUCCESS;
-  }
-
-  // Single-file (or stdin) mode preserves exact existing stdout & JSON schema.
-  if input_paths.len() <= 1 {
-    let src = match read_single_input(input_paths.first().map(String::as_str)) {
-      Ok(s) => s,
-      Err(msg) => {
-        eprintln!("{msg}");
-        return ExitCode::from(2);
-      }
-    };
-    let report = match vet_ptx(&src, &opts) {
+    let report = match vet_ptx(&src, &cli.opts) {
       Ok(r) => r,
       Err(e) => {
         eprintln!("error: {e}");
@@ -933,25 +499,23 @@ fn main() -> ExitCode {
       eprintln!("error: input contains no PTX directives or kernels");
       return ExitCode::from(2);
     }
-    if json_out {
-      println!("{}", report.to_json(deny_warnings));
+    if cli.json_out {
+      println!("{}", report.to_json(cli.deny_warnings));
     } else {
-      print!("{}", report.format_pretty(!no_color, deny_warnings));
+      print!("{}", report.format_pretty(!cli.no_color, cli.deny_warnings));
     }
-    return if report.is_rejected(deny_warnings) { ExitCode::from(1) } else { ExitCode::SUCCESS };
+    return if report.is_rejected(cli.deny_warnings) { ExitCode::from(1) } else { ExitCode::SUCCESS };
   }
 
-  // Multi-file parallel mode using zero-dep `std::thread::scope`.
-  let results: Vec<Result<(String, VetReport), String>> = parallel_map(&input_paths, jobs, |path| {
+  let results: Vec<Result<(String, VetReport), String>> = parallel_map(&cli.input_paths, cli.jobs, |path| {
     let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-    let report = vet_ptx(&src, &opts).map_err(|e| format!("error in '{path}': {e}"))?;
+    let report = vet_ptx(&src, &cli.opts).map_err(|e| format!("error in '{path}': {e}"))?;
     if report.kernels.is_empty() && report.ptx_version.is_none() {
       return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
     }
     Ok((path.clone(), report))
   });
-
-  let mut reports: Vec<(String, VetReport)> = Vec::with_capacity(results.len());
+  let mut reports = Vec::with_capacity(results.len());
   let mut had_error = false;
   for res in results {
     match res {
@@ -966,39 +530,33 @@ fn main() -> ExitCode {
     return ExitCode::from(2);
   }
 
-  let mut any_rejected = false;
-  let mut passed_files = 0usize;
-  let mut rejected_files = 0usize;
-  let mut total_rejects = 0usize;
-  let mut total_warns = 0usize;
+  let (mut passed_files, mut rejected_files, mut total_rejects, mut total_warns) = (0, 0, 0, 0);
   for (_, r) in &reports {
     total_rejects += r.reject_count();
     total_warns += r.warn_count();
-    if r.is_rejected(deny_warnings) {
-      any_rejected = true;
+    if r.is_rejected(cli.deny_warnings) {
       rejected_files += 1;
     } else {
       passed_files += 1;
     }
   }
 
-  if json_out {
-    let mut s = String::from("[");
-    for (idx, (path, r)) in reports.iter().enumerate() {
-      if idx > 0 {
-        s.push(',');
-      }
-      s.push_str(&format!("{{\"file\":{},\"report\":{}}}", json_escape(path), r.to_json(deny_warnings)));
-    }
-    s.push(']');
-    println!("{s}");
+  if cli.json_out {
+    println!(
+      "{}",
+      json_array(&reports, |(path, r)| format!(
+        "{{\"file\":{},\"report\":{}}}",
+        json_escape(path),
+        r.to_json(cli.deny_warnings)
+      ))
+    );
   } else {
     for (idx, (path, r)) in reports.iter().enumerate() {
       if idx > 0 {
         println!();
       }
       println!("=== {path} ===");
-      print!("{}", r.format_pretty(!no_color, deny_warnings));
+      print!("{}", r.format_pretty(!cli.no_color, cli.deny_warnings));
     }
     println!(
       "\nSummary: {} file(s), {} passed, {} rejected ({} rejection(s), {} warning(s))",
@@ -1009,6 +567,146 @@ fn main() -> ExitCode {
       total_warns
     );
   }
+  if rejected_files > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS }
+}
 
-  if any_rejected { ExitCode::from(1) } else { ExitCode::SUCCESS }
+fn main() -> ExitCode {
+  let args: Vec<String> = env::args().skip(1).collect();
+  let cli = match parse_cli(&args) {
+    Ok(Some(c)) => c,
+    Ok(None) => return ExitCode::SUCCESS,
+    Err(code) => return code,
+  };
+
+  let mut metas = all_rule_metadata(&cli.opts.custom_rules);
+  for m in &mut metas {
+    if let Some(&sev) = cli.opts.severity_overrides.get(&m.id) {
+      m.severity = sev;
+    }
+  }
+  let valid_rules: BTreeSet<&str> = metas.iter().map(|m| m.id.as_str()).collect();
+  if let Some(unknown) = cli
+    .opts
+    .allow_rules
+    .iter()
+    .chain(cli.opts.enable_rules.iter())
+    .chain(cli.opts.only_rules.iter())
+    .chain(cli.opts.severity_overrides.keys())
+    .find(|id| !valid_rules.contains(id.as_str()))
+  {
+    eprintln!("error: unknown rule ID '{unknown}' (run --list-rules to see valid rule IDs)");
+    return ExitCode::from(2);
+  }
+
+  if cli.mode == Mode::ListRules {
+    if cli.json_out {
+      println!(
+        "{}",
+        json_array(&metas, |m| format!(
+          "{{\"id\":{},\"severity\":{},\"tier\":{},\"min_sm\":{},\"summary\":{}}}",
+          json_escape(&m.id),
+          json_escape(m.severity.as_str()),
+          json_escape(m.tier.as_str()),
+          m.min_sm,
+          json_escape(&m.summary)
+        ))
+      );
+    } else {
+      for m in &metas {
+        let sev = match m.severity {
+          Severity::Reject => "reject",
+          Severity::Warn => "warn  ",
+        };
+        let sm = if m.min_sm > 0 { format!("sm>={:<3}", m.min_sm) } else { "any-sm ".into() };
+        println!("{:<28} [{sev}] [{:<6}] [{sm}]  {}", m.id, m.tier.as_str(), m.summary);
+      }
+    }
+    return ExitCode::SUCCESS;
+  }
+
+  if cli.input_paths.is_empty() && io::stdin().is_terminal() {
+    print_usage();
+    return ExitCode::from(2);
+  }
+  if cli.input_paths.len() > 1 && cli.input_paths.iter().any(|p| p == "-") {
+    eprintln!("error: cannot combine stdin '-' with multiple input files");
+    return ExitCode::from(2);
+  }
+
+  match &cli.mode {
+    Mode::Vet => run_vet(&cli),
+    Mode::ListRules => unreachable!(),
+    Mode::RegReport => run_kernel_report(&cli, analyze_reg_pressure),
+    Mode::TcReport => run_kernel_report(&cli, |k, _| analyze_tc_fragments(k, cli.warp_id)),
+    Mode::StageReport => run_kernel_report(&cli, |k, _| analyze_stage_timeline(k)),
+    Mode::WarpReport => run_kernel_report(&cli, |k, _| analyze_warp_smem(k, cli.warp_id)),
+    Mode::AllocRegs => {
+      if cli.input_paths.len() > 1 {
+        eprintln!("error: --alloc-regs expects a single input file or stdin '-'");
+        return ExitCode::from(2);
+      }
+      let src = match read_single_input(cli.input_paths.first().map(String::as_str)) {
+        Ok(s) => s,
+        Err(msg) => {
+          eprintln!("{msg}");
+          return ExitCode::from(2);
+        }
+      };
+      let res = match allocate_registers(&src) {
+        Ok(r) => r,
+        Err(e) => {
+          eprintln!("error: {e}");
+          return ExitCode::from(2);
+        }
+      };
+      if res.kernels.is_empty() && parse_ptx(&src).map_or(true, |m| m.version.is_none()) {
+        eprintln!("error: input contains no PTX directives or kernels");
+        return ExitCode::from(2);
+      }
+      if cli.json_out {
+        println!("{}", res.to_json());
+      } else {
+        print!("{}", res.output_ptx);
+      }
+      ExitCode::SUCCESS
+    }
+    Mode::DiffLayout(edited_path) => {
+      if cli.input_paths.len() > 1 {
+        eprintln!("error: --diff-layout expects a single original input path");
+        return ExitCode::from(2);
+      }
+      let orig_path = cli.input_paths.first().map(String::as_str);
+      if edited_path == "-" && matches!(orig_path, None | Some("-")) {
+        eprintln!("error: --diff-layout cannot read both files from stdin '-'");
+        return ExitCode::from(2);
+      }
+      let orig_src = match read_single_input(orig_path) {
+        Ok(s) => s,
+        Err(msg) => {
+          eprintln!("{msg}");
+          return ExitCode::from(2);
+        }
+      };
+      let edited_src = match read_single_input(Some(edited_path.as_str())) {
+        Ok(s) => s,
+        Err(msg) => {
+          eprintln!("{msg}");
+          return ExitCode::from(2);
+        }
+      };
+      let diff = match diff_warp_layouts(&orig_src, &edited_src, cli.warp_id) {
+        Ok(d) => d,
+        Err(e) => {
+          eprintln!("error: {e}");
+          return ExitCode::from(2);
+        }
+      };
+      if cli.json_out {
+        println!("{}", diff.to_json());
+      } else {
+        print!("{}", diff.format_pretty());
+      }
+      if diff.matched { ExitCode::SUCCESS } else { ExitCode::from(1) }
+    }
+  }
 }

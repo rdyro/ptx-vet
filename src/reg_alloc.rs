@@ -1,15 +1,10 @@
 //! Scoped/named virtual register allocator (`--alloc-regs`) and helper-scope register collision checker
 //! (`scoped-reg-collision`).
-//!
-//! Lets PTX authors write descriptive symbolic register names (`.reg .u32 %q_ptr, %tmp_a, %tmp_b;`)
-//! and nested `{ .reg ... }` blocks, then automatically graph-colors non-interfering live ranges
-//! into minimal PTX-valid compact register pools per type class. Also verifies `// @helper <name> out:...`
-//! ... `// @endhelper` regions against CFG liveness so inline helpers never clobber live outer registers.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cfg::{has_vec_lane_suffix, is_ptx_special_reg, strip_vec_lane};
-use crate::ir::{FastHashMap, KernelIr};
+use crate::cfg::{compute_cfg_liveness, is_ptx_special_reg, strip_vec_lane};
+use crate::ir::{parse_ptx_int, KernelIr};
 use crate::parser::{parse_ptx, ParseError};
 use crate::report::json_escape;
 use crate::rules::{ArchContext, Finding, Rule, Severity};
@@ -54,16 +49,16 @@ impl RegClass {
     }
   }
 
-  fn prefix(self) -> &'static str {
+  fn base_prefix(self) -> &'static str {
     match self {
-      Self::Pred => "%_p",
-      Self::B16 => "%_h",
-      Self::F16 => "%_fh",
-      Self::Int32 => "%_r",
-      Self::F32 => "%_f",
-      Self::Int64 => "%_rd",
-      Self::F64 => "%_fd",
-      Self::B128 => "%_rq",
+      Self::Pred => "p",
+      Self::B16 => "h",
+      Self::F16 => "fh",
+      Self::Int32 => "r",
+      Self::F32 => "f",
+      Self::Int64 => "rd",
+      Self::F64 => "fd",
+      Self::B128 => "rq",
     }
   }
 
@@ -157,6 +152,8 @@ struct ScannedKernel {
   body_open_after: usize,
   scope_parents: Vec<Option<usize>>,
   decls: Vec<ScannedRegDecl>,
+  kept_names: BTreeSet<String>,
+  kept_vregs: u32,
   refs: Vec<ScannedRegRef>,
 }
 
@@ -170,18 +167,32 @@ fn is_ident_cont(b: u8) -> bool {
 
 #[derive(Debug, Clone, Copy)]
 enum SpanTok<'a> {
-  Ident(&'a str, usize, usize),
-  Number(&'a str),
-  Punct(u8, usize),
+  Ident(&'a str, usize, usize, usize),
+  Number(&'a str, usize),
+  Punct(u8, usize, usize),
+}
+
+impl<'a> SpanTok<'a> {
+  fn line(self) -> usize {
+    match self {
+      Self::Ident(_, _, _, l) | Self::Number(_, l) | Self::Punct(_, _, l) => l,
+    }
+  }
 }
 
 fn scan_span_tokens(src: &str) -> Vec<SpanTok<'_>> {
   let bytes = src.as_bytes();
   let len = bytes.len();
   let mut i = 0usize;
+  let mut line = 1usize;
   let mut out = Vec::with_capacity(len / 5);
   while i < len {
     let b = bytes[i];
+    if b == b'\n' {
+      line += 1;
+      i += 1;
+      continue;
+    }
     if b.is_ascii_whitespace() {
       i += 1;
       continue;
@@ -196,6 +207,9 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok<'_>> {
     if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
       i += 2;
       while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        if bytes[i] == b'\n' {
+          line += 1;
+        }
         i += 1;
       }
       i = (i + 2).min(len);
@@ -205,11 +219,17 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok<'_>> {
       i += 1;
       while i < len {
         if bytes[i] == b'\\' && i + 1 < len {
+          if bytes[i + 1] == b'\n' {
+            line += 1;
+          }
           i += 2;
         } else if bytes[i] == b'"' {
           i += 1;
           break;
         } else {
+          if bytes[i] == b'\n' {
+            line += 1;
+          }
           i += 1;
         }
       }
@@ -221,7 +241,7 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok<'_>> {
       while i < len && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'_')) {
         i += 1;
       }
-      out.push(SpanTok::Number(&src[start..i]));
+      out.push(SpanTok::Number(&src[start..i], line));
       continue;
     }
     if is_ident_start(b) {
@@ -236,10 +256,10 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok<'_>> {
           break;
         }
       }
-      out.push(SpanTok::Ident(&src[start..i], start, i));
+      out.push(SpanTok::Ident(&src[start..i], start, i, line));
       continue;
     }
-    out.push(SpanTok::Punct(b, i + 1));
+    out.push(SpanTok::Punct(b, i + 1, line));
     i += 1;
   }
   out
@@ -253,104 +273,148 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
   let n = toks.len();
 
   while i < n {
-    let is_entry_or_func = matches!(toks[i], SpanTok::Ident(".entry" | ".func", _, _));
+    let is_entry_or_func = matches!(toks[i], SpanTok::Ident(".entry" | ".func", _, _, _));
     if !is_entry_or_func {
       i += 1;
       continue;
     }
     i += 1;
-    // Skip signature until `{` or `;` (forward decl).
     let mut paren_depth = 0usize;
     while i < n {
       match toks[i] {
-        SpanTok::Punct(b'(', _) => {
+        SpanTok::Punct(b'(', _, _) => {
           paren_depth += 1;
           i += 1;
         }
-        SpanTok::Punct(b')', _) => {
+        SpanTok::Punct(b')', _, _) => {
           paren_depth = paren_depth.saturating_sub(1);
           i += 1;
         }
-        SpanTok::Punct(b';', _) if paren_depth == 0 => {
+        SpanTok::Punct(b';', _, _) if paren_depth == 0 => {
           i += 1;
           break;
         }
-        SpanTok::Punct(b'{', end) if paren_depth == 0 => {
+        SpanTok::Punct(b'{', end, _) if paren_depth == 0 => {
           let body_open_after = end;
           i += 1;
           let mut scope_parents: Vec<Option<usize>> = vec![None];
           let mut scope_stack: Vec<usize> = vec![0];
           let mut decls = Vec::new();
+          let mut kept_names: BTreeSet<String> = BTreeSet::new();
+          let mut kept_vregs = 0u32;
           let mut refs = Vec::new();
           let mut brace_depth = 1usize;
+          let mut at_stmt_start = true;
 
           while i < n && brace_depth > 0 {
             let cur_scope = *scope_stack.last().unwrap_or(&0);
             match toks[i] {
-              SpanTok::Punct(b'{', _) => {
-                // Distinguish PTX vector operand `{ %r0, %r1 }` from block scope `{ ... }`.
-                // Vector operands appear after `,`, `(`, `[`, or an instruction opcode, whereas
-                // block scopes appear at statement start (after `{`, `;`, `:`, `}`).
-                let is_stmt_start = i == 0
-                  || matches!(
-                    toks[i - 1],
-                    SpanTok::Punct(b'{' | b'}' | b';' | b':', _)
-                  );
+              SpanTok::Punct(b'{', _, _) => {
                 brace_depth += 1;
-                if is_stmt_start {
+                if at_stmt_start {
                   let new_scope = scope_parents.len();
                   scope_parents.push(Some(cur_scope));
                   scope_stack.push(new_scope);
                 } else {
-                  // Vector operand `{ ... }`: push same scope so `}` pops cleanly.
                   scope_stack.push(cur_scope);
                 }
                 i += 1;
               }
-              SpanTok::Punct(b'}', _) => {
+              SpanTok::Punct(b'}', _, _) => {
                 brace_depth -= 1;
                 scope_stack.pop();
+                at_stmt_start = true;
                 i += 1;
               }
-              SpanTok::Ident(".reg", reg_start, _) => {
+              SpanTok::Punct(b';' | b':', _, _) => {
+                at_stmt_start = true;
                 i += 1;
+              }
+              // Line-oriented debug directives have no trailing `;` and preserve `at_stmt_start`.
+              SpanTok::Ident(".loc" | ".file", _, _, dir_line) if at_stmt_start => {
+                while i < n && toks[i].line() == dir_line {
+                  i += 1;
+                }
+              }
+              // Non-register directives whose parens may contain `.reg` (e.g. `.callprototype`).
+              SpanTok::Ident(
+                ".callprototype" | ".calltargets" | ".branchtargets" | ".pragma",
+                _,
+                _,
+                _,
+              ) if at_stmt_start => {
+                i += 1;
+                while i < n {
+                  let done = matches!(toks[i], SpanTok::Punct(b';', _, _));
+                  i += 1;
+                  if done {
+                    break;
+                  }
+                }
+                at_stmt_start = true;
+              }
+              SpanTok::Ident(s, reg_start, _, _)
+                if at_stmt_start && (s == ".reg" || s.starts_with(".reg.")) =>
+              {
                 let mut class: Option<RegClass> = None;
+                let mut vec_mult = 1u32;
+                let mut unsupported = false;
+                if let Some(rest) = s.strip_prefix(".reg.") {
+                  for part in rest.split('.') {
+                    let dotted = format!(".{part}");
+                    if matches!(part, "v2" | "v4" | "v8") {
+                      vec_mult = part[1..].parse().unwrap_or(1);
+                      unsupported = true;
+                    } else if let Some(c) = RegClass::from_ptx_type(&dotted) {
+                      class = Some(c);
+                    }
+                  }
+                }
+                i += 1;
                 let mut exact_names = Vec::new();
                 let mut param_decls = Vec::new();
                 let mut span_end = reg_start;
                 while i < n {
                   match toks[i] {
-                    SpanTok::Punct(b';', end) => {
+                    SpanTok::Punct(b';', end, _) => {
                       span_end = end;
                       i += 1;
                       break;
                     }
-                    SpanTok::Ident(s, _, _) if s.starts_with('.') => {
-                      if let Some(c) = RegClass::from_ptx_type(s) {
-                        class = Some(c);
+                    SpanTok::Ident(t, _, _, _) if t.starts_with('.') => {
+                      for part in t.trim_start_matches('.').split('.') {
+                        let dotted = format!(".{part}");
+                        if matches!(part, "v2" | "v4" | "v8") {
+                          vec_mult = part[1..].parse().unwrap_or(1);
+                          unsupported = true;
+                        } else if let Some(c) = RegClass::from_ptx_type(&dotted) {
+                          class = Some(c);
+                        }
                       }
                       i += 1;
                     }
-                    SpanTok::Ident(s, _, _) if s.starts_with('%') => {
+                    SpanTok::Ident(t, _, _, _) => {
                       if i + 3 < n
-                        && matches!(toks[i + 1], SpanTok::Punct(b'<', _))
-                        && matches!(toks[i + 3], SpanTok::Punct(b'>', _))
+                        && matches!(toks[i + 1], SpanTok::Punct(b'<', _, _))
+                        && matches!(toks[i + 3], SpanTok::Punct(b'>', _, _))
                       {
-                        if let SpanTok::Number(num_s) = toks[i + 2] {
-                          if let Ok(cnt) = num_s.parse::<u32>() {
-                            param_decls.push((s.to_string(), cnt));
+                        if let SpanTok::Number(num_s, _) = toks[i + 2] {
+                          if let Some(cnt) = parse_ptx_int(num_s).and_then(|v| u32::try_from(v).ok()) {
+                            param_decls.push((t.to_string(), cnt));
                             i += 4;
                             continue;
                           }
                         }
                       }
-                      exact_names.push(s.to_string());
+                      exact_names.push(t.to_string());
                       i += 1;
                     }
                     _ => i += 1,
                   }
                 }
-                if let Some(c) = class {
+                at_stmt_start = true;
+                let has_any = !exact_names.is_empty() || !param_decls.is_empty();
+                if let Some(c) = class.filter(|_| !unsupported && has_any) {
                   decls.push(ScannedRegDecl {
                     span_start: reg_start,
                     span_end,
@@ -359,16 +423,41 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
                     exact_names,
                     param_decls,
                   });
+                } else {
+                  let slots = class.map_or(1, RegClass::slots_32b).saturating_mul(vec_mult);
+                  for name in exact_names {
+                    kept_vregs = kept_vregs.saturating_add(slots);
+                    kept_names.insert(name);
+                  }
+                  for (pfx, cnt) in param_decls {
+                    kept_vregs = kept_vregs.saturating_add(cnt.saturating_mul(slots));
+                    kept_names.insert(pfx);
+                  }
                 }
               }
-              SpanTok::Ident(s, start, end) if s.starts_with('%') => {
-                refs.push(ScannedRegRef { start, end, scope_id: cur_scope, raw: s.to_string() });
+              SpanTok::Ident(s, start, end, _) => {
+                // Skip labels (`L_foo:`) and dotted opcodes/directives.
+                let is_label = i + 1 < n && matches!(toks[i + 1], SpanTok::Punct(b':', _, _));
+                if !is_label && !s.starts_with('.') {
+                  refs.push(ScannedRegRef { start, end, scope_id: cur_scope, raw: s.to_string() });
+                }
+                at_stmt_start = false;
                 i += 1;
               }
-              _ => i += 1,
+              _ => {
+                at_stmt_start = false;
+                i += 1;
+              }
             }
           }
-          kernels.push(ScannedKernel { body_open_after, scope_parents, decls, refs });
+          kernels.push(ScannedKernel {
+            body_open_after,
+            scope_parents,
+            decls,
+            kept_names,
+            kept_vregs,
+            refs,
+          });
           break;
         }
         _ => i += 1,
@@ -378,224 +467,13 @@ fn scan_kernels(src: &str) -> Vec<ScannedKernel> {
   kernels
 }
 
-struct KernelLiveness {
-  id_of: FastHashMap<(usize, String), usize>,
-  num_regs: usize,
-  words: usize,
-  def_offs: Vec<u32>,
-  def_data: Vec<u32>,
-  use_offs: Vec<u32>,
-  use_data: Vec<u32>,
-  live_out: Vec<u64>,
-}
-
-fn compute_full_liveness(kernel: &KernelIr<'_>) -> KernelLiveness {
-  let mut id_of: FastHashMap<(usize, String), usize> = FastHashMap::default();
-  let mut resolve_id = |r: &str, sc: usize| -> Option<usize> {
-    if !r.starts_with('%') || r == "_" || is_ptx_special_reg(r) {
-      return None;
-    }
-    let canon = strip_vec_lane(r);
-    let decl_sc = kernel
-      .reg_decls
-      .resolve(&kernel.scope_parents, sc, canon)
-      .map_or(0, |(s, _, _)| s);
-    let key = (decl_sc, canon.to_string());
-    let next = id_of.len();
-    Some(*id_of.entry(key).or_insert(next))
-  };
-
-  let entry_ids: Vec<usize> = kernel
-    .entry_defined_regs
-    .iter()
-    .filter_map(|&r| resolve_id(r, 0))
-    .collect();
-
-  let n_inst = kernel.instructions.len();
-  let mut def_offs = Vec::with_capacity(n_inst + 1);
-  let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
-  let mut use_offs = Vec::with_capacity(n_inst + 1);
-  let mut use_data: Vec<u32> = Vec::with_capacity(n_inst * 3);
-  def_offs.push(0u32);
-  use_offs.push(0u32);
-  for (idx, inst) in kernel.instructions.iter().enumerate() {
-    let sc = kernel.inst_scopes[idx];
-    inst.for_each_dst_reg(|r| {
-      if let Some(id) = resolve_id(r, sc) {
-        def_data.push(((id as u32) << 1) | u32::from(has_vec_lane_suffix(r)));
-      }
-    });
-    def_offs.push(def_data.len() as u32);
-    inst.for_each_src_reg(|r| {
-      if let Some(id) = resolve_id(r, sc) {
-        use_data.push(id as u32);
-      }
-    });
-    use_offs.push(use_data.len() as u32);
-  }
-
-  let num_regs = id_of.len();
-  let words = num_regs.div_ceil(64).max(1);
-  let nb = kernel.blocks.len();
-  if num_regs == 0 || nb == 0 {
-    return KernelLiveness {
-      id_of,
-      num_regs,
-      words,
-      def_offs,
-      def_data,
-      use_offs,
-      use_data,
-      live_out: Vec::new(),
-    };
-  }
-
-  let total_words = nb * words;
-  let max_iters = nb.saturating_mul(2).max(256);
-  let mut entry_seed = vec![0u64; words];
-  for id in entry_ids {
-    entry_seed[id / 64] |= 1u64 << (id % 64);
-  }
-  let mut blk_gen_def = vec![0u64; total_words];
-  let mut ever_def = entry_seed.clone();
-  for (bid, b) in kernel.blocks.iter().enumerate() {
-    let row = bid * words;
-    for idx in b.inst_range.clone() {
-      for &packed in &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize] {
-        let d = (packed >> 1) as usize;
-        blk_gen_def[row + d / 64] |= 1u64 << (d % 64);
-        ever_def[d / 64] |= 1u64 << (d % 64);
-      }
-    }
-  }
-  let mut rpo_all: Vec<usize> = kernel.rpo.clone();
-  if rpo_all.len() < nb {
-    let mut in_rpo = vec![false; nb];
-    for &b in &kernel.rpo {
-      in_rpo[b] = true;
-    }
-    for (bid, &p) in in_rpo.iter().enumerate() {
-      if !p {
-        rpo_all.push(bid);
-      }
-    }
-  }
-  let mut reach_in = vec![0u64; total_words];
-  let mut reach_out = vec![0u64; total_words];
-  let mut tmp = vec![0u64; words];
-  let mut changed = true;
-  let mut iters = 0usize;
-  while changed && iters < max_iters {
-    changed = false;
-    iters += 1;
-    for &bid in &rpo_all {
-      let row = bid * words;
-      if bid == 0 {
-        tmp.copy_from_slice(&entry_seed);
-      } else {
-        tmp.fill(0);
-      }
-      for &p in &kernel.blocks[bid].preds {
-        let prow = p * words;
-        for w in 0..words {
-          tmp[w] |= reach_out[prow + w];
-        }
-      }
-      for w in 0..words {
-        let in_w = tmp[w];
-        let out_w = in_w | blk_gen_def[row + w];
-        if in_w != reach_in[row + w] || out_w != reach_out[row + w] {
-          reach_in[row + w] = in_w;
-          reach_out[row + w] = out_w;
-          changed = true;
-        }
-      }
-    }
-  }
-
-  let mut cur_reach = vec![0u64; words];
-  for (bid, b) in kernel.blocks.iter().enumerate() {
-    let row = bid * words;
-    cur_reach.copy_from_slice(&reach_in[row..row + words]);
-    for idx in b.inst_range.clone() {
-      let is_pred = kernel.instructions[idx].predicate.is_some();
-      let range = def_offs[idx] as usize..def_offs[idx + 1] as usize;
-      for packed in &mut def_data[range] {
-        let d = (*packed >> 1) as usize;
-        let is_partial = (*packed & 1) != 0;
-        let had_prior = (cur_reach[d / 64] & (1u64 << (d % 64))) != 0;
-        let kills = (!is_partial && !is_pred) || !had_prior;
-        *packed = ((d as u32) << 1) | u32::from(kills);
-        cur_reach[d / 64] |= 1u64 << (d % 64);
-      }
-    }
-  }
-
-  let mut blk_use = vec![0u64; total_words];
-  let mut blk_def = vec![0u64; total_words];
-  for (bid, b) in kernel.blocks.iter().enumerate() {
-    let row = bid * words;
-    for idx in b.inst_range.clone() {
-      for &u in &use_data[use_offs[idx] as usize..use_offs[idx + 1] as usize] {
-        let u = u as usize;
-        if (blk_def[row + u / 64] & (1u64 << (u % 64))) == 0 {
-          blk_use[row + u / 64] |= 1u64 << (u % 64);
-        }
-      }
-      for &packed in &def_data[def_offs[idx] as usize..def_offs[idx + 1] as usize] {
-        if (packed & 1) != 0 {
-          let d = (packed >> 1) as usize;
-          blk_def[row + d / 64] |= 1u64 << (d % 64);
-        }
-      }
-    }
-  }
-
-  let postorder: Vec<usize> = rpo_all.iter().rev().copied().collect();
-  let mut live_in = vec![0u64; total_words];
-  let mut live_out = vec![0u64; total_words];
-  changed = true;
-  iters = 0;
-  while changed && iters < max_iters {
-    changed = false;
-    iters += 1;
-    for &bid in &postorder {
-      let row = bid * words;
-      tmp.fill(0);
-      for &s in &kernel.blocks[bid].succs {
-        let srow = s * words;
-        for w in 0..words {
-          tmp[w] |= live_in[srow + w];
-        }
-      }
-      for w in 0..words {
-        let undef_mask = !ever_def[w];
-        let out_w = tmp[w] & (reach_out[row + w] | undef_mask);
-        let in_w = (blk_use[row + w] | (out_w & !blk_def[row + w])) & (reach_in[row + w] | undef_mask);
-        if out_w != live_out[row + w] || in_w != live_in[row + w] {
-          live_out[row + w] = out_w;
-          live_in[row + w] = in_w;
-          changed = true;
-        }
-      }
-    }
-  }
-
-  KernelLiveness { id_of, num_regs, words, def_offs, def_data, use_offs, use_data, live_out }
-}
-
 fn resolve_decl_scope(
   decls: &[ScannedRegDecl],
   scope_parents: &[Option<usize>],
   mut scope_id: usize,
   canon: &str,
 ) -> Option<(usize, RegClass)> {
-  let split = canon.bytes().rposition(|b| !b.is_ascii_digit()).map_or(canon.len(), |i| i + 1);
-  let param_key = if split < canon.len() {
-    canon[split..].parse::<u32>().ok().map(|idx| (&canon[..split], idx))
-  } else {
-    None
-  };
+  let first_digit = canon.bytes().rposition(|b| !b.is_ascii_digit()).map_or(canon.len(), |i| i + 1);
   loop {
     for d in decls {
       if d.scope_id != scope_id {
@@ -604,9 +482,18 @@ fn resolve_decl_scope(
       if d.exact_names.iter().any(|n| n == canon) {
         return Some((scope_id, d.class));
       }
-      if let Some((prefix, idx)) = param_key {
-        if d.param_decls.iter().any(|(p, cnt)| p == prefix && idx < *cnt) {
-          return Some((scope_id, d.class));
+      if first_digit < canon.len() {
+        for cut in first_digit..canon.len() {
+          let suffix = &canon[cut..];
+          if suffix.len() > 1 && suffix.as_bytes()[0] == b'0' {
+            continue;
+          }
+          if let Ok(idx) = suffix.parse::<u32>() {
+            let prefix = &canon[..cut];
+            if d.param_decls.iter().any(|(p, cnt)| p == prefix && idx < *cnt) {
+              return Some((scope_id, d.class));
+            }
+          }
         }
       }
     }
@@ -614,6 +501,23 @@ fn resolve_decl_scope(
       Some(parent) => scope_id = parent,
       None => return None,
     }
+  }
+}
+
+fn pick_safe_prefix(cls: RegClass, reserved: &BTreeSet<String>) -> String {
+  let mut underscores = 1usize;
+  loop {
+    let pfx = format!("%{}{}", "_".repeat(underscores), cls.base_prefix());
+    let collides = reserved.iter().any(|r| {
+      r == &pfx
+        || r
+          .strip_prefix(&pfx)
+          .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if !collides {
+      return pfx;
+    }
+    underscores += 1;
   }
 }
 
@@ -648,21 +552,33 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       continue;
     }
 
-    let liv = compute_full_liveness(kernel);
+    let liv = compute_cfg_liveness(
+      &kernel.instructions,
+      &kernel.inst_scopes,
+      &kernel.blocks,
+      &kernel.rpo,
+      &kernel.scope_parents,
+      &kernel.reg_decls,
+      &kernel.entry_defined_regs,
+      true,
+    );
     let entry_set: BTreeSet<&str> = kernel.entry_defined_regs.iter().copied().collect();
 
-    // Map each liveness reg id -> `(scope_id, name, RegClass)` for registers declared in `.reg`.
+    // Map each liveness reg id -> `(decl_scope, name, RegClass)` for registers declared in body `.reg`.
     let mut id_meta: Vec<Option<(usize, String, RegClass)>> = vec![None; liv.num_regs];
-    for ((sc, name), &id) in &liv.id_of {
-      if entry_set.contains(name.as_str()) {
+    for (id, &(sc, name)) in liv.id_names.iter().enumerate() {
+      if sc == 0 && entry_set.contains(name) {
         continue;
       }
-      if let Some((dsc, cls)) = resolve_decl_scope(&sk.decls, &sk.scope_parents, *sc, name) {
-        id_meta[id] = Some((dsc, name.clone(), cls));
+      if let Some((dsc, cls)) = resolve_decl_scope(&sk.decls, &sk.scope_parents, sc, name) {
+        if dsc == 0 && entry_set.contains(name) {
+          continue;
+        }
+        id_meta[id] = Some((dsc, name.to_string(), cls));
       }
     }
 
-    // Build per-class interference adjacency sets from backward liveness walk.
+    // Build per-class interference adjacency sets from backward liveness walk (fixing dead-def leak).
     let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); liv.num_regs];
     let add_clique = |bits: &[u64], adj: &mut [BTreeSet<usize>]| {
       let mut live_ids: Vec<usize> = Vec::new();
@@ -690,15 +606,21 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
     };
 
     let mut cur = vec![0u64; liv.words];
+    let mut newly_added: Vec<usize> = Vec::new();
     for (bid, b) in kernel.blocks.iter().enumerate() {
       let row = bid * liv.words;
       cur.copy_from_slice(&liv.live_out[row..row + liv.words]);
       add_clique(&cur, &mut adj);
       for idx in b.inst_range.clone().rev() {
         let dr = liv.def_offs[idx] as usize..liv.def_offs[idx + 1] as usize;
+        newly_added.clear();
         for &packed in &liv.def_data[dr.clone()] {
           let d = (packed >> 1) as usize;
-          cur[d / 64] |= 1u64 << (d % 64);
+          let (w, bit) = (d / 64, 1u64 << (d % 64));
+          if (cur[w] & bit) == 0 {
+            cur[w] |= bit;
+            newly_added.push(d);
+          }
         }
         add_clique(&cur, &mut adj);
         for &packed in &liv.def_data[dr] {
@@ -706,6 +628,9 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
             let d = (packed >> 1) as usize;
             cur[d / 64] &= !(1u64 << (d % 64));
           }
+        }
+        for &d in &newly_added {
+          cur[d / 64] &= !(1u64 << (d % 64));
         }
         for &u in &liv.use_data[liv.use_offs[idx] as usize..liv.use_offs[idx + 1] as usize] {
           let u = u as usize;
@@ -744,7 +669,16 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       *entry = (*entry).max(c + 1);
     }
 
-    // Build `(decl_scope, orig_name) -> allocated_name` map and mappings report.
+    // Choose non-colliding pool prefixes against `.func` params and any kept (unallocated) decls.
+    let mut reserved: BTreeSet<String> = sk.kept_names.clone();
+    for &p in &kernel.entry_defined_regs {
+      reserved.insert(p.to_string());
+    }
+    let class_prefixes: BTreeMap<RegClass, String> = class_counts
+      .keys()
+      .map(|&cls| (cls, pick_safe_prefix(cls, &reserved)))
+      .collect();
+
     let mut rename_map: BTreeMap<(usize, String), String> = BTreeMap::new();
     let mut mappings: Vec<RegMapping> = Vec::new();
     for (id, meta) in id_meta.iter().enumerate() {
@@ -752,7 +686,7 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
         continue;
       };
       let c = color_of[id].unwrap_or(0);
-      let alloc_name = format!("{}{}", cls.prefix(), c);
+      let alloc_name = format!("{}{}", class_prefixes[cls], c);
       rename_map.insert((*sc, name.clone()), alloc_name.clone());
       mappings.push(RegMapping {
         orig_name: name.clone(),
@@ -763,15 +697,17 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
     }
     mappings.sort_by(|a, b| a.scope_id.cmp(&b.scope_id).then_with(|| a.orig_name.cmp(&b.orig_name)));
 
-    // Build compact `.reg` pool header block.
     let mut decl_block = String::new();
-    let mut after_vregs = 0u32;
+    let mut after_vregs = sk.kept_vregs;
+    for &p in &kernel.entry_defined_regs {
+      let slots = kernel.reg_decls.resolve(&kernel.scope_parents, 0, p).map_or(1, |(_, s, _)| s);
+      after_vregs = after_vregs.saturating_add(slots);
+    }
     for (&cls, &cnt) in &class_counts {
       after_vregs = after_vregs.saturating_add(cnt.saturating_mul(cls.slots_32b()));
-      decl_block.push_str(&format!("\n  .reg {} {}<{}>;", cls.ptx_decl_type(), cls.prefix(), cnt));
+      decl_block.push_str(&format!("\n  .reg {} {}<{}>;", cls.ptx_decl_type(), class_prefixes[&cls], cnt));
     }
 
-    // Insert compact declarations at opening `{` of kernel body and erase old `.reg ...;` decls.
     if !decl_block.is_empty() {
       edits.push((sk.body_open_after, sk.body_open_after, decl_block));
     }
@@ -779,13 +715,15 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
       edits.push((d.span_start, d.span_end, String::new()));
     }
 
-    // Rewrite every register reference in the kernel body.
     for rref in &sk.refs {
       let canon = strip_vec_lane(&rref.raw);
-      if entry_set.contains(canon) || is_ptx_special_reg(canon) {
+      if is_ptx_special_reg(canon) {
         continue;
       }
       if let Some((dsc, _)) = resolve_decl_scope(&sk.decls, &sk.scope_parents, rref.scope_id, canon) {
+        if dsc == 0 && entry_set.contains(canon) {
+          continue;
+        }
         if let Some(new_base) = rename_map.get(&(dsc, canon.to_string())) {
           let suffix = &rref.raw[canon.len()..];
           edits.push((rref.start, rref.end, format!("{new_base}{suffix}")));
@@ -802,7 +740,6 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
     });
   }
 
-  // Apply non-overlapping edits sorted by `(start, end)`.
   edits.sort_by_key(|(s, e, _)| (*s, *e));
   let mut out = String::with_capacity(src.len());
   let mut cursor = 0usize;
@@ -820,7 +757,7 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
 }
 
 /// Built-in correctness rule verifying `// @helper <name> [out:%r0,...]` ... `// @endhelper` regions
-/// never overwrite an outer register that remains live after the helper exits.
+/// never overwrite an outer register that remains live along any CFG edge exiting the helper.
 pub struct ScopedRegCollisionRule;
 
 impl Rule for ScopedRegCollisionRule {
@@ -838,16 +775,21 @@ impl Rule for ScopedRegCollisionRule {
     if kernel.helper_scopes.is_empty() || kernel.instructions.is_empty() {
       return Vec::new();
     }
-    let liv = compute_full_liveness(kernel);
+    let liv = compute_cfg_liveness(
+      &kernel.instructions,
+      &kernel.inst_scopes,
+      &kernel.blocks,
+      &kernel.rpo,
+      &kernel.scope_parents,
+      &kernel.reg_decls,
+      &kernel.entry_defined_regs,
+      true,
+    );
     if liv.num_regs == 0 {
       return Vec::new();
     }
-    let mut id_to_name: Vec<(usize, String)> = vec![(0, String::new()); liv.num_regs];
-    for ((sc, name), &id) in &liv.id_of {
-      id_to_name[id] = (*sc, name.clone());
-    }
 
-    // Compute exact live-after bitset for every instruction index via backward walk per block.
+    // Compute exact live-after bitset for every instruction index (without leaking dead defs).
     let mut inst_live_after: Vec<Vec<u64>> = vec![Vec::new(); kernel.instructions.len()];
     let mut cur = vec![0u64; liv.words];
     for (bid, b) in kernel.blocks.iter().enumerate() {
@@ -872,35 +814,62 @@ impl Rule for ScopedRegCollisionRule {
     let mut findings = Vec::new();
     for h in &kernel.helper_scopes {
       let allowed: BTreeSet<&str> = h.allowed_outs.iter().map(String::as_str).collect();
-      let helper_insts: Vec<usize> = kernel
-        .instructions
-        .iter()
-        .enumerate()
-        .filter(|(_, inst)| inst.line >= h.start_line && inst.line <= h.end_line)
-        .map(|(i, _)| i)
-        .collect();
-      let Some(&last_idx) = helper_insts.last() else {
-        continue;
+      let is_in_helper = |idx: usize| {
+        let ln = kernel.instructions[idx].line;
+        ln >= h.start_line && ln <= h.end_line
       };
-      let min_scope = helper_insts
-        .iter()
-        .map(|&idx| kernel.inst_scopes[idx])
-        .min()
-        .unwrap_or(0);
-      let live_after_helper = &inst_live_after[last_idx];
+      let helper_insts: Vec<usize> = (0..kernel.instructions.len()).filter(|&i| is_in_helper(i)).collect();
+      if helper_insts.is_empty() {
+        continue;
+      }
 
-      // Any register declared in an outer scope (scope <= min_scope), NOT in `allowed`,
-      // written inside the helper, and STILL LIVE after the helper exits is a clobber collision!
+      // Compute exact `live_exiting_helper`: union over every CFG exit edge leaving the helper
+      // (both mid-block fallthrough to a non-helper instruction and branch/fallthrough to a non-helper block).
+      let mut live_exiting = vec![0u64; liv.words];
+      let mut helper_blocks: BTreeSet<usize> = BTreeSet::new();
+      for &idx in &helper_insts {
+        let bid = kernel.instructions[idx].block_id;
+        helper_blocks.insert(bid);
+        let blk_end = kernel.blocks[bid].inst_range.end;
+        if idx + 1 < blk_end && !is_in_helper(idx + 1) {
+          for w in 0..liv.words {
+            live_exiting[w] |= inst_live_after[idx][w];
+          }
+        }
+      }
+      for &bid in &helper_blocks {
+        let b = &kernel.blocks[bid];
+        let ends_in_helper = b.inst_range.end.checked_sub(1).is_some_and(is_in_helper);
+        if !ends_in_helper {
+          continue;
+        }
+        for &s in &b.succs {
+          let s_in_helper = kernel.blocks[s]
+            .inst_range
+            .clone()
+            .next()
+            .is_some_and(is_in_helper);
+          if !s_in_helper {
+            let srow = s * liv.words;
+            for (dst, &src) in live_exiting.iter_mut().zip(&liv.live_in[srow..srow + liv.words]) {
+              *dst |= src;
+            }
+          }
+        }
+      }
+
+      let mut reported_regs: BTreeSet<usize> = BTreeSet::new();
       for &idx in &helper_insts {
         let inst = &kernel.instructions[idx];
         let dr = liv.def_offs[idx] as usize..liv.def_offs[idx + 1] as usize;
         for &packed in &liv.def_data[dr] {
           let d = (packed >> 1) as usize;
-          let (decl_sc, ref name) = id_to_name[d];
-          if decl_sc > min_scope || allowed.contains(name.as_str()) {
+          let (_, name) = liv.id_names[d];
+          if allowed.contains(name) || reported_regs.contains(&d) {
             continue;
           }
-          if (live_after_helper[d / 64] & (1u64 << (d % 64))) != 0 {
+          if (live_exiting[d / 64] & (1u64 << (d % 64))) != 0 {
+            reported_regs.insert(d);
             findings.push(Finding {
               rule_id: self.id().into(),
               severity: Severity::Reject,
@@ -918,7 +887,6 @@ impl Rule for ScopedRegCollisionRule {
                 h.name
               ),
             });
-            break;
           }
         }
       }

@@ -3,6 +3,58 @@ use std::collections::{BTreeSet, VecDeque};
 use crate::ir::{Instruction, KernelIr, NaturalLoop};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
+pub(crate) fn is_cp_async_commit(i: &Instruction<'_>) -> bool {
+  i.opcode == "cp" && i.has_mod("async") && !i.has_mod("bulk") && i.has_mod("commit_group")
+}
+
+pub(crate) fn cp_async_wait_group_n(i: &Instruction<'_>) -> Option<usize> {
+  if i.opcode != "cp" || !i.has_mod("async") || i.has_mod("bulk") {
+    return None;
+  }
+  if i.has_mod("wait_all") {
+    return Some(0);
+  }
+  if i.has_mod("wait_group") {
+    return i.operands.first().and_then(|o| o.as_i64()).and_then(|n| usize::try_from(n).ok());
+  }
+  None
+}
+
+pub(crate) fn is_mbarrier_wait(i: &Instruction<'_>) -> bool {
+  i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait"))
+}
+
+pub(crate) fn classify_cta_barrier(i: &Instruction<'_>, cta_threads: Option<u32>) -> Option<(String, bool)> {
+  if !matches!(i.opcode, "bar" | "barrier")
+    || !i.has_mod("sync")
+    || i.has_exact_mod("warp")
+    || i.has_exact_mod("cluster")
+  {
+    return None;
+  }
+  let id_str = i.operands.first().map_or_else(
+    || "0".to_string(),
+    |o| {
+      let mut s = String::new();
+      o.format(&mut s);
+      s
+    },
+  );
+  if i.operands.len() <= 1 {
+    return Some((format!("bar.sync({id_str})"), true));
+  }
+  let id_const = i.operands.first().and_then(|o| o.as_i64());
+  let cnt = i.operands.get(1).and_then(|o| o.as_i64());
+  // Require a constant barrier ID and known CTA size so dynamic warpgroup syncs (`bar.sync %r_wg, 128`)
+  // are never misclassified as full-CTA barriers.
+  let full_cta = matches!((id_const, cnt, cta_threads), (Some(_), Some(c), Some(cta)) if c == i64::from(cta));
+  let label = match cnt {
+    Some(c) => format!("bar.sync({id_str},{c})"),
+    None => format!("bar.sync({id_str},dyn)"),
+  };
+  Some((label, full_cta))
+}
+
 /// True for PTX inline-asm spin-wait loops (`LAB: mbarrier.try_wait...; @!P bra LAB;`),
 /// including backoff/vote/warp-sync helpers, which act as a single blocking wait rather than
 /// a nested compute/pipeline loop.
@@ -15,7 +67,7 @@ pub(crate) fn is_mbarrier_spin_loop(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> 
       if inst_count > 20 {
         return false;
       }
-      if inst.opcode == "mbarrier" && (inst.has_mod("try_wait") || inst.has_mod("test_wait")) {
+      if is_mbarrier_wait(inst) {
         has_mbarrier_wait = true;
       } else if matches!(
         inst.opcode,
@@ -174,8 +226,7 @@ impl Rule for UnpipelinedAsyncWaitRule {
         match kind {
           WaitKind::CpAsync => {
             if !inner_has_cp_async && has_own_cp_async {
-              let is_wait_zero = inst.has_mod("wait_group")
-                && inst.operands.first().and_then(|o| o.as_i64()) == Some(0);
+              let is_wait_zero = cp_async_wait_group_n(inst) == Some(0);
               let is_sibling_drain = is_wait_zero
                 && !pipelined_cp_wait_blocks.is_empty()
                 && !pipelined_cp_wait_blocks.contains(&inst.block_id);
@@ -239,15 +290,16 @@ fn is_two_stage_pingpong_cp_async(
   lp: &NaturalLoop,
   wait_inst: &Instruction<'_>,
 ) -> bool {
-  let pre_blocks = blocks_reaching_header_outside_loop(kernel, &lp.body, lp.header);
-  let has_prologue_cp_async = pre_blocks.iter().any(|&bid| {
+  let pre_header_blocks = blocks_reaching_header_outside_loop(kernel, &lp.body, lp.header);
+  let has_prologue_cp = pre_header_blocks.iter().any(|&bid| {
     kernel.instructions[kernel.blocks[bid].inst_range.clone()]
       .iter()
       .any(Instruction::is_cp_async)
   });
-  if !has_prologue_cp_async {
+  if !has_prologue_cp {
     return false;
   }
+  let (pro_in_flight, pro_loop) = crate::stage_timeline::estimate_prologue_in_flight(kernel, lp);
 
   let Some(w_idx) = kernel
     .blocks[wait_inst.block_id]
@@ -265,7 +317,7 @@ fn is_two_stage_pingpong_cp_async(
     }
     for idx in kernel.blocks[bid].inst_range.clone() {
       let i = &kernel.instructions[idx];
-      if i.is_cp_async() || (i.opcode == "cp" && i.has_mod("async") && i.has_mod("commit_group")) {
+      if i.is_cp_async() || is_cp_async_commit(i) {
         producer_idxs.push(idx);
       }
     }
@@ -275,30 +327,31 @@ fn is_two_stage_pingpong_cp_async(
   }
 
   // Check if any loop cp.async / commit_group reaches `w_idx` (either within the same iteration or
-  // across the loop backedge when `w_idx` sits at the top of `lp.header`) across intervening MMA
-  // or >= 8 FP compute instructions (rejecting immediate commit->wait drains even across backedges).
+  // across the loop backedge when `w_idx` sits at the top of `lp.header` and prologue left a stage
+  // in flight) across intervening MMA or >= 8 FP compute instructions.
   for prod_idx in producer_idxs {
-    let ranges = {
-      let intra = intervening_path_ranges(kernel, &lp.body, lp.header, prod_idx, w_idx);
-      if intra.is_empty() {
-        backedge_path_ranges(kernel, &lp.body, lp.header, prod_idx, w_idx)
-      } else {
-        intra
-      }
+    let intra = intervening_path_ranges(kernel, &lp.body, lp.header, prod_idx, w_idx);
+    let ranges = if !intra.is_empty() {
+      intra
+    } else if pro_in_flight > 0 || pro_loop {
+      backedge_path_ranges(kernel, &lp.body, lp.header, prod_idx, w_idx)
+    } else {
+      Vec::new()
     };
     if ranges.is_empty() {
       continue;
     }
     let mut has_mma = false;
     let mut fp_ops = 0usize;
-    for &(start, end) in &ranges {
+    let mut drained_early = false;
+    'scan: for &(start, end) in &ranges {
       for k in start..end {
         let i = &kernel.instructions[k];
-        if i.is_cp_async()
-          || (i.opcode == "cp"
-            && i.has_mod("async")
-            && (i.has_mod("commit_group") || i.has_mod("wait_group") || i.has_mod("wait_all")))
-        {
+        if cp_async_wait_group_n(i) == Some(0) {
+          drained_early = true;
+          break 'scan;
+        }
+        if i.is_cp_async() || is_cp_async_commit(i) || cp_async_wait_group_n(i).is_some() {
           has_mma = false;
           fp_ops = 0;
         } else if matches!(i.opcode, "mma" | "wgmma" | "tcgen05" | "tcgen06") {
@@ -310,7 +363,7 @@ fn is_two_stage_pingpong_cp_async(
         }
       }
     }
-    if has_mma || fp_ops >= 8 {
+    if !drained_early && (has_mma || fp_ops >= 8) {
       return true;
     }
   }
@@ -676,7 +729,7 @@ fn barrier_matches_at_wait<'a>(
 }
 
 /// Blocks outside `loop_body` that can reach `header` via predecessors without re-entering `loop_body`.
-fn blocks_reaching_header_outside_loop(
+pub(crate) fn blocks_reaching_header_outside_loop(
   kernel: &KernelIr<'_>,
   loop_body: &BTreeSet<usize>,
   header: usize,
@@ -738,25 +791,8 @@ impl Rule for ExcessiveBarSyncRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
-    let cta_threads = kernel.directives.threads_per_cta().map(i64::from);
-    let is_cta_bar = |i: &Instruction<'_>| {
-      if !matches!(i.opcode, "bar" | "barrier") || !i.has_mod("sync") || i.has_mod("warp") {
-        return false;
-      }
-      match i.operands.len() {
-        0 | 1 => true,
-        _ => match (
-          i.operands.first().and_then(|o| o.as_i64()),
-          i.operands.get(1).and_then(|o| o.as_i64()),
-          cta_threads,
-        ) {
-          // Require a constant barrier ID so Mosaic GPU dynamic warpgroup syncs (`bar.sync %r_wg, 128`)
-          // on 128-thread CTAs are not miscounted as full-CTA barriers, while named `bar.sync 1, 256` are caught.
-          (Some(_), Some(cnt), Some(cta)) => cnt == cta,
-          _ => false,
-        },
-      }
-    };
+    let cta_threads = kernel.directives.threads_per_cta();
+    let is_cta_bar = |i: &Instruction<'_>| classify_cta_barrier(i, cta_threads).is_some_and(|(_, full)| full);
 
     let mut prologue_dup_bar: Option<&Instruction<'_>> = None;
     for block in &kernel.blocks {
@@ -790,6 +826,37 @@ impl Rule for ExcessiveBarSyncRule {
             }
           }
           prev_bar = Some((cur_id, cur_pred));
+        } else if let Some((_, Some((preg, _)))) = prev_bar {
+          let clobbers_pred = inst.dst_regs().contains(&preg);
+          if clobbers_pred
+            || matches!(
+              inst.opcode,
+              "ld"
+                | "st"
+                | "cp"
+                | "atom"
+                | "red"
+                | "mma"
+                | "wgmma"
+                | "tcgen05"
+                | "tcgen06"
+                | "ldmatrix"
+                | "stmatrix"
+                | "mbarrier"
+                | "fence"
+                | "membar"
+                | "call"
+                | "tensormap"
+                | "multimem"
+                | "bar"
+                | "barrier"
+                | "setmaxnreg"
+                | "clusterlaunchcontrol"
+                | "griddepcontrol"
+            )
+          {
+            prev_bar = None;
+          }
         } else if matches!(
           inst.opcode,
           "ld"
@@ -825,48 +892,54 @@ impl Rule for ExcessiveBarSyncRule {
       if is_mbarrier_spin_loop(kernel, lp) || has_nested_compute_loop(kernel, lp) {
         continue;
       }
-      // Count max CTA bar.sync along any acyclic path inside the loop (so mutually exclusive
-      // uniform branches are not double-counted).
+      // Count max CTA bar.sync and async waits along any acyclic path inside the loop
+      // so mutually exclusive branches are never double-counted.
       let mut blk_bar_counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+      let mut blk_cp_waits: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+      let mut blk_mbar_waits: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+      let mut blk_wgmma_waits: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
       let mut first_bar: Option<&Instruction<'_>> = None;
-      let mut cp_waits = 0usize;
-      let mut mbar_waits = 0usize;
-      let mut wgmma_waits = 0usize;
 
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
         }
         let mut cnt = 0usize;
+        let mut cp_w = 0usize;
+        let mut mb_w = 0usize;
+        let mut wg_w = 0usize;
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           if is_cta_bar(inst) {
             cnt += 1;
             if first_bar.is_none() {
               first_bar = Some(inst);
             }
-          } else if inst.opcode == "cp" && inst.has_mod("async") && inst.has_mod("wait_group") {
-            cp_waits += 1;
-          } else if inst.opcode == "mbarrier"
-            && (inst.has_mod("try_wait") || inst.has_mod("test_wait"))
-          {
-            mbar_waits += 1;
+          } else if cp_async_wait_group_n(inst).is_some() {
+            cp_w += 1;
+          } else if is_mbarrier_wait(inst) {
+            mb_w += 1;
           } else if inst.opcode == "wgmma" && inst.has_mod("wait_group") {
-            wgmma_waits += 1;
+            wg_w += 1;
           }
         }
         blk_bar_counts.insert(bid, cnt);
+        blk_cp_waits.insert(bid, cp_w);
+        blk_mbar_waits.insert(bid, mb_w);
+        blk_wgmma_waits.insert(bid, wg_w);
       }
-      let max_path_bars = max_loop_path_weight(kernel, lp, &blk_bar_counts);
-      // Also count nested mbarrier spin-wait loops directly owned by `lp` (at lp.depth + 1).
       for other in &kernel.loops {
         if other.header != lp.header
           && lp.body.contains(&other.header)
           && other.depth == lp.depth + 1
           && is_mbarrier_spin_loop(kernel, other)
         {
-          mbar_waits += 1;
+          *blk_mbar_waits.entry(other.header).or_insert(0) += 1;
         }
       }
+      let max_path_bars = max_loop_path_weight(kernel, lp, &blk_bar_counts);
+      let cp_waits = max_loop_path_weight(kernel, lp, &blk_cp_waits);
+      let mbar_waits = max_loop_path_weight(kernel, lp, &blk_mbar_waits);
+      let wgmma_waits = max_loop_path_weight(kernel, lp, &blk_wgmma_waits);
 
       let async_stages = cp_waits.max(mbar_waits).max(wgmma_waits);
       let effective_bars = if async_stages >= 2 {
@@ -941,24 +1014,33 @@ fn max_loop_path_weight(
     weights: &std::collections::HashMap<usize, usize>,
     visiting: &mut BTreeSet<usize>,
     memo: &mut std::collections::HashMap<usize, usize>,
-  ) -> usize {
+  ) -> (usize, bool) {
     if let Some(&cached) = memo.get(&u) {
-      return cached;
+      return (cached, false);
     }
     let own = weights.get(&u).copied().unwrap_or(0);
     visiting.insert(u);
     let mut best_child = 0usize;
+    let mut hit_cycle = false;
     for &s in &kernel.blocks[u].succs {
-      if s != lp.header && lp.body.contains(&s) && !visiting.contains(&s) {
-        best_child = best_child.max(dfs(s, kernel, lp, weights, visiting, memo));
+      if s != lp.header && lp.body.contains(&s) {
+        if visiting.contains(&s) {
+          hit_cycle = true;
+        } else {
+          let (w, cyc) = dfs(s, kernel, lp, weights, visiting, memo);
+          best_child = best_child.max(w);
+          hit_cycle |= cyc;
+        }
       }
     }
     visiting.remove(&u);
     let res = own + best_child;
-    memo.insert(u, res);
-    res
+    if !hit_cycle {
+      memo.insert(u, res);
+    }
+    (res, hit_cycle)
   }
   let mut visiting = BTreeSet::new();
   let mut memo = std::collections::HashMap::new();
-  dfs(lp.header, kernel, lp, weights, &mut visiting, &mut memo)
+  dfs(lp.header, kernel, lp, weights, &mut visiting, &mut memo).0
 }

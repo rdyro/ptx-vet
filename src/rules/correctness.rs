@@ -486,6 +486,50 @@ fn uninit_finding(rule_id: &str, kernel: &KernelIr<'_>, inst: &Instruction<'_>, 
   }
 }
 
+fn compute_post_dominators(kernel: &KernelIr<'_>) -> (Vec<u64>, usize) {
+  let nb = kernel.blocks.len();
+  let bwords = nb.div_ceil(64).max(1);
+  let mut pdom = vec![!0u64; nb * bwords];
+  let tail_mask = if nb.is_multiple_of(64) { !0u64 } else { (1u64 << (nb % 64)) - 1 };
+  for b in 0..nb {
+    pdom[b * bwords + bwords - 1] = tail_mask;
+    if kernel.blocks[b].succs.is_empty() {
+      pdom[b * bwords..(b + 1) * bwords].fill(0);
+      pdom[b * bwords + b / 64] = 1u64 << (b % 64);
+    }
+  }
+  let mut pchanged = true;
+  let mut piters = 0usize;
+  let mut acc = vec![0u64; bwords];
+  while pchanged && piters < nb.saturating_mul(2).max(64) {
+    pchanged = false;
+    piters += 1;
+    for &bid in kernel.rpo.iter().rev() {
+      let succs = &kernel.blocks[bid].succs;
+      if succs.is_empty() {
+        continue;
+      }
+      let s0 = succs[0] * bwords;
+      acc.copy_from_slice(&pdom[s0..s0 + bwords]);
+      for &s in &succs[1..] {
+        let srow = s * bwords;
+        for w in 0..bwords {
+          acc[w] &= pdom[srow + w];
+        }
+      }
+      acc[bid / 64] |= 1u64 << (bid % 64);
+      let row = bid * bwords;
+      for w in 0..bwords {
+        if acc[w] != pdom[row + w] {
+          pdom[row + w] = acc[w];
+          pchanged = true;
+        }
+      }
+    }
+  }
+  (pdom, bwords)
+}
+
 /// Detects warp/CTA collective `.sync` instructions predicated on a lane-divergent predicate.
 pub struct DivergentSyncHazardRule;
 
@@ -633,21 +677,16 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
     // Record non-predicate source registers separately from predicate so predicate divergence is always checked.
     let mut saw_tid_x = false;
     let mut saw_lane_seed = false;
-    let mut has_dst = false;
-    inst.for_each_dst_reg(|_| has_dst = true);
-    let skip_n = usize::from(has_dst && inst.opcode != "wgmma");
-    for op in inst.operands.iter().skip(skip_n) {
-      op.for_each_reg(|r| {
-        if r == "%tid.x" {
-          saw_tid_x = true;
-          saw_lane_seed = true;
-        } else if r == "%laneid" || (tid_y_varies && r == "%tid.y") || (tid_z_varies && r == "%tid.z") {
-          saw_lane_seed = true;
-        } else if let Some(id) = lookup(r, sc) {
-          use_data.push(id);
-        }
-      });
-    }
+    inst.for_each_data_src_reg(|r| {
+      if r == "%tid.x" {
+        saw_tid_x = true;
+        saw_lane_seed = true;
+      } else if r == "%laneid" || (tid_y_varies && r == "%tid.y") || (tid_z_varies && r == "%tid.z") {
+        saw_lane_seed = true;
+      } else if let Some(id) = lookup(r, sc) {
+        use_data.push(id);
+      }
+    });
     if saw_lane_seed {
       flags |= 1;
     }
@@ -778,49 +817,10 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
   // A sync block `c` is control-dependent on divergent branch `b` iff `c` does NOT post-dominate `b`
   // and is reachable from a proper subset of `b`'s successors without leaving `b`'s reconvergence region.
   if !div_branch_blocks.is_empty() && nb <= 512 {
-    let bwords = nb.div_ceil(64);
-    let mut pdom = vec![!0u64; nb * bwords];
-    let tail_mask = if nb.is_multiple_of(64) { !0u64 } else { (1u64 << (nb % 64)) - 1 };
-    for b in 0..nb {
-      pdom[b * bwords + bwords - 1] = tail_mask;
-      if kernel.blocks[b].succs.is_empty() {
-        for w in 0..bwords {
-          pdom[b * bwords + w] = 0;
-        }
-        pdom[b * bwords + b / 64] = 1u64 << (b % 64);
-      }
-    }
-    let mut pchanged = true;
-    let mut piters = 0usize;
-    let mut acc = vec![0u64; bwords];
-    while pchanged && piters < nb.saturating_mul(2).max(64) {
-      pchanged = false;
-      piters += 1;
-      for &bid in kernel.rpo.iter().rev() {
-        let succs = &kernel.blocks[bid].succs;
-        if succs.is_empty() {
-          continue;
-        }
-        let s0 = succs[0] * bwords;
-        acc.copy_from_slice(&pdom[s0..s0 + bwords]);
-        for &s in &succs[1..] {
-          let srow = s * bwords;
-          for w in 0..bwords {
-            acc[w] &= pdom[srow + w];
-          }
-        }
-        acc[bid / 64] |= 1u64 << (bid % 64);
-        let row = bid * bwords;
-        for w in 0..bwords {
-          if acc[w] != pdom[row + w] {
-            pdom[row + w] = acc[w];
-            pchanged = true;
-          }
-        }
-      }
-    }
+    let (pdom, bwords) = compute_post_dominators(kernel);
 
-    // For each divergent branch `b`, walk from each successor stopping at any post-dominator of `b`.
+    // For each divergent branch `b`, walk from each successor stopping at any post-dominator of `b`
+    // (allowing `s == b` so single-block divergent self-loops are inspected!).
     let mut visited = vec![false; nb];
     let mut stack = Vec::new();
     for (b, preg) in div_branch_blocks {
@@ -828,7 +828,7 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
       visited.fill(false);
       stack.clear();
       for &s in &kernel.blocks[b].succs {
-        if (pdom[brow + s / 64] & (1u64 << (s % 64))) == 0 && !visited[s] {
+        if (s == b || (pdom[brow + s / 64] & (1u64 << (s % 64))) == 0) && !visited[s] {
           visited[s] = true;
           stack.push(s);
         }
@@ -1416,9 +1416,6 @@ impl Rule for UnguardedGmemTailOobRule {
       }
       // `setp` only represents a dynamic tensor-dimension bounds check when BOTH compared operands
       // are non-immediate registers (e.g. `setp.lt.u32 %p, %col, %N`), not a constant CTA role
-      // dispatch (`setp.lt.u32 %p, %bid, 16`).
-      // `setp` only represents a dynamic tensor-dimension bounds check when BOTH compared operands
-      // are non-immediate registers (e.g. `setp.lt.u32 %p, %col, %N`), not a constant CTA role
       // dispatch (`setp.lt.u32 %p, %bid, 16`). For chained `setp.<cmp>.<boolOp> %p, a, b, %q`,
       // preserve any bounds-check taint carried by the chained predicate operand `%q`.
       if inst.opcode == "ld" && inst.state_space != StateSpace::Param {
@@ -1548,42 +1545,7 @@ impl Rule for UnguardedGmemTailOobRule {
       }
     }
 
-    let mut pdom = vec![!0u64; nb * bwords];
-    for b in 0..nb {
-      pdom[b * bwords + bwords - 1] = tail_mask;
-      if kernel.blocks[b].succs.is_empty() {
-        pdom[b * bwords..(b + 1) * bwords].fill(0);
-        pdom[b * bwords + b / 64] = 1u64 << (b % 64);
-      }
-    }
-    let mut pchanged = true;
-    let mut piters = 0usize;
-    while pchanged && piters < nb.saturating_mul(2).max(64) {
-      pchanged = false;
-      piters += 1;
-      for &bid in kernel.rpo.iter().rev() {
-        let succs = &kernel.blocks[bid].succs;
-        if succs.is_empty() {
-          continue;
-        }
-        let s0 = succs[0] * bwords;
-        acc.copy_from_slice(&pdom[s0..s0 + bwords]);
-        for &s in &succs[1..] {
-          let srow = s * bwords;
-          for w in 0..bwords {
-            acc[w] &= pdom[srow + w];
-          }
-        }
-        acc[bid / 64] |= 1u64 << (bid % 64);
-        let row = bid * bwords;
-        for w in 0..bwords {
-          if acc[w] != pdom[row + w] {
-            pdom[row + w] = acc[w];
-            pchanged = true;
-          }
-        }
-      }
-    }
+    let (pdom, _) = compute_post_dominators(kernel);
 
     // 3. Block `c` is control-guarded by conditional branch `b` iff `b` strictly dominates `c`,
     //    `c` does NOT post-dominate `b` (excludes loop exits & normal join points), AND `c` is
@@ -1873,7 +1835,7 @@ impl Rule for U32GmemOffsetOverflowRule {
         } else if op_reg_is_cta_small(1, state) && shift_opt.is_some_and(|s| (0..=8).contains(&s)) {
           dst_taint |= CTA_SMALL;
         }
-      } else if inst.opcode == "cvt" && inst.modifiers.iter().any(|&m| matches!(m, "u64" | "s64")) {
+      } else if inst.opcode == "cvt" && matches!(inst.dtype, Some(crate::ir::DataType::U64 | crate::ir::DataType::S64)) {
         let t1 = op_taint(1, state);
         if (t1 & MUL32_BYTE) != 0 {
           dst_taint |= WIDE_BYTE | WIDE_ELEM;
@@ -1881,8 +1843,8 @@ impl Rule for U32GmemOffsetOverflowRule {
           dst_taint |= WIDE_ELEM;
         }
       } else if matches!(inst.opcode, "mul" | "mad") && inst.has_exact_mod("wide") && bits == 32 {
-        // `mul/mad.wide` performs the byte-scaling multiplication in 64-bit, so any prior 32-bit
-        // dynamic product wraps at 2^32 elements (`WIDE_ELEM` Warn), not 4 GB bytes.
+        // `mul/mad.wide` performs byte scaling in 64-bit, so a prior 32-bit product wraps at 2^32
+        // elements (`WIDE_ELEM` Warn), not at 4 GB bytes (`WIDE_BYTE` Reject).
         let t12 = op_taint(1, state) | op_taint(2, state);
         if (t12 & (MUL32_DYN | MUL32_BYTE)) != 0 {
           dst_taint |= WIDE_ELEM;
@@ -2038,7 +2000,7 @@ impl Rule for NamedBarrierInvalidRule {
     for inst in &kernel.instructions {
       if !matches!(inst.opcode, "bar" | "barrier")
         || inst.has_exact_mod("warp")
-        || inst.has_exact_mod("cta")
+        || inst.has_exact_mod("cluster")
         || (!inst.has_mod("sync") && !inst.has_mod("arrive"))
       {
         continue;
@@ -2120,48 +2082,74 @@ impl Rule for LoopPtrRegClobberRule {
     if kernel.loops.is_empty() || kernel.scoped_regs.num_regs == 0 {
       return Vec::new();
     }
-    let lookup = |r: &str, sc: usize| -> Option<usize> {
-      if !r.starts_with('%') || r == "_" || is_ptx_special_reg(r) {
-        return None;
+    let lookup = |r: &str, sc: usize| -> Option<usize> { kernel.scoped_regs.lookup(r, sc) };
+    let kills_reg = |idx: usize, reg_id: usize| -> bool {
+      let inst = &kernel.instructions[idx];
+      if inst.predicate.is_some() {
+        return false;
       }
-      kernel.scoped_regs.lookup(r, sc)
+      let sc = kernel.inst_scopes[idx];
+      let mut w = false;
+      inst.for_each_dst_reg(|d| {
+        if lookup(d, sc) == Some(reg_id) {
+          w = true;
+        }
+      });
+      w
     };
-    let is_non_ptr_clobber_op = |inst: &Instruction<'_>| -> bool {
+    let is_uncond_non_ptr_op = |inst: &Instruction<'_>| -> bool {
       matches!(
         inst.opcode,
-        "and"
-          | "or"
-          | "shl"
-          | "shr"
-          | "mul"
-          | "fma"
-          | "prmt"
-          | "lop3"
-          | "cvt"
-          | "shfl"
-          | "ldmatrix"
-          | "rcp"
-          | "sin"
-          | "cos"
-          | "ex2"
-          | "sqrt"
-          | "min"
-          | "max"
-          | "abs"
-          | "neg"
-      )
+        "ldmatrix" | "shfl" | "prmt" | "rcp" | "sin" | "cos" | "ex2" | "sqrt" | "abs" | "neg" | "fma"
+      ) || (matches!(inst.opcode, "add" | "sub" | "mul" | "mad" | "min" | "max")
+        && inst.dtype.is_some_and(crate::ir::DataType::is_float))
+    };
+    let is_int_clobber_op = |inst: &Instruction<'_>| -> bool {
+      if matches!(inst.opcode, "lop3" | "cvt" | "mul" | "shr") {
+        return true;
+      }
+      if inst.opcode == "and" {
+        // Exempt power-of-2 ring-buffer wrap masks (`and %ptr, %tmp, 2^k - 1`).
+        let is_ring_mask = inst
+          .operands
+          .get(2)
+          .and_then(Operand::as_i64)
+          .is_some_and(|c| c > 0 && (c & (c + 1)) == 0);
+        return !is_ring_mask;
+      }
+      false
     };
 
     for lp in &kernel.loops {
       if crate::rules::pipeline::is_mbarrier_spin_loop(kernel, lp) {
         continue;
       }
-      // 1. Collect registers written inside `lp.body` by a non-pointer op that does NOT reference itself.
-      let mut cand_clobbers: Vec<(usize, usize, &str)> = Vec::new(); // (reg_id, inst_idx, reg_name)
+      let mut pre_def_regs: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+      for &r in &kernel.entry_defined_regs {
+        if let Some(id) = lookup(r, 0) {
+          pre_def_regs.insert(id);
+        }
+      }
+      for (bid, b) in kernel.blocks.iter().enumerate() {
+        if lp.body.contains(&bid) {
+          continue;
+        }
+        for idx in b.inst_range.clone() {
+          let sc = kernel.inst_scopes[idx];
+          kernel.instructions[idx].for_each_dst_reg(|d| {
+            if let Some(id) = lookup(d, sc) {
+              pre_def_regs.insert(id);
+            }
+          });
+        }
+      }
+
+      let mut cand_clobbers: Vec<(usize, usize, &str)> = Vec::new();
       for &bid in &lp.body {
         for idx in kernel.blocks[bid].inst_range.clone() {
           let inst = &kernel.instructions[idx];
-          if !is_non_ptr_clobber_op(inst) {
+          let uncond_non_ptr = is_uncond_non_ptr_op(inst);
+          if !uncond_non_ptr && !is_int_clobber_op(inst) {
             continue;
           }
           let sc = kernel.inst_scopes[idx];
@@ -2169,15 +2157,21 @@ impl Rule for LoopPtrRegClobberRule {
             let Some(did) = lookup(d, sc) else {
               return;
             };
-            let mut self_ref = false;
-            inst.for_each_src_reg(|s| {
-              if lookup(s, sc) == Some(did) {
-                self_ref = true;
-              }
-            });
-            if !self_ref {
-              cand_clobbers.push((did, idx, d));
+            if !pre_def_regs.contains(&did) {
+              return;
             }
+            if !uncond_non_ptr {
+              let mut self_ref = false;
+              inst.for_each_src_reg(|s| {
+                if lookup(s, sc) == Some(did) {
+                  self_ref = true;
+                }
+              });
+              if self_ref {
+                return;
+              }
+            }
+            cand_clobbers.push((did, idx, d));
           });
         }
       }
@@ -2185,79 +2179,50 @@ impl Rule for LoopPtrRegClobberRule {
         continue;
       }
 
-      // 2. For each candidate clobber, verify:
-      //    (a) `reg_id` is used as a memory address base along a path from `lp.header` BEFORE any
-      //        unconditional def of `reg_id` in `lp.body` (i.e. truly live-in to the loop as a pointer), AND
-      //    (b) the clobbering write at `clobber_idx` can reach a loop backedge into `lp.header`
-      //        without `reg_id` being unconditionally redefined along the way.
+      let mut live_in_cache: FastHashMap<usize, bool> = FastHashMap::default();
       for (reg_id, clobber_idx, reg_name) in cand_clobbers {
-        // Check (a): DFS/BFS from `lp.header` within `lp.body`, stopping a branch on unconditional def of `reg_id`.
-        let mut live_in_mem_use = false;
-        let mut visited = std::collections::BTreeSet::new();
-        let mut q = std::collections::VecDeque::new();
-        visited.insert(lp.header);
-        q.push_back(lp.header);
-        'bfs_use: while let Some(bid) = q.pop_front() {
-          let mut killed = false;
-          for idx in kernel.blocks[bid].inst_range.clone() {
-            let inst = &kernel.instructions[idx];
-            let sc = kernel.inst_scopes[idx];
-            if matches!(inst.opcode, "ld" | "st" | "ldmatrix" | "stmatrix" | "cp" | "atom" | "red") {
-              for op in &inst.operands {
-                if let Operand::Mem { regs, .. } = op {
-                  if regs.iter().any(|&r| lookup(r, sc) == Some(reg_id)) {
-                    live_in_mem_use = true;
-                    break 'bfs_use;
+        let live_in_mem_use = *live_in_cache.entry(reg_id).or_insert_with(|| {
+          let mut found = false;
+          let mut visited = std::collections::BTreeSet::new();
+          let mut q = std::collections::VecDeque::new();
+          visited.insert(lp.header);
+          q.push_back(lp.header);
+          'bfs_use: while let Some(bid) = q.pop_front() {
+            let mut killed = false;
+            for idx in kernel.blocks[bid].inst_range.clone() {
+              let inst = &kernel.instructions[idx];
+              let sc = kernel.inst_scopes[idx];
+              if matches!(inst.opcode, "ld" | "st" | "ldmatrix" | "stmatrix" | "cp" | "atom" | "red") {
+                for op in &inst.operands {
+                  if let Operand::Mem { base: Some(b), .. } = op {
+                    if lookup(b, sc) == Some(reg_id) {
+                      found = true;
+                      break 'bfs_use;
+                    }
                   }
                 }
               }
-            }
-            if inst.predicate.is_none() {
-              let mut writes_reg = false;
-              inst.for_each_dst_reg(|d| {
-                if lookup(d, sc) == Some(reg_id) {
-                  writes_reg = true;
-                }
-              });
-              if writes_reg {
+              if kills_reg(idx, reg_id) {
                 killed = true;
                 break;
               }
             }
-          }
-          if !killed {
-            for &s in &kernel.blocks[bid].succs {
-              if s != lp.header && lp.body.contains(&s) && visited.insert(s) {
-                q.push_back(s);
+            if !killed {
+              for &s in &kernel.blocks[bid].succs {
+                if s != lp.header && lp.body.contains(&s) && visited.insert(s) {
+                  q.push_back(s);
+                }
               }
             }
           }
-        }
+          found
+        });
         if !live_in_mem_use {
           continue;
         }
 
-        // Check (b): from `clobber_idx + 1`, can the clobbered value reach a backedge to `lp.header`
-        // without an unconditional overwrite of `reg_id`?
         let cb = kernel.instructions[clobber_idx].block_id;
-        let mut killed_in_cb = false;
-        for idx in (clobber_idx + 1)..kernel.blocks[cb].inst_range.end {
-          let inst = &kernel.instructions[idx];
-          if inst.predicate.is_none() {
-            let sc = kernel.inst_scopes[idx];
-            let mut writes_reg = false;
-            inst.for_each_dst_reg(|d| {
-              if lookup(d, sc) == Some(reg_id) {
-                writes_reg = true;
-              }
-            });
-            if writes_reg {
-              killed_in_cb = true;
-              break;
-            }
-          }
-        }
-        if killed_in_cb {
+        if ((clobber_idx + 1)..kernel.blocks[cb].inst_range.end).any(|idx| kills_reg(idx, reg_id)) {
           continue;
         }
         let mut reaches_backedge = false;
@@ -2276,23 +2241,7 @@ impl Rule for LoopPtrRegClobberRule {
           let Some(bid) = q2.pop_front() else {
             break;
           };
-          let mut killed = false;
-          for idx in kernel.blocks[bid].inst_range.clone() {
-            let inst = &kernel.instructions[idx];
-            if inst.predicate.is_none() {
-              let sc = kernel.inst_scopes[idx];
-              let mut writes_reg = false;
-              inst.for_each_dst_reg(|d| {
-                if lookup(d, sc) == Some(reg_id) {
-                  writes_reg = true;
-                }
-              });
-              if writes_reg {
-                killed = true;
-                break;
-              }
-            }
-          }
+          let killed = kernel.blocks[bid].inst_range.clone().any(|idx| kills_reg(idx, reg_id));
           if !killed {
             for &s in &kernel.blocks[bid].succs {
               if s == lp.header {

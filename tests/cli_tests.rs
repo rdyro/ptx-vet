@@ -158,8 +158,19 @@ fn cli_flags_exit_codes_and_precedence() {
   // --warp-report on non-PTX input exits 2; mutually exclusive --warp-report + --diff-layout exits 2
   let (rc_garbage, _, _) = run_cli(&["--warp-report", "-"], Some("// not ptx\n"));
   assert_eq!(rc_garbage, 2);
+  let (rc_alloc_empty, _, _) = run_cli(&["--alloc-regs", "-"], Some("// not ptx\n"));
+  assert_eq!(rc_alloc_empty, 2);
   let (rc_mutex, _, _) = run_cli(&["--warp-report", "--diff-layout", tmp_a.to_str().unwrap(), tmp_a.to_str().unwrap()], None);
   assert_eq!(rc_mutex, 2);
+  let (rc_ptxas_rep, _, _) = run_cli(&["--ptxas", "--warp-report", tmp_a.to_str().unwrap()], None);
+  assert_eq!(rc_ptxas_rep, 2);
+  let (rc_only_en, _, _) = run_cli(&["--only", "local-mem-spill", "--enable", "accidental-fp64", tmp_a.to_str().unwrap()], None);
+  assert_eq!(rc_only_en, 2);
+  let (rc_j4, _, _) = run_cli(&["-j4", "--no-color", pass_file.to_str().unwrap()], None);
+  assert_eq!(rc_j4, 0);
+  let (rc_diff_stdin, out_diff_stdin, _) = run_cli(&["--diff-layout", "-", tmp_a.to_str().unwrap()], Some(ptx_a));
+  assert_eq!(rc_diff_stdin, 0, "diff-layout stdin stdout={out_diff_stdin}");
+  assert!(out_diff_stdin.contains("LAYOUT MATCH"));
 
   let _ = std::fs::remove_file(&tmp_a);
   let _ = std::fs::remove_file(&tmp_b);

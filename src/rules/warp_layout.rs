@@ -1,6 +1,6 @@
 use crate::ir::KernelIr;
 use crate::rules::{ArchContext, Finding, Rule, Severity};
-use crate::warp_sim::analyze_warp_smem;
+use crate::warp_sim::{analyze_warp_smem, probe_warps};
 
 /// 32-lane warp address evaluator checking exact SMEM bank conflicts and vector/matrix alignment.
 pub struct SmemBankConflictSimRule;
@@ -21,17 +21,7 @@ impl Rule for SmemBankConflictSimRule {
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
     let cta_threads = kernel.directives.threads_per_cta().unwrap_or(0);
-    // Probe warp 0 first; in warp-specialized CTAs (warp 0 = producer), also probe consumer warp 4
-    // (>=160 threads) or warp 1 (64..159 threads) unless an earlier warp already hit a Reject.
-    let mut probes = [0u32; 3];
-    let mut n_probes = 1usize;
-    if cta_threads >= 160 {
-      probes[n_probes] = 4;
-      n_probes += 1;
-    } else if cta_threads >= 64 {
-      probes[n_probes] = 1;
-      n_probes += 1;
-    }
+    let (probes, n_probes) = probe_warps(cta_threads);
     let mut first_warn: Option<Vec<Finding>> = None;
     for &wid in &probes[..n_probes] {
       let report = analyze_warp_smem(kernel, wid);
@@ -54,7 +44,7 @@ fn findings_for_report(rule_id: &str, kernel: &KernelIr<'_>, report: &crate::war
 
   // 1. Misaligned matrix or vector SMEM access (always Reject).
   if let Some(bad) = report.accesses.iter().find(|a| a.misaligned_lanes > 0) {
-    let align = if bad.is_matrix { 16 } else { bad.bytes_per_lane.min(16) };
+    let align = bad.bytes_per_lane.min(16);
     let inst_str = kernel.instructions[bad.inst_idx].format_short();
     return vec![Finding {
       rule_id: rule_id.into(),

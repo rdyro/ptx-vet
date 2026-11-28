@@ -151,4 +151,61 @@ fn scoped_reg_collision_catches_helper_clobber_and_allows_declared_outs_and_loca
     "locally shadowed helper reg must pass cleanly: {:?}",
     rep_shadow.findings
   );
+
+  // 3. Space-separated `out: %r20, %r21` and internal-loop `@helper` (loop-live `%r54` not live after `@endhelper`).
+  let internal_loop_helper = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry helper_loop(.param .u64 p_out)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<16>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p_out];
+  mov.u32 %r2, 0;
+  // @helper acc_loop out: %r2, %r3
+  mov.u32 %r5, 0;
+L_h:
+  add.u32 %r2, %r2, %r5;
+  add.u32 %r5, %r5, 1;
+  setp.lt.u32 %p0, %r5, 8;
+  @%p0 bra L_h;
+  mov.u32 %r3, %r2;
+  // @endhelper
+  add.u32 %r6, %r2, %r3;
+  st.global.u32 [%rd0], %r6;
+  ret;
+}
+"#;
+  let rep_loop = vet_ptx(internal_loop_helper, &VetOptions::default()).unwrap();
+  assert!(
+    !rep_loop.findings.iter().any(|f| f.rule_id == "scoped-reg-collision"),
+    "internal-loop scratch %r5 not live after @endhelper must not false-positive: {:?}",
+    rep_loop.findings
+  );
+
+  // 4. Allocator preserves `.reg .v4` vector decls and handles `.loc` + `.callprototype` cleanly.
+  let vec_and_loc = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry vec_loc_k(.param .u64 p_out)
+.reqntid 128, 1, 1
+{
+  .reg .v4 .u32 %qv;
+  .reg .u32 %a, %b;
+  .reg .u64 %rd0;
+  .loc 1 10 0 // comment with { brace
+  ld.param.u64 %rd0, [p_out];
+  mov.u32 %a, %tid.x;
+  add.u32 %b, %a, 1;
+  st.global.u32 [%rd0], %b;
+  ret;
+}
+"#;
+  let alloc_v = allocate_registers(vec_and_loc).expect("vec + .loc allocation should succeed");
+  assert!(alloc_v.output_ptx.contains(".reg .v4 .u32 %qv;"), "vector reg decl must be preserved:\n{}", alloc_v.output_ptx);
+  assert!(!alloc_v.output_ptx.contains("%a"), "scalar %a should still be allocated:\n{}", alloc_v.output_ptx);
 }

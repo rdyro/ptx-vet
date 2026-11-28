@@ -1,15 +1,12 @@
 //! Static SMEM stage-liveness timeline and multi-stage `cp.async` ring race verifier
 //! (`--stage-report` and `smem-stage-race`).
-//!
-//! Models prologue `cp.async.commit_group` depth, per-loop `CP_ASYNC -> COMMIT -> WAIT(N) -> BAR -> CONSUME`
-//! FIFO group lifecycles, and named vs full-CTA barrier coverage across loop iterations to print a readable
-//! stage-liveness timeline and catch ring-synchronization bugs before touching hardware.
-
-use std::collections::{BTreeSet, VecDeque};
 
 use crate::ir::{Instruction, KernelIr, NaturalLoop, StateSpace};
 use crate::report::json_escape;
-use crate::rules::pipeline::is_mbarrier_spin_loop;
+use crate::rules::pipeline::{
+  blocks_reaching_header_outside_loop, classify_cta_barrier, cp_async_wait_group_n,
+  is_cp_async_commit, is_mbarrier_spin_loop, is_mbarrier_wait,
+};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
 #[derive(Debug, Clone)]
@@ -54,74 +51,10 @@ pub struct StageTimelineReport {
   pub hazards: Vec<StageHazard>,
 }
 
-fn is_commit_group(i: &Instruction<'_>) -> bool {
-  i.opcode == "cp" && i.has_mod("async") && !i.has_mod("bulk") && i.has_mod("commit_group")
-}
-
-fn wait_group_n(i: &Instruction<'_>) -> Option<usize> {
-  if i.opcode != "cp" || !i.has_mod("async") || i.has_mod("bulk") {
-    return None;
-  }
-  if i.has_mod("wait_all") {
-    return Some(0);
-  }
-  if i.has_mod("wait_group") {
-    return i.operands.first().and_then(|o| o.as_i64()).and_then(|n| usize::try_from(n).ok());
-  }
-  None
-}
-
-fn classify_barrier(i: &Instruction<'_>, cta_threads: u32) -> Option<(String, bool)> {
-  if !matches!(i.opcode, "bar" | "barrier") || !i.has_mod("sync") || i.has_exact_mod("warp") {
-    return None;
-  }
-  let id_str = i.operands.first().map_or_else(
-    || "0".to_string(),
-    |o| {
-      let mut s = String::new();
-      o.format(&mut s);
-      s
-    },
-  );
-  if i.operands.len() <= 1 {
-    return Some((format!("bar.sync({id_str})"), true));
-  }
-  let cnt = i.operands.get(1).and_then(|o| o.as_i64());
-  let full_cta = cnt.is_some_and(|c| c == i64::from(cta_threads));
-  let label = match cnt {
-    Some(c) => format!("bar.sync({id_str},{c})"),
-    None => format!("bar.sync({id_str},dyn)"),
-  };
-  Some((label, full_cta))
-}
-
-fn blocks_reaching_header_outside(
-  kernel: &KernelIr<'_>,
-  loop_body: &BTreeSet<usize>,
-  header: usize,
-) -> BTreeSet<usize> {
-  let mut visited = BTreeSet::new();
-  let mut q = VecDeque::new();
-  for &p in &kernel.blocks[header].preds {
-    if !loop_body.contains(&p) && visited.insert(p) {
-      q.push_back(p);
-    }
-  }
-  while let Some(u) = q.pop_front() {
-    for &p in &kernel.blocks[u].preds {
-      if !loop_body.contains(&p) && visited.insert(p) {
-        q.push_back(p);
-      }
-    }
-  }
-  visited
-}
-
-/// Conservatively compute the maximum number of committed `cp.async` groups that can be in flight
-/// when entering `lp.header` from outside `lp.body` (handles both straight-line prologues and
-/// prologue prefetch loops).
-fn estimate_prologue_in_flight(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> (usize, bool) {
-  let pre_blocks = blocks_reaching_header_outside(kernel, &lp.body, lp.header);
+/// Conservatively compute `(max_in_flight_groups, has_undrained_prologue_loop_commit)` entering
+/// `lp.header` from outside `lp.body`, properly resetting on prologue `wait_all`/`wait_group 0`.
+pub(crate) fn estimate_prologue_in_flight(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> (usize, bool) {
+  let pre_blocks = blocks_reaching_header_outside_loop(kernel, &lp.body, lp.header);
   if pre_blocks.is_empty() {
     return (0, false);
   }
@@ -135,45 +68,51 @@ fn estimate_prologue_in_flight(kernel: &KernelIr<'_>, lp: &NaturalLoop) -> (usiz
     order.extend(pre_blocks.iter().copied());
   }
 
-  // Track max in-flight committed groups leaving each prologue block in RPO order.
   let mut out_in_flight = vec![0usize; kernel.blocks.len()];
-  let mut has_prologue_loop_commit = false;
+  let mut out_loop_commit = vec![false; kernel.blocks.len()];
   for &bid in &order {
-    let mut cur = kernel.blocks[bid]
-      .preds
-      .iter()
-      .filter(|p| pre_blocks.contains(p))
-      .map(|&p| out_in_flight[p])
-      .max()
-      .unwrap_or(0);
+    let mut cur = 0usize;
+    let mut cur_loop = false;
+    for &p in &kernel.blocks[bid].preds {
+      if pre_blocks.contains(&p) {
+        cur = cur.max(out_in_flight[p]);
+        cur_loop |= out_loop_commit[p];
+      }
+    }
     let in_pre_loop = kernel.blocks[bid].loop_depth > lp.depth.saturating_sub(1);
     for idx in kernel.blocks[bid].inst_range.clone() {
       let inst = &kernel.instructions[idx];
-      if is_commit_group(inst) {
+      if is_cp_async_commit(inst) {
         cur = cur.saturating_add(1);
         if in_pre_loop {
-          has_prologue_loop_commit = true;
+          cur_loop = true;
         }
-      } else if let Some(n) = wait_group_n(inst) {
+      } else if let Some(n) = cp_async_wait_group_n(inst) {
         cur = cur.min(n);
+        if n == 0 {
+          cur_loop = false;
+        }
       }
     }
     out_in_flight[bid] = cur;
+    out_loop_commit[bid] = cur_loop;
   }
 
-  let entering = kernel.blocks[lp.header]
-    .preds
-    .iter()
-    .filter(|p| pre_blocks.contains(p))
-    .map(|&p| out_in_flight[p])
-    .max()
-    .unwrap_or(0);
-  (entering, has_prologue_loop_commit)
+  let mut entering = 0usize;
+  let mut has_loop = false;
+  for &p in &kernel.blocks[lp.header].preds {
+    if pre_blocks.contains(&p) {
+      entering = entering.max(out_in_flight[p]);
+      has_loop |= out_loop_commit[p];
+    }
+  }
+  (entering, has_loop)
 }
 
 /// Analyze all `cp.async` loops in `kernel`, producing per-loop stage-liveness timelines and race hazards.
 pub fn analyze_stage_timeline(kernel: &KernelIr<'_>) -> StageTimelineReport {
-  let cta_threads = kernel.directives.threads_per_cta().unwrap_or(256);
+  let cta_threads_opt = kernel.directives.threads_per_cta();
+  let cta_threads = cta_threads_opt.unwrap_or(256);
   let mut rep = StageTimelineReport {
     kernel: kernel.name.to_string(),
     threads_per_cta: cta_threads,
@@ -192,7 +131,6 @@ pub fn analyze_stage_timeline(kernel: &KernelIr<'_>) -> StageTimelineReport {
     if is_mbarrier_spin_loop(kernel, lp) {
       continue;
     }
-    // Check whether this loop directly owns `cp.async` ops (at `lp.depth`).
     let loop_blocks: Vec<usize> = kernel
       .rpo
       .iter()
@@ -207,11 +145,23 @@ pub fn analyze_stage_timeline(kernel: &KernelIr<'_>) -> StageTimelineReport {
     if !has_own_cp {
       continue;
     }
-    let has_smem_read = loop_blocks.iter().any(|&bid| {
+    // Check SMEM consumer reads across the entire loop body (including nested compute loops).
+    let has_smem_read = lp.body.iter().any(|&bid| {
       kernel.instructions[kernel.blocks[bid].inst_range.clone()]
         .iter()
         .any(|i| i.opcode == "ldmatrix" || (i.opcode == "ld" && i.state_space == StateSpace::Shared))
     });
+    let nested_mbar_spin_headers: std::collections::BTreeSet<usize> = kernel
+      .loops
+      .iter()
+      .filter(|o| {
+        o.header != lp.header
+          && lp.body.contains(&o.header)
+          && o.depth == lp.depth + 1
+          && is_mbarrier_spin_loop(kernel, o)
+      })
+      .map(|o| o.header)
+      .collect();
 
     let hdr_blk = &kernel.blocks[lp.header];
     let header_label = hdr_blk.label.unwrap_or("<loop>").to_string();
@@ -249,6 +199,7 @@ pub fn analyze_stage_timeline(kernel: &KernelIr<'_>) -> StageTimelineReport {
     let mut waiting_for_bar_since_wait: Option<&Instruction<'_>> = None;
     let mut reported_wait_noop = false;
     let mut reported_uncommitted = false;
+    let mut reported_missing_bar = false;
 
     let flush_cp = |events: &mut Vec<TimelineEvent>, cnt: &mut usize, line: usize, live: usize| {
       if *cnt > 0 {
@@ -274,170 +225,252 @@ pub fn analyze_stage_timeline(kernel: &KernelIr<'_>) -> StageTimelineReport {
         }
       };
 
-    // Walk blocks in RPO order inside the loop to build the ordered stage timeline and check invariants.
-    // Note: if the loop has internal conditional branches around commits/waits, `in_flight` tracks
-    // the upper bound so we never false-reject conditional prefetch paths.
     let has_internal_branch = loop_blocks.len() > 1;
+    let mut loop_has_wait_all = false;
+    let mut loop_has_wait_group = false;
     for &bid in &loop_blocks {
       for idx in kernel.blocks[bid].inst_range.clone() {
         let inst = &kernel.instructions[idx];
-        if inst.is_cp_async() {
-          flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
-          if cp_batch_count == 0 {
-            cp_batch_line = inst.line;
-          }
-          cp_batch_count += 1;
-          if uncommitted_cp_inst.is_none() {
-            uncommitted_cp_inst = Some(inst);
-          }
-        } else if is_commit_group(inst) {
-          flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
-          flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
-          in_flight = in_flight.saturating_add(1);
-          max_in_flight = max_in_flight.max(in_flight);
-          commits_per_iter += 1;
-          uncommitted_cp_inst = None;
-          events.push(TimelineEvent {
-            line: inst.line,
-            kind: "COMMIT".into(),
-            detail: format!("live={in_flight}"),
-            in_flight_after: in_flight,
-          });
-        } else if let Some(n) = wait_group_n(inst) {
-          flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
-          flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
-          // Hazard 1: `cp.async` issued before `wait_group N` (N > 0) without a `commit_group`!
-          if let Some(ucp) = uncommitted_cp_inst {
-            if n > 0 && !reported_uncommitted && !has_internal_branch {
-              reported_uncommitted = true;
-              rep.hazards.push(StageHazard {
-                severity: Severity::Reject,
-                kind: "uncommitted-cp-async".into(),
-                line: inst.line,
-                loop_depth: lp.depth,
-                instruction: inst.format_short(),
-                detail: format!(
-                  "cp.async at line {} is followed by `cp.async.wait_group {n}` with no intervening `cp.async.commit_group`, so the new async batch is NOT tracked in the group FIFO.",
-                  ucp.line
-                ),
-                fix: "Emit `cp.async.commit_group;` immediately after each stage's `cp.async` batch before `wait_group`.".into(),
-              });
-            }
-          }
-          // Hazard 2: `wait_group N` (N >= 1) when total committed in-flight groups <= N (no-op wait!)
-          // inside a loop that consumes SMEM and either has an explicit prologue or waits before any loop commit.
-          if n >= 1
-            && has_smem_read
-            && !has_prologue_loop
-            && !has_internal_branch
-            && (prologue_in_flight > 0 || commits_per_iter == 0)
-            && in_flight <= n
-            && !reported_wait_noop
-          {
-            reported_wait_noop = true;
-            rep.hazards.push(StageHazard {
-              severity: Severity::Reject,
-              kind: "wait-group-exceeds-ring".into(),
-              line: inst.line,
-              loop_depth: lp.depth,
-              instruction: inst.format_short(),
-              detail: format!(
-                "`cp.async.wait_group {n}` executes with only {in_flight} committed group(s) in flight (prologue={prologue_in_flight}), making the wait a NO-OP and risking an immediate SMEM RAW race."
-              ),
-              fix: format!(
-                "Prefetch at least {} stage(s) in the prologue (or lower `wait_group` to < {in_flight}) so `wait_group {n}` actually retires the oldest stage.",
-                n + 1
-              ),
-            });
-          }
-          let retired = in_flight.saturating_sub(n);
-          in_flight = in_flight.min(n);
-          waits_per_iter += 1;
-          min_wait_group = Some(min_wait_group.map_or(n, |m| m.min(n)));
-          waiting_for_bar_since_wait = Some(inst);
-          events.push(TimelineEvent {
-            line: inst.line,
-            kind: format!("WAIT({n})"),
-            detail: format!("retire {retired}, live={in_flight}"),
-            in_flight_after: in_flight,
-          });
-        } else if let Some((bar_lbl, is_full_cta)) = classify_barrier(inst, cta_threads) {
-          flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
-          flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
-          if is_full_cta {
-            cta_bars_per_iter += 1;
-            waiting_for_bar_since_wait = None;
+        if cp_async_wait_group_n(inst).is_some() {
+          if inst.has_mod("wait_all") {
+            loop_has_wait_all = true;
           } else {
-            named_bars_per_iter += 1;
+            loop_has_wait_group = true;
           }
-          events.push(TimelineEvent {
-            line: inst.line,
-            kind: if is_full_cta { "CTA_BAR".into() } else { "NAMED_BAR".into() },
-            detail: bar_lbl,
-            in_flight_after: in_flight,
-          });
-        } else if inst.opcode == "mbarrier" && (inst.has_mod("try_wait") || inst.has_mod("test_wait")) {
-          flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
-          flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
-          waiting_for_bar_since_wait = None;
-          events.push(TimelineEvent {
-            line: inst.line,
-            kind: "MBAR_WAIT".into(),
-            detail: "mbarrier".into(),
-            in_flight_after: in_flight,
-          });
-        } else if inst.opcode == "ldmatrix"
-          || (inst.opcode == "ld" && inst.state_space == StateSpace::Shared)
-        {
-          flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
-          if let Some(w_inst) = waiting_for_bar_since_wait.take() {
-            if is_full_kernel && cta_threads > 32 && !has_internal_branch {
-              rep.hazards.push(StageHazard {
-                severity: Severity::Warn,
-                kind: "missing-bar-after-cp-wait".into(),
-                line: inst.line,
-                loop_depth: lp.depth,
-                instruction: inst.format_short(),
-                detail: format!(
-                  "Shared-memory consumer read at line {} follows `{}` (line {}) on a {}-thread CTA with no intervening full-CTA `bar.sync` (unsafe unless every warp reads only its own private cp.async bytes).",
-                  inst.line,
-                  w_inst.format_short(),
-                  w_inst.line,
-                  cta_threads
-                ),
-                fix: "Insert `bar.sync 0;` after `cp.async.wait_group` before cross-warp SMEM reads.".into(),
-              });
-            }
-          }
-          let kind = if inst.opcode == "ldmatrix" { "ldmatrix" } else { "ld.shared" };
-          if read_batch_count == 0 || read_batch_kind != kind {
-            flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
-            read_batch_line = inst.line;
-            read_batch_kind = kind;
-          }
-          read_batch_count += 1;
         }
       }
     }
+    // Run 2 iterations on single-block loops (pass 0 builds timeline + checks iter 0;
+    // pass 1 checks steady-state ring underflow & backedge missing-bar-after-cp-wait).
+    let passes = if has_internal_branch { 1 } else { 2 };
+    for pass in 0..passes {
+      let record = pass == 0;
+      for &bid in &loop_blocks {
+        // In multi-block loops, reset intra-block tracking at merge points so branches don't smear.
+        if has_internal_branch && kernel.blocks[bid].preds.len() > 1 {
+          uncommitted_cp_inst = None;
+          waiting_for_bar_since_wait = None;
+        }
+        // Account for nested `mbarrier.try_wait` spin loops directly preceded by `bid`.
+        if kernel.blocks[bid].preds.iter().any(|p| nested_mbar_spin_headers.contains(p)) {
+          waiting_for_bar_since_wait = None;
+          if record {
+            events.push(TimelineEvent {
+              line: kernel.blocks[bid]
+                .inst_range
+                .clone()
+                .next()
+                .map_or(header_line, |i| kernel.instructions[i].line),
+              kind: "MBAR_WAIT".into(),
+              detail: "mbarrier-spin".into(),
+              in_flight_after: in_flight,
+            });
+          }
+        }
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          let inst = &kernel.instructions[idx];
+          if inst.is_cp_async() {
+            if record {
+              flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
+              if cp_batch_count == 0 {
+                cp_batch_line = inst.line;
+              }
+              cp_batch_count += 1;
+            }
+            if uncommitted_cp_inst.is_none() {
+              uncommitted_cp_inst = Some(inst);
+            }
+          } else if inst.opcode == "cp" && inst.has_mod("async") && inst.has_mod("mbarrier") {
+            // `cp.async.mbarrier.arrive` commits pending cp.async ops to an mbarrier instead of commit_group.
+            if record {
+              flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
+              flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
+              events.push(TimelineEvent {
+                line: inst.line,
+                kind: "MBAR_ARRIVE".into(),
+                detail: "cp.async.mbarrier".into(),
+                in_flight_after: in_flight,
+              });
+            }
+            uncommitted_cp_inst = None;
+          } else if is_cp_async_commit(inst) {
+            if record {
+              flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
+              flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
+              commits_per_iter += 1;
+            }
+            in_flight = in_flight.saturating_add(1);
+            max_in_flight = max_in_flight.max(in_flight);
+            uncommitted_cp_inst = None;
+            if record {
+              events.push(TimelineEvent {
+                line: inst.line,
+                kind: "COMMIT".into(),
+                detail: format!("live={in_flight}"),
+                in_flight_after: in_flight,
+              });
+            }
+          } else if let Some(n) = cp_async_wait_group_n(inst) {
+            let is_wait_all = inst.has_mod("wait_all");
+            if record {
+              flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
+              flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
+            }
+            if is_wait_all {
+              // Per PTX ISA, `cp.async.wait_all` implicitly commits and drains all pending cp.async ops.
+              if uncommitted_cp_inst.is_some() {
+                in_flight = in_flight.saturating_add(1);
+                uncommitted_cp_inst = None;
+              }
+            } else if let Some(ucp) = uncommitted_cp_inst {
+              if n > 0 && !reported_uncommitted {
+                reported_uncommitted = true;
+                rep.hazards.push(StageHazard {
+                  severity: Severity::Reject,
+                  kind: "uncommitted-cp-async".into(),
+                  line: inst.line,
+                  loop_depth: lp.depth,
+                  instruction: inst.format_short(),
+                  detail: format!(
+                    "cp.async at line {} is followed by `cp.async.wait_group {n}` with no intervening `cp.async.commit_group`, so the new async batch is NOT tracked in the group FIFO.",
+                    ucp.line
+                  ),
+                  fix: "Emit `cp.async.commit_group;` immediately after each stage's `cp.async` batch before `wait_group`.".into(),
+                });
+              }
+            }
+            if n >= 1
+              && has_smem_read
+              && !has_prologue_loop
+              && !has_internal_branch
+              && (prologue_in_flight > 0 || commits_per_iter == 0 || pass == 1)
+              && in_flight <= n
+              && !reported_wait_noop
+            {
+              reported_wait_noop = true;
+              let iter_note = if pass == 1 { " on steady-state iteration" } else { "" };
+              rep.hazards.push(StageHazard {
+                severity: Severity::Reject,
+                kind: "wait-group-exceeds-ring".into(),
+                line: inst.line,
+                loop_depth: lp.depth,
+                instruction: inst.format_short(),
+                detail: format!(
+                  "`cp.async.wait_group {n}` executes{iter_note} with only {in_flight} committed group(s) in flight (prologue={prologue_in_flight}), making the wait a NO-OP and risking an immediate SMEM RAW race."
+                ),
+                fix: format!(
+                  "Prefetch at least {} stage(s) in the prologue and match commits/waits per iteration so `wait_group {n}` actually retires the oldest stage.",
+                  n + 1
+                ),
+              });
+            }
+            let retired = in_flight.saturating_sub(n);
+            in_flight = in_flight.min(n);
+            waiting_for_bar_since_wait = Some(inst);
+            if record {
+              waits_per_iter += 1;
+              min_wait_group = Some(min_wait_group.map_or(n, |m| m.min(n)));
+              events.push(TimelineEvent {
+                line: inst.line,
+                kind: if is_wait_all { "WAIT_ALL".into() } else { format!("WAIT({n})") },
+                detail: format!("retire {retired}, live={in_flight}"),
+                in_flight_after: in_flight,
+              });
+            }
+          } else if let Some((bar_lbl, is_full_cta)) = classify_cta_barrier(inst, cta_threads_opt) {
+            if record {
+              flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
+              flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
+            }
+            if is_full_cta {
+              if record {
+                cta_bars_per_iter += 1;
+              }
+              if inst.predicate.is_none() {
+                waiting_for_bar_since_wait = None;
+              }
+            } else if record {
+              named_bars_per_iter += 1;
+            }
+            if record {
+              events.push(TimelineEvent {
+                line: inst.line,
+                kind: if is_full_cta { "CTA_BAR".into() } else { "NAMED_BAR".into() },
+                detail: bar_lbl,
+                in_flight_after: in_flight,
+              });
+            }
+          } else if is_mbarrier_wait(inst) {
+            if record {
+              flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
+              flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
+              events.push(TimelineEvent {
+                line: inst.line,
+                kind: "MBAR_WAIT".into(),
+                detail: "mbarrier".into(),
+                in_flight_after: in_flight,
+              });
+            }
+            waiting_for_bar_since_wait = None;
+          } else if inst.opcode == "ldmatrix"
+            || (inst.opcode == "ld" && inst.state_space == StateSpace::Shared)
+          {
+            if record {
+              flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
+            }
+            if let Some(w_inst) = waiting_for_bar_since_wait.take() {
+              if is_full_kernel && cta_threads > 32 && !reported_missing_bar {
+                reported_missing_bar = true;
+                rep.hazards.push(StageHazard {
+                  severity: Severity::Warn,
+                  kind: "missing-bar-after-cp-wait".into(),
+                  line: inst.line,
+                  loop_depth: lp.depth,
+                  instruction: inst.format_short(),
+                  detail: format!(
+                    "Shared-memory consumer read at line {} follows `{}` (line {}) on a {}-thread CTA with no intervening full-CTA `bar.sync` (unsafe unless every warp reads only its own private cp.async bytes).",
+                    inst.line,
+                    w_inst.format_short(),
+                    w_inst.line,
+                    cta_threads
+                  ),
+                  fix: "Insert `bar.sync 0;` after `cp.async.wait_group` before cross-warp SMEM reads.".into(),
+                });
+              }
+            }
+            if record {
+              let kind = if inst.opcode == "ldmatrix" { "ldmatrix" } else { "ld.shared" };
+              if read_batch_count == 0 || read_batch_kind != kind {
+                flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
+                read_batch_line = inst.line;
+                read_batch_kind = kind;
+              }
+              read_batch_count += 1;
+            }
+          }
+        }
+      }
 
-    flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
-    flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
-
-    // Hazard 1b: `cp.async` left uncommitted at the loop backedge!
-    if let Some(ucp) = uncommitted_cp_inst {
-      if !reported_uncommitted && !has_internal_branch {
-        rep.hazards.push(StageHazard {
-          severity: Severity::Reject,
-          kind: "uncommitted-cp-async".into(),
-          line: ucp.line,
-          loop_depth: lp.depth,
-          instruction: ucp.format_short(),
-          detail: format!(
-            "Loop '{}' issues `cp.async` (line {}) that reaches the loop backedge without a matching `cp.async.commit_group`.",
-            header_label, ucp.line
-          ),
-          fix: "Add `cp.async.commit_group;` after the loop's `cp.async` batch.".into(),
-        });
+      if record {
+        flush_cp(&mut events, &mut cp_batch_count, cp_batch_line, in_flight);
+        flush_read(&mut events, &mut read_batch_count, read_batch_line, read_batch_kind, in_flight);
+        if let Some(ucp) = uncommitted_cp_inst {
+          if !reported_uncommitted && !has_internal_branch && (!loop_has_wait_all || loop_has_wait_group) {
+            reported_uncommitted = true;
+            rep.hazards.push(StageHazard {
+              severity: Severity::Reject,
+              kind: "uncommitted-cp-async".into(),
+              line: ucp.line,
+              loop_depth: lp.depth,
+              instruction: ucp.format_short(),
+              detail: format!(
+                "Loop '{}' issues `cp.async` (line {}) that reaches the loop backedge without a matching `cp.async.commit_group`.",
+                header_label, ucp.line
+              ),
+              fix: "Add `cp.async.commit_group;` after the loop's `cp.async` batch.".into(),
+            });
+          }
+        }
       }
     }
 

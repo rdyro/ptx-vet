@@ -169,6 +169,9 @@ impl<'a> WarpSim<'a> {
     let Operand::Mem { base, regs, offset, raw } = op else {
       return None;
     };
+    if regs.len() > 1 {
+      return None;
+    }
     let delta = offset.unwrap_or(0) as u64;
     if let Some(reg) = base {
       let slot = self.eval_reg_name(reg, sc);
@@ -181,11 +184,18 @@ impl<'a> WarpSim<'a> {
           Some((b, out))
         }
         ValKind::Concrete => {
+          let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+          let first = inner.split(['+', '-']).next().unwrap_or("").trim();
+          let b = if !first.is_empty() && first != *reg && !first.as_bytes()[0].is_ascii_digit() {
+            canonical_sym_base(first)
+          } else {
+            0
+          };
           let mut out = slot.lanes;
           for v in &mut out.0 {
             *v = v.wrapping_add(delta);
           }
-          Some((0, out))
+          Some((b, out))
         }
         ValKind::Unknown => None,
       }
@@ -352,30 +362,34 @@ impl<'a> WarpSim<'a> {
         }
       }
       "elect" => {
-        if let Some(op0) = inst.operands.first() {
-          match op0 {
-            Operand::RegPair(r0, p) => {
-              self.write_reg(r0, sc, RegSlot::default(), mask);
-              if let Some(id) = self.lookup(p, sc) {
-                if inst.predicate.is_none() {
-                  self.state.pred_known[id] = true;
-                  self.state.pred_mask[id] = 1u32;
-                } else {
-                  self.state.pred_known[id] = false;
+        let pred = match inst.operands.first() {
+          Some(Operand::RegPair(r0, p)) => {
+            self.write_reg(r0, sc, RegSlot::default(), mask);
+            Some(*p)
+          }
+          Some(Operand::Reg(p)) => Some(*p),
+          _ => None,
+        };
+        if let Some(p) = pred {
+          if let Some(id) = self.lookup(p, sc) {
+            let elected = if inst.predicate.is_none() {
+              match inst.operands.get(1).map(|o| self.eval_operand(o, sc)) {
+                None => Some(1u32),
+                Some(s) if s.kind == ValKind::Concrete && s.lanes.0.iter().all(|&v| v == s.lanes.0[0]) => {
+                  let m = s.lanes.0[0] as u32;
+                  (m != 0).then(|| 1u32 << m.trailing_zeros())
                 }
+                _ => None,
               }
+            } else {
+              None
+            };
+            if let Some(em) = elected {
+              self.state.pred_known[id] = true;
+              self.state.pred_mask[id] = em;
+            } else {
+              self.state.pred_known[id] = false;
             }
-            Operand::Reg(p) => {
-              if let Some(id) = self.lookup(p, sc) {
-                if inst.predicate.is_none() {
-                  self.state.pred_known[id] = true;
-                  self.state.pred_mask[id] = 1u32;
-                } else {
-                  self.state.pred_known[id] = false;
-                }
-              }
-            }
-            _ => {}
           }
         }
       }
@@ -658,19 +672,19 @@ impl<'a> WarpSim<'a> {
     let res = match (inst.opcode, a.kind, b.kind) {
       ("add", ValKind::BasePtr(base), ValKind::Concrete) => RegSlot {
         kind: ValKind::BasePtr(base),
-        lanes: Lanes::zip_with(a.lanes, b.lanes, u64::wrapping_add),
+        lanes: Lanes::zip_with(a.lanes, b.lanes, |x, y| mask_int(x.wrapping_add(y), out_bits, false)),
       },
       ("add", ValKind::Concrete, ValKind::BasePtr(base)) => RegSlot {
         kind: ValKind::BasePtr(base),
-        lanes: Lanes::zip_with(b.lanes, a.lanes, u64::wrapping_add),
+        lanes: Lanes::zip_with(b.lanes, a.lanes, |x, y| mask_int(x.wrapping_add(y), out_bits, false)),
       },
       ("sub", ValKind::BasePtr(base), ValKind::Concrete) => RegSlot {
         kind: ValKind::BasePtr(base),
-        lanes: Lanes::zip_with(a.lanes, b.lanes, u64::wrapping_sub),
+        lanes: Lanes::zip_with(a.lanes, b.lanes, |x, y| mask_int(x.wrapping_sub(y), out_bits, false)),
       },
       ("sub", ValKind::BasePtr(b1), ValKind::BasePtr(b2)) if b1 == b2 => RegSlot {
         kind: ValKind::Concrete,
-        lanes: Lanes::zip_with(a.lanes, b.lanes, u64::wrapping_sub),
+        lanes: Lanes::zip_with(a.lanes, b.lanes, |x, y| mask_int(x.wrapping_sub(y), out_bits, signed)),
       },
       ("xor", ValKind::BasePtr(base), ValKind::Concrete) if b.lanes.0.iter().all(|&v| v < 4096) => RegSlot {
         kind: ValKind::BasePtr(base),
@@ -777,7 +791,7 @@ impl<'a> WarpSim<'a> {
         kind: ValKind::BasePtr(base),
         lanes: Lanes::from_fn(|i| {
           let prod = mask_int(eval_mul(a.lanes.0[i], b.lanes.0[i], bits, signed, is_hi), out_bits, signed);
-          c.lanes.0[i].wrapping_add(prod)
+          mask_int(c.lanes.0[i].wrapping_add(prod), out_bits, false)
         }),
       },
       (ValKind::Concrete, ValKind::Concrete, ValKind::Concrete) => RegSlot {
@@ -829,6 +843,14 @@ impl<'a> WarpSim<'a> {
     ) else {
       return;
     };
+    if inst
+      .modifiers
+      .iter()
+      .any(|&m| matches!(m, "f4e" | "b4e" | "rc8" | "ecl" | "ecr" | "rc16"))
+    {
+      self.write_reg(dst, sc, RegSlot::default(), mask);
+      return;
+    }
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
     let sel = self.eval_operand(op3, sc);
@@ -845,12 +867,14 @@ impl<'a> WarpSim<'a> {
       for (l, dst_l) in out.iter_mut().enumerate() {
         let s = sel.lanes.0[l] as u32;
         for (bi, slot) in dst_l.iter_mut().enumerate().take(4) {
-          let idx = ((s >> (bi * 4)) & 7) as usize;
-          *slot = if idx < 4 {
-            id_a.map_or(0, |id| self.state.reg_tags[id][l][idx])
+          let nib = ((s >> (bi * 4)) & 0xF) as usize;
+          if (nib & 8) != 0 {
+            *slot = 0;
+          } else if nib < 4 {
+            *slot = id_a.map_or(0, |id| self.state.reg_tags[id][l][nib]);
           } else {
-            id_b.map_or(0, |id| self.state.reg_tags[id][l][idx - 4])
-          };
+            *slot = id_b.map_or(0, |id| self.state.reg_tags[id][l][nib - 4]);
+          }
         }
       }
       Some(out)
@@ -968,17 +992,54 @@ impl<'a> WarpSim<'a> {
     };
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
-    let Some(pid) = self.lookup(pred, sc) else {
-      self.write_reg(dst, sc, RegSlot::default(), mask);
-      return;
+    let saved_tags = if self.track_tags {
+      let pid_opt = self.lookup(pred, sc).filter(|&id| self.state.pred_known[id]);
+      let id_a = match op1 {
+        Operand::Reg(r) => self.lookup(r, sc),
+        _ => None,
+      };
+      let id_b = match op2 {
+        Operand::Reg(r) => self.lookup(r, sc),
+        _ => None,
+      };
+      if let Some(pid) = pid_opt {
+        let pm = self.state.pred_mask[pid];
+        let mut out = [[0u64; 8]; 32];
+        for (l, dst_l) in out.iter_mut().enumerate() {
+          *dst_l = if (pm & (1u32 << l)) != 0 {
+            id_a.map_or([0u64; 8], |id| self.state.reg_tags[id][l])
+          } else {
+            id_b.map_or([0u64; 8], |id| self.state.reg_tags[id][l])
+          };
+        }
+        Some(out)
+      } else if inst.dtype.is_some_and(DataType::is_float) {
+        self.find_acc_src_id(inst, sc).map(|sid| self.state.reg_tags[sid])
+      } else {
+        None
+      }
+    } else {
+      None
     };
-    if !self.state.pred_known[pid] || a.kind != b.kind || a.kind == ValKind::Unknown {
-      self.write_reg(dst, sc, RegSlot::default(), mask);
-      return;
+    let res = if let Some(pid) = self.lookup(pred, sc).filter(|&id| self.state.pred_known[id]) {
+      let pm = self.state.pred_mask[pid];
+      if pm == 0xFFFF_FFFFu32 {
+        a
+      } else if pm == 0 {
+        b
+      } else if a.kind == b.kind && a.kind != ValKind::Unknown {
+        let lanes = Lanes::from_fn(|l| if (pm & (1u32 << l)) != 0 { a.lanes.0[l] } else { b.lanes.0[l] });
+        RegSlot { kind: a.kind, lanes }
+      } else {
+        RegSlot::default()
+      }
+    } else {
+      RegSlot::default()
+    };
+    self.write_reg(dst, sc, res, mask);
+    if let (Some(did), Some(tags)) = (self.lookup(dst, sc), saved_tags) {
+      self.write_tags_masked(did, &tags, mask);
     }
-    let pm = self.state.pred_mask[pid];
-    let lanes = Lanes::from_fn(|l| if (pm & (1u32 << l)) != 0 { a.lanes.0[l] } else { b.lanes.0[l] });
-    self.write_reg(dst, sc, RegSlot { kind: a.kind, lanes }, mask);
   }
 
   fn step_shfl(&mut self, inst: &Instruction<'a>, sc: usize, mask: u32) {

@@ -852,12 +852,7 @@ impl<'a> Instruction<'a> {
   }
 
   #[inline]
-  pub fn for_each_src_reg(&self, mut f: impl FnMut(&'a str)) {
-    if let Some(p) = &self.predicate {
-      if p.reg != "_" {
-        f(p.reg);
-      }
-    }
+  pub fn for_each_data_src_reg(&self, mut f: impl FnMut(&'a str)) {
     if self.opcode == "bra" {
       return;
     }
@@ -916,10 +911,13 @@ impl<'a> Instruction<'a> {
     }
   }
 
-  pub fn src_regs(&self) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    self.for_each_src_reg(|r| out.push(r));
-    out
+  pub fn for_each_src_reg(&self, mut f: impl FnMut(&'a str)) {
+    if let Some(p) = &self.predicate {
+      if p.reg != "_" {
+        f(p.reg);
+      }
+    }
+    self.for_each_data_src_reg(f);
   }
 
   pub fn format_operands(&self) -> String {
@@ -1034,20 +1032,23 @@ impl<'a> RegDeclTable<'a> {
     name: &str,
   ) -> Option<(usize, u32, u32)> {
     let base = crate::cfg::strip_vec_lane(name);
-    let split = base.bytes().rposition(|b| !b.is_ascii_digit()).map_or(base.len(), |i| i + 1);
-    let param_key = if split < base.len() {
-      base[split..].parse::<u32>().ok().map(|idx| (&base[..split], idx))
-    } else {
-      None
-    };
+    let first_digit = base.bytes().rposition(|b| !b.is_ascii_digit()).map_or(base.len(), |i| i + 1);
     loop {
       if let Some(&(slots, bits)) = self.exact.get(&(scope_id, base)) {
         return Some((scope_id, slots, bits));
       }
-      if let Some((prefix, idx)) = param_key {
-        if let Some(&(count, slots, bits)) = self.param.get(&(scope_id, prefix)) {
-          if idx < count {
-            return Some((scope_id, slots, bits));
+      if first_digit < base.len() && !self.param.is_empty() {
+        for cut in first_digit..base.len() {
+          let suffix = &base[cut..];
+          if suffix.len() > 1 && suffix.as_bytes()[0] == b'0' {
+            continue;
+          }
+          if let Ok(idx) = suffix.parse::<u32>() {
+            if let Some(&(count, slots, bits)) = self.param.get(&(scope_id, &base[..cut])) {
+              if idx < count {
+                return Some((scope_id, slots, bits));
+              }
+            }
           }
         }
       }
@@ -1139,5 +1140,6 @@ pub struct PtxModule<'a> {
   pub arch: Arch,
   pub address_size: Option<u32>,
   pub global_shared_bytes: u64,
+  pub has_extern_shared: bool,
   pub kernels: Vec<KernelIr<'a>>,
 }

@@ -126,4 +126,29 @@ fn reg_pressure_cli_and_occupancy_cliff_hint() {
   let stdout = String::from_utf8_lossy(&out.stdout);
   assert!(stdout.contains("\"kernel\":\"cliff_k\""));
   assert!(stdout.contains("\"target_regs\":64"));
+  // Register-killing lines must show negative delta_regs, and dead predicated defs must not leak backward.
+  assert!(rep.line_profile.iter().any(|p| p.delta_regs < 0), "expected negative delta_regs on reg-killing lines");
+
+  let dead_pred = r#"
+.version 8.8
+.target sm_120a
+.address_size 64
+.visible .entry dead_pred_k(.param .u64 p_out)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<4>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p_out];
+  mov.u32 %r0, %tid.x;
+  setp.lt.u32 %p0, %r0, 64;
+  @%p0 add.u32 %r1, %r0, 1;
+  st.global.u32 [%rd0], %r0;
+  ret;
+}
+"#;
+  let m_dp = parse_ptx(dead_pred).unwrap();
+  let r_dp = analyze_reg_pressure(&m_dp.kernels[0], Arch::parse("sm_120a").unwrap());
+  // %r1 is dead everywhere, so live count at `ld.param` must NOT include %r1 (only %rd0 = 2 slots).
+  assert_eq!(r_dp.line_profile[0].live_32bit_regs, 2, "dead predicated def leaked backward: {:?}", r_dp.line_profile);
 }
