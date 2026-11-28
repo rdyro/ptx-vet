@@ -4,6 +4,8 @@ __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
+.ruff_cache/
+.cargo/config.toml
 *.ptx.tmp
 *.cubin
 .DS_Store

@@ -200,3 +200,7 @@ reports = vet_mgpu_kernel(fn, x, y, profile="strict", rules_files=["rules/exampl
 - `SKILL.md`: agent workflow reference for PTX editing and verification loops.
 - `rules/example.toml`: starter declarative rule and `[config]` override template.
 - `experiments/rms_norm_sm120a/` and `experiments/mma_gemm_sm120a/`: raw PTX 8.8 `sm_120a` example kernels.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See `LICENSE` for details.

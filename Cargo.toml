@@ -2,6 +2,8 @@
 name = "ptx-vet"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/rdyro/ptx-vet"
 description = "Fast, opinionated PTX performance verifier for Mosaic GPU (Pallas) kernels"
 
 [lib]
