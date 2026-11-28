@@ -207,40 +207,12 @@ impl<'a> WarpSim<'a> {
 
   #[inline]
   fn expand_val(&self, v: RegVal) -> RegSlot {
-    match v {
-      RegVal::Unknown => RegSlot::default(),
-      RegVal::Uniform(x) => RegSlot { kind: ValKind::Concrete, lanes: Lanes::splat(x) },
-      RegVal::UniformBase(b, x) => RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(x) },
-      RegVal::LaneVec(idx) => RegSlot { kind: ValKind::Concrete, lanes: self.lane_pool[idx as usize] },
-      RegVal::LaneBase(b, idx) => RegSlot { kind: ValKind::BasePtr(b), lanes: self.lane_pool[idx as usize] },
-    }
+    v.expand(&self.lane_pool)
   }
 
   #[inline]
   fn intern_slot(&mut self, s: RegSlot) -> RegVal {
-    match s.kind {
-      ValKind::Unknown => RegVal::Unknown,
-      ValKind::Concrete => {
-        let v0 = s.lanes.0[0];
-        if s.lanes.0[1..].iter().all(|&x| x == v0) {
-          RegVal::Uniform(v0)
-        } else {
-          let idx = self.lane_pool.len() as u32;
-          self.lane_pool.push(s.lanes);
-          RegVal::LaneVec(idx)
-        }
-      }
-      ValKind::BasePtr(b) => {
-        let v0 = s.lanes.0[0];
-        if s.lanes.0[1..].iter().all(|&x| x == v0) {
-          RegVal::UniformBase(b, v0)
-        } else {
-          let idx = self.lane_pool.len() as u32;
-          self.lane_pool.push(s.lanes);
-          RegVal::LaneBase(b, idx)
-        }
-      }
-    }
+    RegVal::intern(s, &mut self.lane_pool)
   }
 
   #[inline]

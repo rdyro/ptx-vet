@@ -717,9 +717,11 @@ impl Rule for SerializingAtomicsRule {
 
     if let Some(first) = bad.first() {
       let is_leader_branched = |inst: &&Instruction<'_>, lp: &crate::ir::NaturalLoop| {
+        let preds = &kernel.blocks[inst.block_id].preds;
         inst.predicate.is_some()
           || (inst.block_id != lp.header
-            && kernel.blocks[inst.block_id].preds.iter().any(|&p| {
+            && !preds.is_empty()
+            && preds.iter().all(|&p| {
               lp.body.contains(&p)
                 && kernel.blocks[p].succs.iter().filter(|s| lp.body.contains(s)).count() >= 2
             }))

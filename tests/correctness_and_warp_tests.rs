@@ -2118,4 +2118,61 @@ fix = "use tcgen05"
     "gen=[\"rubin\"] custom rule must fire on sm_107a: {:?}",
     rep_vr.findings
   );
+
+  // 8. In-place `div` (`q == x`) must NOT trigger `rem_sub` and clear `MUL32_DYN` taint.
+  let inplace_div_ovf = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_inplace_div(.param .u64 p_out, .param .u32 p_a, .param .u32 p_b, .param .u32 p_d)
+.reqntid 128, 1, 1
+{
+  .reg .u32 %r<10>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [p_out];
+  ld.param.u32 %r7, [p_a];
+  ld.param.u32 %r8, [p_b];
+  ld.param.u32 %r2, [p_d];
+  mul.lo.u32 %r1, %r7, %r8;
+  div.u32 %r1, %r1, %r2;
+  mul.lo.u32 %r3, %r1, %r2;
+  sub.u32 %r4, %r1, %r3;
+  shl.b32 %r5, %r4, 2;
+  cvt.u64.u32 %rd1, %r5;
+  add.u64 %rd2, %rd0, %rd1;
+  st.global.b32 [%rd2], %r1;
+  ret;
+}
+"#;
+  assert!(has_rule(inplace_div_ovf, "u32-gmem-offset-overflow", Severity::Reject));
+
+  // 9. Unconditional `red.release.gpu.global.add.s32` in a post-`if` join block inside an innermost
+  //    loop executes on ALL threads and MUST Reject (not be treated as leader-branched).
+  let post_if_join_red = r#"
+.version 8.8
+.target sm_103a
+.address_size 64
+.visible .entry k_join_red(.param .u64 p_bar, .param .u32 p_n)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .u32 %r<6>;
+  .reg .u64 %rd<2>;
+  ld.param.u64 %rd0, [p_bar];
+  ld.param.u32 %r0, [p_n];
+  mov.u32 %r1, %tid.x;
+  mov.u32 %r2, 0;
+L_lp:
+  setp.eq.u32 %p0, %r1, 0;
+  @%p0 bra L_join;
+  add.u32 %r3, %r2, 1;
+L_join:
+  red.release.gpu.global.add.s32 [%rd0], 1;
+  add.u32 %r2, %r2, 1;
+  setp.lt.u32 %p1, %r2, %r0;
+  @%p1 bra L_lp;
+  ret;
+}
+"#;
+  assert!(has_rule(post_if_join_red, "serializing-atomics-in-loop", Severity::Reject));
 }

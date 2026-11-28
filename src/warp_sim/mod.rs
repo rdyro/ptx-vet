@@ -85,6 +85,46 @@ pub(super) enum RegVal {
   LaneBase(u16, u32),
 }
 
+impl RegVal {
+  #[inline]
+  pub(super) fn expand(self, pool: &[Lanes]) -> RegSlot {
+    match self {
+      Self::Unknown => RegSlot::default(),
+      Self::Uniform(x) => RegSlot { kind: ValKind::Concrete, lanes: Lanes::splat(x) },
+      Self::UniformBase(b, x) => RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(x) },
+      Self::LaneVec(idx) => RegSlot { kind: ValKind::Concrete, lanes: pool[idx as usize] },
+      Self::LaneBase(b, idx) => RegSlot { kind: ValKind::BasePtr(b), lanes: pool[idx as usize] },
+    }
+  }
+
+  #[inline]
+  pub(super) fn intern(slot: RegSlot, pool: &mut Vec<Lanes>) -> Self {
+    match slot.kind {
+      ValKind::Unknown => Self::Unknown,
+      ValKind::Concrete => {
+        let v0 = slot.lanes.0[0];
+        if slot.lanes.0[1..].iter().all(|&x| x == v0) {
+          Self::Uniform(v0)
+        } else {
+          let idx = pool.len() as u32;
+          pool.push(slot.lanes);
+          Self::LaneVec(idx)
+        }
+      }
+      ValKind::BasePtr(b) => {
+        let v0 = slot.lanes.0[0];
+        if slot.lanes.0[1..].iter().all(|&x| x == v0) {
+          Self::UniformBase(b, v0)
+        } else {
+          let idx = pool.len() as u32;
+          pool.push(slot.lanes);
+          Self::LaneBase(b, idx)
+        }
+      }
+    }
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct SmemAccessInfo {
   pub inst_idx: usize,
@@ -259,16 +299,6 @@ impl WarpState {
     let both = am & bm;
     self.active_mask = am | bm;
 
-    let expand = |v: RegVal, p: &[Lanes]| -> RegSlot {
-      match v {
-        RegVal::Unknown => RegSlot::default(),
-        RegVal::Uniform(x) => RegSlot { kind: ValKind::Concrete, lanes: Lanes::splat(x) },
-        RegVal::UniformBase(b, x) => RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(x) },
-        RegVal::LaneVec(idx) => RegSlot { kind: ValKind::Concrete, lanes: p[idx as usize] },
-        RegVal::LaneBase(b, idx) => RegSlot { kind: ValKind::BasePtr(b), lanes: p[idx as usize] },
-      }
-    };
-
     for (a, &b) in self.reg_vals.iter_mut().zip(other.reg_vals.iter()) {
       if *a == b {
         continue;
@@ -280,8 +310,8 @@ impl WarpState {
       if only_b == 0 && both == 0 {
         continue;
       }
-      let sa = expand(*a, pool);
-      let sb = expand(b, pool);
+      let sa = a.expand(pool);
+      let sb = b.expand(pool);
       if sa.kind == sb.kind && sa.kind != ValKind::Unknown {
         let mut ok = true;
         let mut merged = sa.lanes;
@@ -296,23 +326,7 @@ impl WarpState {
           }
         }
         if ok {
-          let v0 = merged.0[0];
-          let uniform = merged.0[1..].iter().all(|&x| x == v0);
-          *a = match (sa.kind, uniform) {
-            (ValKind::Concrete, true) => RegVal::Uniform(v0),
-            (ValKind::BasePtr(base), true) => RegVal::UniformBase(base, v0),
-            (ValKind::Concrete, false) => {
-              let idx = pool.len() as u32;
-              pool.push(merged);
-              RegVal::LaneVec(idx)
-            }
-            (ValKind::BasePtr(base), false) => {
-              let idx = pool.len() as u32;
-              pool.push(merged);
-              RegVal::LaneBase(base, idx)
-            }
-            (ValKind::Unknown, _) => RegVal::Unknown,
-          };
+          *a = RegVal::intern(RegSlot { kind: sa.kind, lanes: merged }, pool);
           continue;
         }
       }

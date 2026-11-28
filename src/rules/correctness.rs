@@ -1943,7 +1943,7 @@ impl Rule for U32GmemOffsetOverflowRule {
       Imm(i64),
     }
     let mut div_defs: FastHashMap<u32, (u32, DivOpnd)> = FastHashMap::default();
-    let mut div_prods: FastHashMap<u32, (u32, DivOpnd)> = FastHashMap::default();
+    let mut div_prods: FastHashMap<u32, u32> = FastHashMap::default();
     for blk in &kernel.blocks {
       div_defs.clear();
       div_prods.clear();
@@ -1961,30 +1961,34 @@ impl Rule for U32GmemOffsetOverflowRule {
           None => None,
         };
         let mut new_div: Option<(u32, (u32, DivOpnd))> = None;
-        let mut new_prod: Option<(u32, (u32, DivOpnd))> = None;
+        let mut new_prod: Option<(u32, u32)> = None;
         if is_i32 && inst.predicate.is_none() {
           if inst.opcode == "div" {
             if let (Some(q), Some(x), Some(d)) = (op_reg(0), op_reg(1), op_div(2)) {
-              new_div = Some((q, (x, d)));
+              if q != x && d != DivOpnd::Reg(q) {
+                new_div = Some((q, (x, d)));
+              }
             }
           } else if inst.opcode == "mul" && inst.has_exact_mod("lo") {
             if let (Some(p), Some(a), Some(b)) = (op_reg(0), op_div(1), op_div(2)) {
-              let matched = match (a, b) {
+              let matched_x = match (a, b) {
                 (DivOpnd::Reg(qa), db) if div_defs.get(&qa).is_some_and(|&(_, d)| d == db) => {
-                  div_defs.get(&qa).copied()
+                  div_defs.get(&qa).map(|&(x, _)| x)
                 }
                 (da, DivOpnd::Reg(qb)) if div_defs.get(&qb).is_some_and(|&(_, d)| d == da) => {
-                  div_defs.get(&qb).copied()
+                  div_defs.get(&qb).map(|&(x, _)| x)
                 }
                 _ => None,
               };
-              if let Some(m) = matched {
-                new_prod = Some((p, m));
+              if let Some(x) = matched_x {
+                if p != x {
+                  new_prod = Some((p, x));
+                }
               }
             }
           } else if inst.opcode == "sub" {
             if let (Some(lhs), Some(rhs)) = (op_reg(1), op_reg(2)) {
-              if div_prods.get(&rhs).is_some_and(|&(x, _)| x == lhs) {
+              if div_prods.get(&rhs).is_some_and(|&x| x == lhs) {
                 rem_sub[idx] = true;
               }
             }
@@ -1994,14 +1998,14 @@ impl Rule for U32GmemOffsetOverflowRule {
           if let Some(id) = lookup(r, sc) {
             let id32 = id as u32;
             div_defs.retain(|&k, &mut (x, d)| k != id32 && x != id32 && d != DivOpnd::Reg(id32));
-            div_prods.retain(|&k, &mut (x, _)| k != id32 && x != id32);
+            div_prods.retain(|&k, &mut x| k != id32 && x != id32);
           }
         });
         if let Some((q, info)) = new_div {
           div_defs.insert(q, info);
         }
-        if let Some((p, info)) = new_prod {
-          div_prods.insert(p, info);
+        if let Some((p, x)) = new_prod {
+          div_prods.insert(p, x);
         }
       }
     }
