@@ -751,81 +751,83 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
     };
 
     // Any two registers simultaneously live at kernel entry interfere (covers uninitialized reads).
-    if let Some(&entry_bid) = kernel.rpo.first() {
-      let erow = entry_bid * liv.words;
-      let entry_bits = &liv.live_in[erow..erow + liv.words];
-      for (w, &word) in entry_bits.iter().enumerate() {
-        let mut x = word;
-        while x != 0 {
-          let id = w * 64 + x.trailing_zeros() as usize;
-          if let Some((_, _, cls_d)) = id_meta[id] {
-            let mut rem = x & (x - 1);
-            while rem != 0 {
-              let other = w * 64 + rem.trailing_zeros() as usize;
-              if id_meta[other].as_ref().is_some_and(|m| m.2 == cls_d) {
-                adj[id].push(other);
-                adj[other].push(id);
-              }
-              rem &= rem - 1;
-            }
-            for (w2, &word2) in entry_bits.iter().enumerate().skip(w + 1) {
-              let mut y = word2;
-              while y != 0 {
-                let other = w2 * 64 + y.trailing_zeros() as usize;
+    if liv.num_regs > 0 {
+      if let Some(&entry_bid) = kernel.rpo.first() {
+        let erow = entry_bid * liv.words;
+        let entry_bits = &liv.live_in[erow..erow + liv.words];
+        for (w, &word) in entry_bits.iter().enumerate() {
+          let mut x = word;
+          while x != 0 {
+            let id = w * 64 + x.trailing_zeros() as usize;
+            if let Some((_, _, cls_d)) = id_meta[id] {
+              let mut rem = x & (x - 1);
+              while rem != 0 {
+                let other = w * 64 + rem.trailing_zeros() as usize;
                 if id_meta[other].as_ref().is_some_and(|m| m.2 == cls_d) {
                   adj[id].push(other);
                   adj[other].push(id);
                 }
-                y &= y - 1;
+                rem &= rem - 1;
+              }
+              for (w2, &word2) in entry_bits.iter().enumerate().skip(w + 1) {
+                let mut y = word2;
+                while y != 0 {
+                  let other = w2 * 64 + y.trailing_zeros() as usize;
+                  if id_meta[other].as_ref().is_some_and(|m| m.2 == cls_d) {
+                    adj[id].push(other);
+                    adj[other].push(id);
+                  }
+                  y &= y - 1;
+                }
               }
             }
+            x &= x - 1;
           }
-          x &= x - 1;
         }
       }
-    }
 
-    let mut cur = vec![0u64; liv.words];
-    let mut newly_added: Vec<usize> = Vec::new();
-    for (bid, b) in kernel.blocks.iter().enumerate() {
-      let row = bid * liv.words;
-      cur.copy_from_slice(&liv.live_out[row..row + liv.words]);
-      for idx in b.inst_range.clone().rev() {
-        let dr = liv.def_offs[idx] as usize..liv.def_offs[idx + 1] as usize;
-        newly_added.clear();
-        for &packed in &liv.def_data[dr.clone()] {
-          let d = (packed >> 1) as usize;
-          let (w, bit) = (d / 64, 1u64 << (d % 64));
-          if (cur[w] & bit) == 0 {
-            cur[w] |= bit;
-            newly_added.push(d);
-          }
-        }
-        for &packed in &liv.def_data[dr.clone()] {
-          add_edges_from((packed >> 1) as usize, &cur, &mut adj);
-        }
-        for &packed in &liv.def_data[dr] {
-          if (packed & 1) != 0 {
+      let mut cur = vec![0u64; liv.words];
+      let mut newly_added: Vec<usize> = Vec::new();
+      for (bid, b) in kernel.blocks.iter().enumerate() {
+        let row = bid * liv.words;
+        cur.copy_from_slice(&liv.live_out[row..row + liv.words]);
+        for idx in b.inst_range.clone().rev() {
+          let dr = liv.def_offs[idx] as usize..liv.def_offs[idx + 1] as usize;
+          newly_added.clear();
+          for &packed in &liv.def_data[dr.clone()] {
             let d = (packed >> 1) as usize;
+            let (w, bit) = (d / 64, 1u64 << (d % 64));
+            if (cur[w] & bit) == 0 {
+              cur[w] |= bit;
+              newly_added.push(d);
+            }
+          }
+          for &packed in &liv.def_data[dr.clone()] {
+            add_edges_from((packed >> 1) as usize, &cur, &mut adj);
+          }
+          for &packed in &liv.def_data[dr] {
+            if (packed & 1) != 0 {
+              let d = (packed >> 1) as usize;
+              cur[d / 64] &= !(1u64 << (d % 64));
+            }
+          }
+          for &d in &newly_added {
             cur[d / 64] &= !(1u64 << (d % 64));
           }
-        }
-        for &d in &newly_added {
-          cur[d / 64] &= !(1u64 << (d % 64));
-        }
-        for &u in &liv.use_data[liv.use_offs[idx] as usize..liv.use_offs[idx + 1] as usize] {
-          let u = u as usize;
-          let (w, bit) = (u / 64, 1u64 << (u % 64));
-          if (cur[w] & bit) == 0 {
-            cur[w] |= bit;
-            add_edges_from(u, &cur, &mut adj);
+          for &u in &liv.use_data[liv.use_offs[idx] as usize..liv.use_offs[idx + 1] as usize] {
+            let u = u as usize;
+            let (w, bit) = (u / 64, 1u64 << (u % 64));
+            if (cur[w] & bit) == 0 {
+              cur[w] |= bit;
+              add_edges_from(u, &cur, &mut adj);
+            }
           }
         }
       }
-    }
-    for nbrs in &mut adj {
-      nbrs.sort_unstable();
-      nbrs.dedup();
+      for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+      }
     }
 
     // Greedy graph coloring per class (highest interference degree first, tie-break by name).

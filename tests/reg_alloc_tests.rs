@@ -298,4 +298,24 @@ L_join:
     .expect("rewritten add.u32 must exist");
   let ops: Vec<&str> = add_line.split(',').map(|s| s.trim().trim_end_matches(';')).collect();
   assert_ne!(ops[1], ops[2], "diamond operands `%a` and `%b` must not share one physical register: {add_line}");
+
+  // Perf rigor R3 regression: unused `.reg` decls or `.shared`-only instructions (`liv.num_regs == 0`) must not panic.
+  let unused_regs = r#"
+.version 8.7
+.target sm_120a
+.address_size 64
+.visible .entry unused_k()
+.reqntid 32, 1, 1
+{
+  .shared .b8 buf[64];
+  .reg .b32 %unused<4>;
+  bar.sync 0;
+  st.shared.u32 [buf], 0;
+  ret;
+}
+"#;
+  let alloc_unused = allocate_registers(unused_regs).expect("zero-live-reg kernel must not panic");
+  assert_eq!(alloc_unused.kernels[0].after_vregs, 0);
+  assert_eq!(alloc_unused.kernels[0].saved_vregs, 4);
+  assert!(alloc_unused.output_ptx.contains(".shared .b8 buf[64];"));
 }
