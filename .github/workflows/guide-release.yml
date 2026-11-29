@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: "guide-release"
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   publish-guide:
@@ -23,12 +23,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cp docs/guide.html ptx-vet-guide.html
-          if gh release view guide >/dev/null 2>&1; then
+          if err=$(gh release view guide 2>&1 >/dev/null); then
             gh release upload guide ptx-vet-guide.html --clobber
-          else
+          elif printf '%s' "$err" | grep -qi "release not found"; then
             gh release create guide ptx-vet-guide.html \
               --target "$GITHUB_SHA" \
               --latest=false \
               --title "Interactive Guide (ptx-vet-guide.html)" \
               --notes "Standalone interactive handbook for ptx-vet. Download ptx-vet-guide.html and open locally in any browser."
+          else
+            printf 'gh release view failed: %s\n' "$err" >&2
+            exit 1
           fi
