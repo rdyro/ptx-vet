@@ -112,6 +112,7 @@ def vet_ptx(
   only: str | Sequence[str] = (),
   check_funcs: bool = False,
   ptxas: bool = False,
+  dyn_smem: int | None = None,
   deny_warnings: bool = False,
   raise_on_reject: bool = True,
   build_if_missing: bool = False,
@@ -135,6 +136,8 @@ def vet_ptx(
     cmd.append("--check-funcs")
   if ptxas:
     cmd.append("--ptxas")
+  if dyn_smem is not None:
+    cmd += ["--dyn-smem", str(dyn_smem)]
   if deny_warnings:
     cmd.append("--deny-warnings")
   cmd.append("-")
@@ -249,6 +252,7 @@ def vet_mgpu_kernel(
   only: str | Sequence[str] = (),
   check_funcs: bool = False,
   ptxas: bool = False,
+  dyn_smem: int | None = None,
   deny_warnings: bool = False,
   raise_on_reject: bool = True,
   build_if_missing: bool = False,
@@ -270,6 +274,7 @@ def vet_mgpu_kernel(
       only=only,
       check_funcs=check_funcs,
       ptxas=ptxas,
+      dyn_smem=dyn_smem,
       deny_warnings=deny_warnings,
       raise_on_reject=False,
       _binary=binary,

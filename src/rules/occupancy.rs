@@ -199,6 +199,67 @@ impl Rule for RegisterPressureCliffRule {
   }
 }
 
+pub struct SmemOptinOverflowRule;
+
+impl Rule for SmemOptinOverflowRule {
+  fn id(&self) -> &str {
+    "smem-optin-overflow"
+  }
+  fn summary(&self) -> &str {
+    "Rejects CTA static + dynamic SMEM exceeding the target SM's opt-in per-block shared-memory limit"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
+    if !kernel.is_entry {
+      return Vec::new();
+    }
+    let static_smem = kernel.shared_bytes.saturating_add(kernel.module_shared_bytes);
+    let dyn_smem = ctx.effective_dyn_smem(kernel);
+    let total = static_smem.saturating_add(dyn_smem);
+    let max_optin = ctx.arch.max_optin_smem_bytes();
+    if total > max_optin {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line: kernel.line,
+        loop_depth: 0,
+        instruction: format!(
+          "smem={}B (static={}B + dyn={}B) > {}B opt-in limit on {}",
+          total,
+          static_smem,
+          dyn_smem,
+          max_optin,
+          ctx.arch.label()
+        ),
+        count: 1,
+        why_slow: format!(
+          "Total CTA shared memory ({}B static + {}B dynamic = {}B) exceeds the {}B MAX_SHARED_MEMORY_PER_BLOCK_OPTIN hardware ceiling on {} ({}B total SM SMEM minus {}B driver reservation), causing guaranteed kernel launch failure.",
+          static_smem,
+          dyn_smem,
+          total,
+          max_optin,
+          ctx.arch.label(),
+          ctx.arch.max_smem_bytes(),
+          ctx.arch.smem_reserved_bytes()
+        ),
+        mgpu_fix: format!(
+          "Shrink tile sizes, stage count, or shared scratch buffers so static + dynamic SMEM <= {}B on {}.",
+          max_optin,
+          ctx.arch.label()
+        ),
+      }];
+    }
+    Vec::new()
+  }
+}
+
 pub struct MissingLaunchBoundsRule;
 
 impl Rule for MissingLaunchBoundsRule {

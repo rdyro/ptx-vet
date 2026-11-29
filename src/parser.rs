@@ -49,28 +49,53 @@ pub(crate) fn parse_ptx_opts(
   let tokens = tokenize(src)?;
   let mut p = Parser { tokens: &tokens, pos: 0, compute_liveness, jobs };
   let mut module = p.parse_module()?;
-  if src.contains("@helper") {
-    attach_helper_scopes(src, &mut module);
+  if src.contains("@helper") || src.contains("@dyn_smem") {
+    attach_annotations(src, &mut module);
   }
   Ok(module)
 }
 
-fn attach_helper_scopes(src: &str, module: &mut PtxModule<'_>) {
+fn parse_byte_size(raw: &str) -> Option<u64> {
+  let tok = raw.split_whitespace().next()?.trim_end_matches(';');
+  let clean = tok.replace('_', "");
+  if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+    u64::from_str_radix(hex, 16).ok()
+  } else {
+    clean.parse::<u64>().ok()
+  }
+}
+
+fn attach_annotations(src: &str, module: &mut PtxModule<'_>) {
   if module.kernels.is_empty() {
     return;
   }
   let mut scopes: Vec<(usize, HelperScope)> = Vec::new();
   let mut stack: Vec<(usize, String, usize, Vec<String>)> = Vec::new();
+  let mut kernel_dyn_smem: Vec<Option<u64>> = vec![None; module.kernels.len()];
+  let mut module_dyn_smem: Option<u64> = None;
+  let mut pending_dyn_smem: Option<u64> = None;
+  let mut seen_kernel = false;
   let mut in_block_comment = false;
   let mut cur_kernel: Option<usize> = None;
 
   for (idx, line_str) in src.lines().enumerate() {
     let line_no = idx + 1;
-    // Advance owning kernel and flush unclosed helpers at kernel boundaries.
+    // Clear current kernel once we pass its closing brace so inter-kernel annotations never attach backward.
+    if let Some(ki) = cur_kernel {
+      if line_no > module.kernels[ki].end_line {
+        stack.clear();
+        cur_kernel = None;
+      }
+    }
+    // Advance owning kernel and apply any pending inter-kernel `@dyn_smem` annotation to it.
     for (ki, k) in module.kernels.iter().enumerate() {
       if k.line == line_no {
         stack.clear();
         cur_kernel = Some(ki);
+        seen_kernel = true;
+        if let Some(val) = pending_dyn_smem.take() {
+          kernel_dyn_smem[ki] = Some(val);
+        }
       }
     }
     // Extract trailing `//` comment outside `/* ... */` block comments and string literals.
@@ -114,13 +139,23 @@ fn attach_helper_scopes(src: &str, module: &mut PtxModule<'_>) {
     let trimmed = comment.trim();
     fn starts_word<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
       let rest = s.strip_prefix(kw)?;
-      if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() {
-        Some(rest.trim())
+      if rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace() || rest.as_bytes()[0] == b'=' {
+        Some(rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '=').trim())
       } else {
         None
       }
     }
-    if let Some(rest) = starts_word(trimmed, "@helper") {
+    if let Some(rest) = starts_word(trimmed, "@dyn_smem") {
+      if let Some(val) = parse_byte_size(rest) {
+        if let Some(ki) = cur_kernel {
+          kernel_dyn_smem[ki] = Some(val);
+        } else if seen_kernel {
+          pending_dyn_smem = Some(val);
+        } else {
+          module_dyn_smem = Some(val);
+        }
+      }
+    } else if let Some(rest) = starts_word(trimmed, "@helper") {
       if let Some(ki) = cur_kernel {
         let (head, outs) = if let Some((h, o)) = rest.split_once("out:") {
           let list = o
@@ -144,6 +179,10 @@ fn attach_helper_scopes(src: &str, module: &mut PtxModule<'_>) {
       }
     }
   }
+  module.dyn_smem_bytes = module_dyn_smem;
+  for (ki, dyn_val) in kernel_dyn_smem.into_iter().enumerate() {
+    module.kernels[ki].dyn_smem_bytes = dyn_val.or(module_dyn_smem);
+  }
   for (ki, sc) in scopes {
     module.kernels[ki].helper_scopes.push(sc);
   }
@@ -160,10 +199,12 @@ struct RawKernel<'a> {
   name: &'a str,
   is_entry: bool,
   start_line: usize,
+  end_line: usize,
   directives: KernelDirectives,
   regs: RegSummary,
   local_decls: Vec<LocalDecl<'a>>,
   shared_bytes: u64,
+  extern_shared_lines: Vec<usize>,
   shared_decls: Vec<SharedDecl<'a>>,
   total_shared_decls: usize,
   items: Vec<BodyItem<'a>>,
@@ -230,11 +271,15 @@ fn finalize_kernel<'a>(raw: RawKernel<'a>, want_liveness: bool) -> KernelIr<'a> 
     name: raw.name,
     is_entry: raw.is_entry,
     line: raw.start_line,
+    end_line: raw.end_line,
     directives: raw.directives,
     regs: raw.regs,
     max_live_32bit_regs,
     local_decls: raw.local_decls,
     shared_bytes: raw.shared_bytes,
+    module_shared_bytes: 0,
+    dyn_smem_bytes: None,
+    extern_shared_lines: raw.extern_shared_lines,
     shared_decls: raw.shared_decls,
     total_shared_decls: raw.total_shared_decls,
     instructions,
@@ -544,19 +589,27 @@ impl<'a, 't> Parser<'a, 't> {
     let mut kernels: Vec<KernelIr<'a>> =
       crate::parallel_map_owned(raw_kernels, eff_jobs, |raw| finalize_kernel(raw, compute_liveness));
 
-    if !global_shared_decls.is_empty() || global_total_shared_decls > 0 {
-      for k in &mut kernels {
+    for k in &mut kernels {
+      k.module_shared_bytes = global_shared_bytes;
+      if !global_shared_decls.is_empty() {
         // Place globals before kernel-local declarations so local `.shared` symbols shadow globals.
-        if !global_shared_decls.is_empty() {
-          let mut merged = global_shared_decls.clone();
-          merged.append(&mut k.shared_decls);
-          k.shared_decls = merged;
-        }
-        k.total_shared_decls += global_total_shared_decls;
+        let mut merged = global_shared_decls.clone();
+        merged.append(&mut k.shared_decls);
+        k.shared_decls = merged;
       }
+      k.total_shared_decls += global_total_shared_decls;
     }
     let arch = parsed_arch.unwrap_or_default();
-    Ok(PtxModule { version, target, arch, address_size, global_shared_bytes, has_extern_shared, kernels })
+    Ok(PtxModule {
+      version,
+      target,
+      arch,
+      address_size,
+      global_shared_bytes,
+      has_extern_shared,
+      dyn_smem_bytes: None,
+      kernels,
+    })
   }
 
   fn parse_kernel_raw(&mut self, is_entry: bool) -> Result<Option<RawKernel<'a>>, ParseError> {
@@ -638,6 +691,7 @@ impl<'a, 't> Parser<'a, 't> {
     self.bump(); // consume '{'
     let mut local_decls = Vec::new();
     let mut shared_bytes = 0u64;
+    let mut extern_shared_lines = Vec::new();
     let mut shared_decls: Vec<SharedDecl<'a>> = Vec::new();
     let mut total_shared_decls = 0usize;
     let mut items = Vec::new();
@@ -646,6 +700,7 @@ impl<'a, 't> Parser<'a, 't> {
 
     let mut scope_parents: Vec<Option<usize>> = vec![None];
     let mut scope_stack: Vec<usize> = vec![0];
+    let mut end_line = start_line;
 
     while let Some(tok) = self.peek() {
       let cur_scope = *scope_stack.last().unwrap_or(&0);
@@ -659,6 +714,7 @@ impl<'a, 't> Parser<'a, 't> {
         }
         TokenKind::RBrace => {
           saw_extern = false;
+          end_line = tok.line;
           self.bump();
           scope_stack.pop();
           if scope_stack.is_empty() {
@@ -691,6 +747,9 @@ impl<'a, 't> Parser<'a, 't> {
           let decl_line = tok.line;
           let is_extern = saw_extern;
           saw_extern = false;
+          if is_extern {
+            extern_shared_lines.push(decl_line);
+          }
           for (decl_name, bytes, is_sized_array) in self.parse_mem_decl() {
             total_shared_decls += 1;
             shared_bytes = shared_bytes.saturating_add(bytes);
@@ -749,10 +808,12 @@ impl<'a, 't> Parser<'a, 't> {
       name,
       is_entry,
       start_line,
+      end_line,
       directives,
       regs,
       local_decls,
       shared_bytes,
+      extern_shared_lines,
       shared_decls,
       total_shared_decls,
       items,
@@ -1299,6 +1360,17 @@ impl<'a, 't> Parser<'a, 't> {
           None
         };
         Some(Operand::Mem { base, regs, offset, raw })
+      }
+      TokenKind::Bang => {
+        if let Some(Token { kind: TokenKind::Ident(s), .. }) = self.peek_n(1) {
+          let is_reg = s.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, s);
+          if is_reg {
+            self.bump();
+            self.bump();
+            return Some(Operand::NegReg(s));
+          }
+        }
+        None
       }
       TokenKind::Minus | TokenKind::Tilde | TokenKind::Number(_) => self.parse_const_operand(),
       TokenKind::Ident(s) => {

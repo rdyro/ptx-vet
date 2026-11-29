@@ -103,7 +103,13 @@ impl VetReport {
       let tag = if k.is_entry { "entry" } else { "func" };
       let ptxas_suffix = k.ptxas.as_ref().map_or_else(String::new, |p| {
         let cta_unit = if p.active_ctas_per_sm == 1 { "CTA" } else { "CTAs" };
-        let dyn_tag = if p.has_dynamic_smem { "+dyn" } else { "" };
+        let dyn_tag = if p.dyn_smem_bytes > 0 {
+          format!("+{}B dyn", p.dyn_smem_bytes)
+        } else if p.has_dynamic_smem {
+          "+dyn".to_string()
+        } else {
+          String::new()
+        };
         format!(
           " | ptxas: {}r, {}B/{}B spill, {}B{dyn_tag} smem, {} {cta_unit}/SM ({}% occ)",
           p.registers, p.spill_stores, p.spill_loads, p.smem_bytes, p.active_ctas_per_sm, p.occupancy_pct

@@ -3,6 +3,70 @@ use crate::ir::{FastHashMap, Instruction, KernelIr, Operand, StateSpace};
 use crate::rules::{ArchContext, Finding, Rule, Severity};
 
 /// Static register def-use, declaration bounds, vector arity, and scalar width checks.
+/// Pre-`ptxas` PTX syntax guardrails catching common assembler-fatal errors in milliseconds.
+pub struct PtxSyntaxInvalidRule;
+
+impl Rule for PtxSyntaxInvalidRule {
+  fn id(&self) -> &str {
+    "ptx-syntax-invalid"
+  }
+  fn summary(&self) -> &str {
+    "Rejects ptxas-fatal PTX syntax mistakes (.extern .shared inside .entry/.func, immediates on packed .f16x2/.bf16x2 ops)"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if let Some(&line) = kernel.extern_shared_lines.first() {
+      return vec![Finding {
+        rule_id: self.id().into(),
+        severity: Severity::Reject,
+        kernel: kernel.name.to_string(),
+        line,
+        loop_depth: 0,
+        instruction: ".extern .shared ... (inside function body)".into(),
+        count: kernel.extern_shared_lines.len(),
+        why_slow: "PTX forbids `.extern .shared` declarations inside `.entry`/`.func` bodies; `ptxas` aborts with a syntax error.".into(),
+        mgpu_fix: "Move `.extern .shared .align ... .b8 smem[];` to module scope above `.visible .entry`.".into(),
+      }];
+    }
+    for inst in &kernel.instructions {
+      if matches!(
+        inst.opcode,
+        "add" | "sub" | "mul" | "fma" | "max" | "min" | "neg" | "abs" | "ex2" | "tanh" | "set" | "setp"
+      ) && (inst.has_exact_mod("f16x2") || inst.has_exact_mod("bf16x2"))
+      {
+        // In PTX ISA, 4-operand `set`/`setp` on `.f16x2` takes a `.pred` combiner at operand 3
+        // where `ptxas` accepts immediate `0`/`1`; only the packed-half source operands (1..3) disallow immediates.
+        let src_end = if matches!(inst.opcode, "set" | "setp") && inst.has_exact_mod("f16x2") {
+          inst.operands.len().min(3)
+        } else {
+          inst.operands.len()
+        };
+        if inst.operands.get(1..src_end).is_some_and(|ops| {
+          ops
+            .iter()
+            .any(|o| matches!(o, Operand::Imm(_) | Operand::NegImm(_) | Operand::ConstInt(_, _)))
+        }) {
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            instruction: inst.format_short(),
+            count: 1,
+            why_slow: "Packed half-precision instructions (`.f16x2`/`.bf16x2`) do not accept immediate operands in PTX; `ptxas` rejects with an argument mismatch error.".into(),
+            mgpu_fix: "Materialize the packed 32-bit constant in a `.b32` register (`mov.b32 %c, 0x...;`) before calling packed `.f16x2`/`.bf16x2` ops.".into(),
+          }];
+        }
+      }
+    }
+    Vec::new()
+  }
+}
+
 pub struct RegDefUseSafetyRule;
 
 impl Rule for RegDefUseSafetyRule {
@@ -1230,8 +1294,9 @@ impl Rule for SmemLoopBarrierHazardRule {
       return Vec::new();
     }
 
+    let cta_threads = kernel.directives.threads_per_cta();
     let is_cta_bar = |i: &Instruction<'_>| {
-      matches!(i.opcode, "bar" | "barrier") && i.has_mod("sync") && !i.has_mod("warp")
+      crate::rules::pipeline::classify_cta_barrier(i, cta_threads).is_some_and(|(_, full)| full)
     };
     let is_smem_write = |i: &Instruction<'_>| {
       (matches!(i.opcode, "st" | "atom" | "red") && i.state_space == StateSpace::Shared)
@@ -1607,7 +1672,7 @@ impl Rule for UnguardedGmemTailOobRule {
           "min" => TailKind::Min,
           "selp" => {
             let pred_id = match inst.operands.get(3) {
-              Some(Operand::Reg(pred)) => lookup(pred, sc).map_or(u32::MAX, |id| id as u32),
+              Some(Operand::Reg(pred) | Operand::NegReg(pred)) => lookup(pred, sc).map_or(u32::MAX, |id| id as u32),
               _ => u32::MAX,
             };
             TailKind::Selp { pred_id }
@@ -1919,13 +1984,16 @@ impl Rule for U32GmemOffsetOverflowRule {
     }
     let lookup = |r: &str, sc: usize| -> Option<usize> { kernel.scoped_regs.lookup(r, sc) };
 
-    const MUL32_DYN: u8 = 1;
-    const MUL32_BYTE: u8 = 2;
-    const WIDE_ELEM: u8 = 4;
-    const WIDE_BYTE: u8 = 8;
-    const CTA_SMALL: u8 = 16;
-    const NON_CTA_SMALL: u8 = 32;
-    const PLANES: usize = 6;
+    const MUL32_DYN: u16 = 1;
+    const MUL32_BYTE: u16 = 2;
+    const WIDE_ELEM: u16 = 4;
+    const WIDE_BYTE: u16 = 8;
+    const CTA_SMALL: u16 = 16;
+    const NON_CTA_SMALL: u16 = 32;
+    const GRID_YZ_U16: u16 = 64;
+    const NON_GRID_YZ_U16: u16 = 128;
+    const U16_PROD: u16 = 256;
+    const PLANES: usize = 9;
 
     let is_cta_small_special = |r: &str| {
       matches!(
@@ -1933,6 +2001,8 @@ impl Rule for U32GmemOffsetOverflowRule {
         "%tid.x" | "%tid.y" | "%tid.z" | "%ntid.x" | "%ntid.y" | "%ntid.z" | "%laneid" | "%warpid" | "%nwarpid"
       )
     };
+    // Hardware gridDim.{y,z} <= 65535 on all NVIDIA GPUs, so products of two u16 grid indices never overflow u32.
+    let is_grid_yz_special = |r: &str| matches!(r, "%ctaid.y" | "%ctaid.z" | "%nctaid.y" | "%nctaid.z");
 
     // Detect per-block exact NVCC `x % d` lowering (`div q, x, d; mul.lo prod, q, d; sub rem, x, prod`)
     // matching exact dividend `x` and divisor `d` (register or constant) so unrelated `sub`s never lose taint.
@@ -2014,7 +2084,7 @@ impl Rule for U32GmemOffsetOverflowRule {
     #[derive(Clone, Copy)]
     enum U32OpKind {
       Clear,
-      MulMadLo { is_mad: bool, imm_ge2: bool },
+      MulMadLo { is_mad: bool, is_signed: bool, imm_ge2: bool },
       Shl32 { shift_ge1: bool, shift_le8: bool },
       Cvt64,
       MulMadWide { is_mad: bool },
@@ -2026,7 +2096,9 @@ impl Rule for U32GmemOffsetOverflowRule {
       kind: U32OpKind,
       unpred: bool,
       op_special_cta: [bool; 3],
+      op_special_u16: [bool; 3],
       op_small_imm: [bool; 3],
+      op_u16_imm: [bool; 3],
       op_is_reg: [bool; 3],
       op_reg: [u32; 3],
       op_extra_start: u32,
@@ -2060,6 +2132,7 @@ impl Rule for U32GmemOffsetOverflowRule {
           .or_else(|| inst.operands.get(1).and_then(Operand::as_i64));
         U32OpKind::MulMadLo {
           is_mad: inst.opcode == "mad",
+          is_signed: inst.dtype == Some(crate::ir::DataType::S32),
           imm_ge2: imm.is_some_and(|c| c.unsigned_abs() >= 2),
         }
       } else if inst.opcode == "shl" && bits == 32 {
@@ -2091,7 +2164,9 @@ impl Rule for U32GmemOffsetOverflowRule {
       };
 
       let mut op_special_cta = [false; 3];
+      let mut op_special_u16 = [false; 3];
       let mut op_small_imm = [false; 3];
+      let mut op_u16_imm = [false; 3];
       let mut op_is_reg = [false; 3];
       let mut op_reg = [u32::MAX; 3];
       let op_extra_start = extra_src_pool.len() as u32;
@@ -2100,11 +2175,15 @@ impl Rule for U32GmemOffsetOverflowRule {
           if let Some(op) = inst.operands.get(slot + 1) {
             if let Some(c) = op.as_i64() {
               op_small_imm[slot] = c.unsigned_abs() <= 1024;
+              op_u16_imm[slot] = (0..=65535).contains(&c);
             }
             if let Operand::Reg(r) = op {
               op_is_reg[slot] = true;
               if is_cta_small_special(r) {
                 op_special_cta[slot] = true;
+                op_special_u16[slot] = true;
+              } else if is_grid_yz_special(r) {
+                op_special_u16[slot] = true;
               } else if let Some(id) = lookup(r, sc) {
                 op_reg[slot] = id as u32;
               }
@@ -2112,6 +2191,9 @@ impl Rule for U32GmemOffsetOverflowRule {
               op.for_each_reg(|r| {
                 if is_cta_small_special(r) {
                   op_special_cta[slot] = true;
+                  op_special_u16[slot] = true;
+                } else if is_grid_yz_special(r) {
+                  op_special_u16[slot] = true;
                 } else if let Some(id) = lookup(r, sc) {
                   if op_reg[slot] == u32::MAX {
                     op_reg[slot] = id as u32;
@@ -2130,7 +2212,9 @@ impl Rule for U32GmemOffsetOverflowRule {
         kind,
         unpred: inst.predicate.is_none(),
         op_special_cta,
+        op_special_u16,
         op_small_imm,
+        op_u16_imm,
         op_is_reg,
         op_reg,
         op_extra_start,
@@ -2142,16 +2226,16 @@ impl Rule for U32GmemOffsetOverflowRule {
 
     let words = num_regs.div_ceil(64);
     let stride = PLANES * words;
-    let get_taint = |planes: &[u64], id: usize| read_planes::<PLANES>(planes, words, id) as u8;
-    let set_taint = |planes: &mut [u64], id: usize, val: u8, unpred: bool| {
-      write_planes::<PLANES>(planes, words, id, u16::from(val), unpred);
+    let get_taint = |planes: &[u64], id: usize| read_planes::<PLANES>(planes, words, id);
+    let set_taint = |planes: &mut [u64], id: usize, val: u16, unpred: bool| {
+      write_planes::<PLANES>(planes, words, id, val, unpred);
     };
 
     let step_op = |op: &U32Op, planes: &mut [u64]| {
       if op.dst_start == op.dst_end {
         return;
       }
-      let op_taint = |slot: usize, pl: &[u64]| -> u8 {
+      let op_taint = |slot: usize, pl: &[u64]| -> u16 {
         let mut m = if op.op_special_cta[slot] { CTA_SMALL } else { 0 };
         if op.op_reg[slot] != u32::MAX {
           m |= get_taint(pl, op.op_reg[slot] as usize);
@@ -2182,32 +2266,58 @@ impl Rule for U32GmemOffsetOverflowRule {
         op.op_small_imm[slot] || op_reg_is_cta_small(slot, pl)
       };
 
-      let mut dst_taint = 0u8;
+      let op_reg_is_u16 = |slot: usize, pl: &[u64]| -> bool {
+        if !op.op_is_reg[slot] {
+          return false;
+        }
+        if op.op_special_u16[slot] {
+          return true;
+        }
+        if op.op_reg[slot] != u32::MAX {
+          let t = get_taint(pl, op.op_reg[slot] as usize);
+          return ((t & CTA_SMALL) != 0 && (t & NON_CTA_SMALL) == 0)
+            || ((t & GRID_YZ_U16) != 0 && (t & NON_GRID_YZ_U16) == 0);
+        }
+        false
+      };
+      let op_is_u16_or_imm = |slot: usize, pl: &[u64]| -> bool {
+        op.op_u16_imm[slot] || op_reg_is_u16(slot, pl)
+      };
+
+      let mut dst_taint = 0u16;
       match op.kind {
         U32OpKind::Clear => {}
-        U32OpKind::MulMadLo { is_mad, imm_ge2 } => {
+        U32OpKind::MulMadLo { is_mad, is_signed, imm_ge2 } => {
           let t1 = op_taint(0, planes);
           let t2 = op_taint(1, planes);
           let t3 = if is_mad { op_taint(2, planes) } else { 0 };
           let any_cta_reg = op_reg_is_cta_small(0, planes) || op_reg_is_cta_small(1, planes);
           let both_cta_small =
             any_cta_reg && op_is_cta_small_or_imm(0, planes) && op_is_cta_small_or_imm(1, planes);
-          if op.op_is_reg[0] && op.op_is_reg[1] && !both_cta_small {
+          let both_u16 = !is_signed
+            && op_is_u16_or_imm(0, planes)
+            && op_is_u16_or_imm(1, planes)
+            && (!is_mad || op_is_u16_or_imm(2, planes));
+          if op.op_is_reg[0] && op.op_is_reg[1] && !both_cta_small && !both_u16 {
             dst_taint |= MUL32_DYN | ((t1 | t2 | t3) & (MUL32_DYN | MUL32_BYTE));
           } else if both_cta_small && (!is_mad || op_is_cta_small_or_imm(2, planes)) {
             dst_taint |= CTA_SMALL;
+          } else if both_u16 {
+            // Unsigned `u16 * u16 + u16 < 2^32`: safe if widened directly to 64-bit, but carries
+            // `U16_PROD` so subsequent 32-bit byte scaling (`shl.b32` / `* elem_bytes`) still rejects.
+            dst_taint |= U16_PROD | ((t1 | t2 | t3) & (MUL32_DYN | MUL32_BYTE));
           } else {
-            let src_mul = (t1 | t2) & (MUL32_DYN | MUL32_BYTE);
+            let src_mul = (t1 | t2) & (MUL32_DYN | MUL32_BYTE | U16_PROD);
             if src_mul != 0 && imm_ge2 {
               dst_taint |= MUL32_DYN | MUL32_BYTE;
             } else {
-              dst_taint |= (t1 | t2 | t3) & (MUL32_DYN | MUL32_BYTE);
+              dst_taint |= (t1 | t2 | t3) & (MUL32_DYN | MUL32_BYTE | U16_PROD);
             }
           }
         }
         U32OpKind::Shl32 { shift_ge1, shift_le8 } => {
           let t1 = op_taint(0, planes);
-          if (t1 & (MUL32_DYN | MUL32_BYTE)) != 0 && shift_ge1 {
+          if (t1 & (MUL32_DYN | MUL32_BYTE | U16_PROD)) != 0 && shift_ge1 {
             dst_taint |= MUL32_DYN | MUL32_BYTE;
           } else if op_reg_is_cta_small(0, planes) && shift_le8 {
             dst_taint |= CTA_SMALL;
@@ -2237,25 +2347,31 @@ impl Rule for U32GmemOffsetOverflowRule {
         U32OpKind::Prop32 { is_unary_cta, is_bin_cta, is_rem_sub } => {
           let t0 = op_taint(0, planes);
           let m = if is_rem_sub {
-            // Exact `x % d` remainder clears `MUL32_DYN`, while preserving any pre-existing byte-overflow taint.
+            // Exact `x % d` remainder clears `MUL32_DYN`/`U16_PROD`, preserving pre-existing byte-overflow taint.
             t0 & MUL32_BYTE
           } else {
             t0 | op_taint(1, planes) | op_taint(2, planes)
           };
-          dst_taint |= m & (MUL32_DYN | MUL32_BYTE);
-          if (dst_taint & (MUL32_DYN | MUL32_BYTE)) == 0
-            && ((is_unary_cta && op_reg_is_cta_small(0, planes))
+          dst_taint |= m & (MUL32_DYN | MUL32_BYTE | U16_PROD);
+          if (dst_taint & (MUL32_DYN | MUL32_BYTE | U16_PROD)) == 0 {
+            if (is_unary_cta && op_reg_is_cta_small(0, planes))
               || (is_bin_cta
                 && (op_reg_is_cta_small(0, planes) || op_reg_is_cta_small(1, planes))
                 && op_is_cta_small_or_imm(0, planes)
-                && op_is_cta_small_or_imm(1, planes)))
-          {
-            dst_taint |= CTA_SMALL;
+                && op_is_cta_small_or_imm(1, planes))
+            {
+              dst_taint |= CTA_SMALL;
+            } else if is_unary_cta && op_reg_is_u16(0, planes) {
+              dst_taint |= GRID_YZ_U16;
+            }
           }
         }
       }
       if (dst_taint & CTA_SMALL) == 0 {
         dst_taint |= NON_CTA_SMALL;
+      }
+      if (dst_taint & (CTA_SMALL | GRID_YZ_U16)) == 0 {
+        dst_taint |= NON_GRID_YZ_U16;
       }
       for &did in &dst_pool[op.dst_start as usize..op.dst_end as usize] {
         set_taint(planes, did as usize, dst_taint, op.unpred);
@@ -2319,7 +2435,7 @@ impl Rule for U32GmemOffsetOverflowRule {
         let inst = &kernel.instructions[idx];
         let sc = kernel.inst_scopes[idx];
         if let Some((addr_op, _)) = gmem_addr_operand(inst) {
-          let mut am = 0u8;
+          let mut am = 0u16;
           addr_op.for_each_reg(|r| {
             if let Some(id) = lookup(r, sc) {
               am |= get_taint(&cur, id);
@@ -2367,15 +2483,667 @@ impl Rule for U32GmemOffsetOverflowRule {
   }
 }
 
-/// Validates PTX named CTA barrier IDs (`0..=15`) and thread arrival counts (non-zero multiples of 32, <= CTA threads).
+/// Validates PTX named CTA barrier IDs (`0..=15`, including interval-tracked dynamic register IDs
+/// and partial-CTA barrier-0 aliasing) and thread arrival counts (non-zero multiples of 32, <= CTA threads).
 pub struct NamedBarrierInvalidRule;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntRange {
+  Top,
+  Bounded(i64, i64),
+  Unknown,
+}
+
+impl IntRange {
+  fn join(self, other: Self) -> Self {
+    match (self, other) {
+      (Self::Top, x) | (x, Self::Top) => x,
+      (Self::Bounded(a0, a1), Self::Bounded(b0, b1)) => Self::Bounded(a0.min(b0), a1.max(b1)),
+      _ => Self::Unknown,
+    }
+  }
+}
+
+fn bit_cover_i64(lo: i64, hi: i64) -> i64 {
+  if lo == hi {
+    hi
+  } else if hi <= 0 {
+    0
+  } else {
+    let bits = 64 - (hi as u64).leading_zeros();
+    if bits >= 63 { i64::MAX } else { (1i64 << bits) - 1 }
+  }
+}
+
+fn checked_i32_range(lo: i128, hi: i128, is_signed: bool) -> IntRange {
+  if lo == hi {
+    let w = if is_signed { i64::from(lo as i32) } else { i64::from(lo as u32) };
+    return IntRange::Bounded(w, w);
+  }
+  let (min_b, max_b) = if is_signed {
+    (i128::from(i32::MIN), i128::from(i32::MAX))
+  } else {
+    (0i128, i128::from(u32::MAX))
+  };
+  if lo >= min_b && hi <= max_b {
+    IntRange::Bounded(lo as i64, hi as i64)
+  } else {
+    IntRange::Unknown
+  }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CmpKind {
+  Eq,
+  Ne,
+  Lt,
+  Le,
+  Gt,
+  Ge,
+}
+
+impl CmpKind {
+  fn invert(self) -> Self {
+    match self {
+      Self::Eq => Self::Ne,
+      Self::Ne => Self::Eq,
+      Self::Lt => Self::Ge,
+      Self::Le => Self::Gt,
+      Self::Gt => Self::Le,
+      Self::Ge => Self::Lt,
+    }
+  }
+  fn flip(self) -> Self {
+    match self {
+      Self::Eq => Self::Eq,
+      Self::Ne => Self::Ne,
+      Self::Lt => Self::Gt,
+      Self::Le => Self::Ge,
+      Self::Gt => Self::Lt,
+      Self::Ge => Self::Le,
+    }
+  }
+  fn refine_interval(self, lo: i64, hi: i64, c: i64) -> Option<(i64, i64)> {
+    let (nlo, nhi) = match self {
+      Self::Eq => (lo.max(c), hi.min(c)),
+      Self::Ne => {
+        if lo == c && hi == c {
+          return None;
+        } else if lo == c {
+          (c.saturating_add(1), hi)
+        } else if hi == c {
+          (lo, c.saturating_sub(1))
+        } else {
+          (lo, hi)
+        }
+      }
+      Self::Lt => (lo, hi.min(c.saturating_sub(1))),
+      Self::Le => (lo, hi.min(c)),
+      Self::Gt => (lo.max(c.saturating_add(1)), hi),
+      Self::Ge => (lo.max(c), hi),
+    };
+    if nlo > nhi { None } else { Some((nlo, nhi)) }
+  }
+  fn refine(self, r: IntRange, c: i64, is_unsigned: bool) -> IntRange {
+    let IntRange::Bounded(lo, hi) = r else {
+      return r;
+    };
+    if !is_unsigned {
+      let cs = i64::from(c as i32);
+      if lo >= i64::from(i32::MIN) && hi <= i64::from(i32::MAX) {
+        return self
+          .refine_interval(lo, hi, cs)
+          .map_or(IntRange::Top, |(a, b)| IntRange::Bounded(a, b));
+      } else if lo > i64::from(i32::MAX) && hi <= i64::from(u32::MAX) {
+        let s_lo = i64::from(lo as u32 as i32);
+        let s_hi = i64::from(hi as u32 as i32);
+        return self
+          .refine_interval(s_lo, s_hi, cs)
+          .map_or(IntRange::Top, |(a, b)| IntRange::Bounded(a, b));
+      } else if lo >= 0 && lo <= i64::from(i32::MAX) && hi > i64::from(i32::MAX) && hi <= i64::from(u32::MAX) {
+        let pos = self.refine_interval(lo, i64::from(i32::MAX), cs);
+        let neg = self.refine_interval(i64::from(i32::MIN), i64::from(hi as u32 as i32), cs);
+        return match (pos, neg) {
+          (None, None) => IntRange::Top,
+          (Some((a, b)), None) | (None, Some((a, b))) => IntRange::Bounded(a, b),
+          (Some((a0, a1)), Some((b0, b1))) => IntRange::Bounded(a0.min(b0), a1.max(b1)),
+        };
+      } else if lo >= i64::from(i32::MIN) && lo < 0 && hi > i64::from(i32::MAX) && hi <= i64::from(u32::MAX) {
+        let main_s = self.refine_interval(lo, i64::from(i32::MAX), cs);
+        let wrap_s = self.refine_interval(i64::from(i32::MIN), i64::from(hi as u32 as i32), cs);
+        return match (main_s, wrap_s) {
+          (None, None) => IntRange::Top,
+          (Some((a, b)), None) | (None, Some((a, b))) => IntRange::Bounded(a, b),
+          (Some((a0, a1)), Some((b0, b1))) => IntRange::Bounded(a0.min(b0), a1.max(b1)),
+        };
+      }
+      return r;
+    }
+    let cu = i64::from(c as u32);
+    if lo >= 0 && hi <= i64::from(u32::MAX) {
+      self
+        .refine_interval(lo, hi, cu)
+        .map_or(IntRange::Top, |(a, b)| IntRange::Bounded(a, b))
+    } else if lo >= i64::from(i32::MIN) && hi < 0 {
+      let u_lo = i64::from(lo as i32 as u32);
+      let u_hi = i64::from(hi as i32 as u32);
+      self
+        .refine_interval(u_lo, u_hi, cu)
+        .map_or(IntRange::Top, |(a, b)| {
+          IntRange::Bounded(i64::from(a as u32 as i32), i64::from(b as u32 as i32))
+        })
+    } else if lo >= i64::from(i32::MIN) && lo < 0 && hi >= 0 && hi <= i64::from(i32::MAX) {
+      let pos = self.refine_interval(0, hi, cu);
+      let neg = self.refine_interval(i64::from(lo as i32 as u32), i64::from(u32::MAX), cu);
+      match (pos, neg) {
+        (None, None) => IntRange::Top,
+        (Some((a, b)), None) => IntRange::Bounded(a, b),
+        (None, Some((u0, u1))) => IntRange::Bounded(i64::from(u0 as u32 as i32), i64::from(u1 as u32 as i32)),
+        (Some((a0, a1)), Some((u0, u1))) => {
+          if a0 > 0 {
+            IntRange::Bounded(a0, u1)
+          } else {
+            IntRange::Bounded(i64::from(u0 as u32 as i32), a1)
+          }
+        }
+      }
+    } else if lo >= i64::from(i32::MIN) && lo < 0 && hi > i64::from(i32::MAX) && hi <= i64::from(u32::MAX) {
+      let pos = self.refine_interval(0, hi, cu);
+      let neg = self.refine_interval(i64::from(lo as i32 as u32), i64::from(u32::MAX), cu);
+      match (pos, neg) {
+        (None, None) => IntRange::Top,
+        (Some((a, b)), None) | (None, Some((a, b))) => IntRange::Bounded(a, b),
+        (Some((a0, a1)), Some((b0, b1))) => IntRange::Bounded(a0.min(b0), a1.max(b1)),
+      }
+    } else {
+      r
+    }
+  }
+}
+
+fn eval_named_barrier_ranges(kernel: &KernelIr<'_>) -> Vec<Option<(i64, i64)>> {
+  let n_inst = kernel.instructions.len();
+  let num_regs = kernel.scoped_regs.num_regs;
+  let nb = kernel.blocks.len();
+  let mut out = vec![None; n_inst];
+  if nb == 0 || num_regs == 0 {
+    return out;
+  }
+  let exact_dims = kernel.directives.reqntid;
+  let max_dims = kernel.directives.reqntid.or(kernel.directives.maxntid);
+  let max_threads = kernel.directives.threads_per_cta();
+
+  let lookup = |r: &str, sc: usize| kernel.scoped_regs.lookup(r, sc);
+  let lookup_scalar = |r: &str, sc: usize| {
+    if has_vec_lane_suffix(r) { None } else { kernel.scoped_regs.lookup(r, sc) }
+  };
+  let eval_op = |op: &Operand<'_>, sc: usize, env: &[IntRange], is_signed: bool| -> IntRange {
+    if let Some(c) = op.as_i64() {
+      let v = if is_signed { i64::from(c as i32) } else { i64::from(c as u32) };
+      return IntRange::Bounded(v, v);
+    }
+    if let Operand::Reg(r) = op {
+      return match *r {
+        "%laneid" => IntRange::Bounded(0, 31),
+        "%tid.x" => max_dims.map_or(IntRange::Unknown, |[dx, _, _]| IntRange::Bounded(0, i64::from(dx.saturating_sub(1)))),
+        "%tid.y" => max_dims.map_or(IntRange::Unknown, |[_, dy, _]| IntRange::Bounded(0, i64::from(dy.saturating_sub(1)))),
+        "%tid.z" => max_dims.map_or(IntRange::Unknown, |[_, _, dz]| IntRange::Bounded(0, i64::from(dz.saturating_sub(1)))),
+        "%ntid.x" => exact_dims.map_or_else(
+          || max_dims.map_or(IntRange::Unknown, |[dx, _, _]| IntRange::Bounded(1, i64::from(dx.max(1)))),
+          |[dx, _, _]| IntRange::Bounded(i64::from(dx.max(1)), i64::from(dx.max(1))),
+        ),
+        "%ntid.y" => exact_dims.map_or_else(
+          || max_dims.map_or(IntRange::Unknown, |[_, dy, _]| IntRange::Bounded(1, i64::from(dy.max(1)))),
+          |[_, dy, _]| IntRange::Bounded(i64::from(dy.max(1)), i64::from(dy.max(1))),
+        ),
+        "%ntid.z" => exact_dims.map_or_else(
+          || max_dims.map_or(IntRange::Unknown, |[_, _, dz]| IntRange::Bounded(1, i64::from(dz.max(1)))),
+          |[_, _, dz]| IntRange::Bounded(i64::from(dz.max(1)), i64::from(dz.max(1))),
+        ),
+        "%warpid" => max_threads.map_or(IntRange::Unknown, |t| IntRange::Bounded(0, i64::from(t.div_ceil(32).saturating_sub(1)))),
+        "%nwarpid" => exact_dims.map_or_else(
+          || max_threads.map_or(IntRange::Unknown, |t| IntRange::Bounded(1, i64::from(t.div_ceil(32).max(1)))),
+          |[dx, dy, dz]| {
+            let w = i64::from(dx.saturating_mul(dy).saturating_mul(dz).div_ceil(32).max(1));
+            IntRange::Bounded(w, w)
+          },
+        ),
+        _ => lookup_scalar(r, sc).map_or(IntRange::Unknown, |id| env[id]),
+      };
+    }
+    IntRange::Unknown
+  };
+
+  #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+  struct IntGuard {
+    pred_id: usize,
+    reg_id: usize,
+    cmp: CmpKind,
+    imm: i64,
+    is_unsigned: bool,
+  }
+  #[derive(Clone, PartialEq, Eq)]
+  struct BarState {
+    env: Vec<IntRange>,
+    guards: std::collections::HashSet<IntGuard>,
+  }
+  let unknown_state = || BarState {
+    env: vec![IntRange::Unknown; num_regs],
+    guards: std::collections::HashSet::new(),
+  };
+
+  let step = |idx: usize, st: &mut BarState| {
+    let inst = &kernel.instructions[idx];
+    let sc = kernel.inst_scopes[idx];
+    let mut dst_ids: Vec<usize> = Vec::new();
+    let mut has_vec_dst = false;
+    inst.for_each_dst_reg(|r| {
+      if has_vec_lane_suffix(r) {
+        has_vec_dst = true;
+      }
+      if let Some(id) = lookup(r, sc) {
+        if !dst_ids.contains(&id) {
+          dst_ids.push(id);
+        }
+      }
+    });
+    if dst_ids.is_empty() {
+      return;
+    }
+
+    // Extract `setp.<cmp>.{u32,s32,b32} %p[|%q], %r, imm` predicate guards before invalidating dst regs.
+    let mut new_guards: Vec<IntGuard> = Vec::new();
+    if inst.opcode == "setp"
+      && inst.predicate.is_none()
+      && inst.operands.len() == 3
+      && !inst.has_exact_mod("and")
+      && !inst.has_exact_mod("or")
+      && !inst.has_exact_mod("xor")
+      && matches!(
+        inst.dtype,
+        Some(crate::ir::DataType::U32 | crate::ir::DataType::S32 | crate::ir::DataType::B32)
+      )
+    {
+      let cmp_opt = if inst.has_exact_mod("eq") {
+        Some(CmpKind::Eq)
+      } else if inst.has_exact_mod("ne") {
+        Some(CmpKind::Ne)
+      } else if inst.has_exact_mod("lt") || inst.has_exact_mod("lo") {
+        Some(CmpKind::Lt)
+      } else if inst.has_exact_mod("le") || inst.has_exact_mod("ls") {
+        Some(CmpKind::Le)
+      } else if inst.has_exact_mod("gt") || inst.has_exact_mod("hi") {
+        Some(CmpKind::Gt)
+      } else if inst.has_exact_mod("ge") || inst.has_exact_mod("hs") {
+        Some(CmpKind::Ge)
+      } else {
+        None
+      };
+      if let Some(cmp) = cmp_opt {
+        let reg_imm = match (inst.operands.get(1), inst.operands.get(2)) {
+          (Some(Operand::Reg(r)), Some(op2)) if op2.as_i64().is_some() => {
+            lookup_scalar(r, sc).map(|rid| (rid, cmp, op2.as_i64().unwrap()))
+          }
+          (Some(op1), Some(Operand::Reg(r))) if op1.as_i64().is_some() => {
+            lookup_scalar(r, sc).map(|rid| (rid, cmp.flip(), op1.as_i64().unwrap()))
+          }
+          _ => None,
+        };
+        if let Some((reg_id, cmp, imm)) = reg_imm {
+          let is_unsigned = inst.dtype != Some(crate::ir::DataType::S32);
+          match inst.operands.first() {
+            Some(Operand::Reg(p)) => {
+              if let Some(pid) = lookup_scalar(p, sc) {
+                new_guards.push(IntGuard { pred_id: pid, reg_id, cmp, imm, is_unsigned });
+              }
+            }
+            Some(Operand::RegPair(p, q)) => {
+              let p_opt = if *p == "_" { None } else { lookup_scalar(p, sc) };
+              let q_opt = if *q == "_" { None } else { lookup_scalar(q, sc) };
+              if !(p_opt.is_some() && p_opt == q_opt) {
+                if let Some(pid) = p_opt {
+                  new_guards.push(IntGuard { pred_id: pid, reg_id, cmp, imm, is_unsigned });
+                }
+                if let Some(qid) = q_opt {
+                  new_guards.push(IntGuard {
+                    pred_id: qid,
+                    reg_id,
+                    cmp: cmp.invert(),
+                    imm,
+                    is_unsigned,
+                  });
+                }
+              }
+            }
+            _ => {}
+          }
+        }
+      }
+    }
+
+    if dst_ids.len() > 1 || has_vec_dst {
+      for did in dst_ids {
+        st.env[did] = IntRange::Unknown;
+        st.guards.retain(|g| g.pred_id != did && g.reg_id != did);
+      }
+      for g in new_guards {
+        st.guards.insert(g);
+      }
+      return;
+    }
+
+    let did = dst_ids[0];
+    let is_signed = inst.dtype == Some(crate::ir::DataType::S32);
+    let is_int32 = matches!(inst.dtype, Some(crate::ir::DataType::U32 | crate::ir::DataType::S32));
+    let is_bit_or_int32 = matches!(
+      inst.dtype,
+      Some(crate::ir::DataType::U32 | crate::ir::DataType::S32 | crate::ir::DataType::B32)
+    );
+    let val = if inst.operands.len() >= 2 && is_bit_or_int32 {
+      let a = eval_op(&inst.operands[1], sc, &st.env, is_signed);
+      let b = inst
+        .operands
+        .get(2)
+        .map_or(IntRange::Unknown, |o| eval_op(o, sc, &st.env, is_signed));
+      let c = inst
+        .operands
+        .get(3)
+        .map_or(IntRange::Unknown, |o| eval_op(o, sc, &st.env, is_signed));
+      match inst.opcode {
+        "mov" => match a {
+          IntRange::Bounded(a0, a1) => checked_i32_range(i128::from(a0), i128::from(a1), is_signed),
+          other => other,
+        },
+        "add" if is_int32 => match (a, b) {
+          (IntRange::Bounded(a0, a1), IntRange::Bounded(b0, b1)) => {
+            checked_i32_range(i128::from(a0) + i128::from(b0), i128::from(a1) + i128::from(b1), is_signed)
+          }
+          _ => IntRange::Unknown,
+        },
+        "sub" if is_int32 => match (a, b) {
+          (IntRange::Bounded(a0, a1), IntRange::Bounded(b0, b1)) => {
+            checked_i32_range(i128::from(a0) - i128::from(b1), i128::from(a1) - i128::from(b0), is_signed)
+          }
+          _ => IntRange::Unknown,
+        },
+        "shr" if inst.dtype == Some(crate::ir::DataType::U32) || inst.dtype == Some(crate::ir::DataType::B32) => {
+          match (a, b) {
+            (IntRange::Bounded(a0, a1), IntRange::Bounded(k0, k1)) if a0 >= 0 && k0 == k1 && (0..32).contains(&k0) => {
+              IntRange::Bounded(a0 >> k0, a1 >> k0)
+            }
+            _ => IntRange::Unknown,
+          }
+        }
+        "shl" => match (a, b) {
+          (IntRange::Bounded(a0, a1), IntRange::Bounded(k0, k1)) if a0 >= 0 && k0 == k1 && (0..=16).contains(&k0) => {
+            let mul = 1i128 << k0;
+            checked_i32_range(i128::from(a0) * mul, i128::from(a1) * mul, is_signed)
+          }
+          _ => IntRange::Unknown,
+        },
+        "and" => match (a, b) {
+          (IntRange::Bounded(a0, a1), IntRange::Bounded(m0, m1)) if m0 == m1 => {
+            let m = i64::from(m0 as u32);
+            if a0 == a1 {
+              let v = i64::from(a0 as u32) & m;
+              IntRange::Bounded(v, v)
+            } else if a0 >= 0 && a1 <= m && m.checked_add(1).is_some_and(|v| (m & v) == 0) {
+              IntRange::Bounded(a0, a1)
+            } else if a0 >= 0 {
+              IntRange::Bounded(0, a1.min(m))
+            } else {
+              IntRange::Bounded(0, m)
+            }
+          }
+          (IntRange::Unknown, IntRange::Bounded(m0, m1)) if m0 == m1 => IntRange::Bounded(0, i64::from(m0 as u32)),
+          _ => IntRange::Unknown,
+        },
+        "or" => match (a, b) {
+          (IntRange::Bounded(a0, a1), IntRange::Bounded(b0, b1)) if a0 >= 0 && b0 >= 0 => {
+            let hi = a1.saturating_add(b1).min(bit_cover_i64(a0, a1) | bit_cover_i64(b0, b1));
+            IntRange::Bounded(a0.max(b0), hi)
+          }
+          _ => IntRange::Unknown,
+        },
+        "rem" if inst.dtype == Some(crate::ir::DataType::U32) => match (a, b) {
+          (IntRange::Bounded(a0, a1), IntRange::Bounded(d0, d1)) if d0 == d1 => {
+            let d = i64::from(d0 as u32);
+            if d == 0 {
+              IntRange::Unknown
+            } else if a0 == a1 {
+              let v = i64::from(a0 as u32) % d;
+              IntRange::Bounded(v, v)
+            } else if a0 >= 0 && a1 < d {
+              IntRange::Bounded(a0, a1)
+            } else if a0 >= 0 {
+              IntRange::Bounded(0, a1.min(d - 1))
+            } else {
+              IntRange::Bounded(0, d - 1)
+            }
+          }
+          (IntRange::Unknown, IntRange::Bounded(d0, d1)) if d0 == d1 => {
+            let d = i64::from(d0 as u32);
+            if d == 0 { IntRange::Unknown } else { IntRange::Bounded(0, d - 1) }
+          }
+          _ => IntRange::Unknown,
+        },
+        "mul" if is_int32 && inst.has_exact_mod("lo") => match (a, b) {
+          (IntRange::Bounded(a0, a1), IntRange::Bounded(b0, b1)) if a0 >= 0 && b0 >= 0 => {
+            checked_i32_range(i128::from(a0) * i128::from(b0), i128::from(a1) * i128::from(b1), is_signed)
+          }
+          _ => IntRange::Unknown,
+        },
+        "mad" if is_int32 && inst.has_exact_mod("lo") => match (a, b, c) {
+          (IntRange::Bounded(a0, a1), IntRange::Bounded(b0, b1), IntRange::Bounded(c0, c1))
+            if a0 >= 0 && b0 >= 0 =>
+          {
+            checked_i32_range(
+              i128::from(a0) * i128::from(b0) + i128::from(c0),
+              i128::from(a1) * i128::from(b1) + i128::from(c1),
+              is_signed,
+            )
+          }
+          _ => IntRange::Unknown,
+        },
+        "selp" => {
+          let mut a_ref = a;
+          let mut b_ref = b;
+          let pred_info = match inst.operands.get(3) {
+            Some(Operand::Reg(p)) => Some((*p, false)),
+            Some(Operand::NegReg(p)) => Some((*p, true)),
+            _ => None,
+          };
+          if let Some((pred_name, pred_neg)) = pred_info {
+            if let Some(pid) = lookup_scalar(pred_name, sc) {
+              let a_id = match inst.operands.get(1) {
+                Some(Operand::Reg(r)) => lookup_scalar(r, sc),
+                _ => None,
+              };
+              let b_id = match inst.operands.get(2) {
+                Some(Operand::Reg(r)) => lookup_scalar(r, sc),
+                _ => None,
+              };
+              for &g in &st.guards {
+                if g.pred_id != pid {
+                  continue;
+                }
+                let cmp_a = if pred_neg { g.cmp.invert() } else { g.cmp };
+                if a_id == Some(g.reg_id) {
+                  a_ref = cmp_a.refine(a_ref, g.imm, g.is_unsigned);
+                }
+                if b_id == Some(g.reg_id) {
+                  b_ref = cmp_a.invert().refine(b_ref, g.imm, g.is_unsigned);
+                }
+              }
+            }
+          }
+          match a_ref.join(b_ref) {
+            IntRange::Top => IntRange::Unknown,
+            other => other,
+          }
+        }
+        _ => IntRange::Unknown,
+      }
+    } else {
+      IntRange::Unknown
+    };
+    if inst.predicate.is_some() {
+      st.env[did] = st.env[did].join(val);
+    } else {
+      st.env[did] = val;
+    }
+    st.guards.retain(|g| g.pred_id != did && g.reg_id != did);
+    for g in new_guards {
+      st.guards.insert(g);
+    }
+  };
+
+  let mut reachable = vec![false; nb];
+  for &bid in &kernel.rpo {
+    reachable[bid] = true;
+  }
+
+  let edge_refined = |p: usize, bid: usize, p_out: &BarState| -> BarState {
+    let mut st = p_out.clone();
+    let pblk = &kernel.blocks[p];
+    if !pblk.inst_range.is_empty() {
+      let last_idx = pblk.inst_range.end - 1;
+      let last = &kernel.instructions[last_idx];
+      if let Some(pred) = &last.predicate {
+        if let Some(pid) = lookup_scalar(pred.reg, kernel.inst_scopes[last_idx]) {
+          let pred_holds_opt = if pblk.succs.len() == 2 && pblk.succs[0] != pblk.succs[1] && last.opcode == "bra" {
+            Some(if bid == pblk.succs[0] { !pred.negated } else { pred.negated })
+          } else if pblk.succs.len() == 1
+            && pblk.succs[0] == bid
+            && matches!(last.opcode, "ret" | "exit" | "trap")
+          {
+            Some(pred.negated)
+          } else {
+            None
+          };
+          if let Some(pred_holds_on_edge) = pred_holds_opt {
+            for &g in &p_out.guards {
+              if g.pred_id != pid {
+                continue;
+              }
+              let edge_cmp = if pred_holds_on_edge { g.cmp } else { g.cmp.invert() };
+              st.env[g.reg_id] = edge_cmp.refine(st.env[g.reg_id], g.imm, g.is_unsigned);
+            }
+          }
+        }
+      }
+    }
+    st
+  };
+
+  let join_preds = |bid: usize, blk_out: &[Option<BarState>]| -> BarState {
+    if bid == 0 || kernel.blocks[bid].preds.is_empty() {
+      return unknown_state();
+    }
+    let mut acc: Option<BarState> = None;
+    for &p in &kernel.blocks[bid].preds {
+      if !reachable[p] {
+        continue;
+      }
+      let Some(p_out) = &blk_out[p] else {
+        continue;
+      };
+      let incoming = edge_refined(p, bid, p_out);
+      match &mut acc {
+        None => acc = Some(incoming),
+        Some(cur) => {
+          for (a, b) in cur.env.iter_mut().zip(incoming.env.iter()) {
+            *a = a.join(*b);
+          }
+          cur.guards.retain(|g| incoming.guards.contains(g));
+        }
+      }
+    }
+    let mut st = acc.unwrap_or_else(unknown_state);
+    for v in &mut st.env {
+      if *v == IntRange::Top {
+        *v = IntRange::Unknown;
+      }
+    }
+    st
+  };
+
+  let mut blk_out: Vec<Option<BarState>> = vec![None; nb];
+  let mut widened_out = vec![vec![false; num_regs]; nb];
+  let mut iter = 0usize;
+  loop {
+    let mut changed = false;
+    for &bid in &kernel.rpo {
+      let mut st = join_preds(bid, &blk_out);
+      for idx in kernel.blocks[bid].inst_range.clone() {
+        step(idx, &mut st);
+      }
+      for (dst, &w) in st.env.iter_mut().zip(widened_out[bid].iter()) {
+        if w {
+          *dst = IntRange::Unknown;
+        }
+      }
+      if iter >= 4 {
+        if let Some(prev) = &blk_out[bid] {
+          for ((dst, &p_val), w) in st.env.iter_mut().zip(prev.env.iter()).zip(widened_out[bid].iter_mut()) {
+            if *dst != p_val {
+              *w = true;
+              *dst = IntRange::Unknown;
+            }
+          }
+          st.guards.retain(|g| prev.guards.contains(g));
+        }
+      }
+      if blk_out[bid].as_ref() != Some(&st) {
+        blk_out[bid] = Some(st);
+        changed = true;
+      }
+    }
+    if !changed {
+      break;
+    }
+    iter += 1;
+  }
+
+  for &bid in &kernel.rpo {
+    let mut st = join_preds(bid, &blk_out);
+    for idx in kernel.blocks[bid].inst_range.clone() {
+      let inst = &kernel.instructions[idx];
+      let sc = kernel.inst_scopes[idx];
+      if matches!(inst.opcode, "bar" | "barrier")
+        && !inst.has_exact_mod("warp")
+        && !inst.has_exact_mod("cluster")
+        && (inst.has_mod("sync") || inst.has_mod("arrive"))
+      {
+        if let Some(op @ Operand::Reg(rname)) = inst.operands.first() {
+          let mut rv = eval_op(op, sc, &st.env, false);
+          if let Some(pred) = &inst.predicate {
+            if let (Some(op_id), Some(pid)) = (lookup_scalar(rname, sc), lookup_scalar(pred.reg, sc)) {
+              for &g in &st.guards {
+                if g.pred_id == pid && g.reg_id == op_id {
+                  let eff_cmp = if pred.negated { g.cmp.invert() } else { g.cmp };
+                  rv = eff_cmp.refine(rv, g.imm, g.is_unsigned);
+                }
+              }
+            }
+          }
+          if let IntRange::Bounded(lo, hi) = rv {
+            out[idx] = Some((lo, hi));
+          }
+        }
+      }
+      step(idx, &mut st);
+    }
+  }
+  out
+}
 
 impl Rule for NamedBarrierInvalidRule {
   fn id(&self) -> &str {
     "named-barrier-invalid"
   }
   fn summary(&self) -> &str {
-    "Rejects invalid named bar.sync/bar.arrive barrier IDs (>= 16) or thread counts (0, non-multiple of 32, or > CTA threads)"
+    "Rejects invalid named bar.sync/bar.arrive barrier IDs (static or dynamic > 15, or partial-CTA aliasing barrier 0) or invalid thread counts"
   }
   fn default_severity(&self) -> Severity {
     Severity::Reject
@@ -2383,7 +3151,24 @@ impl Rule for NamedBarrierInvalidRule {
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
     let cta_threads = kernel.directives.threads_per_cta().map(i64::from);
-    for inst in &kernel.instructions {
+    let has_dyn_bar = kernel.instructions.iter().any(|inst| {
+      matches!(inst.opcode, "bar" | "barrier")
+        && !inst.has_exact_mod("warp")
+        && !inst.has_exact_mod("cluster")
+        && (inst.has_mod("sync") || inst.has_mod("arrive"))
+        && matches!(inst.operands.first(), Some(Operand::Reg(_)))
+    });
+    let has_full_bar0 = kernel.instructions.iter().any(|inst| {
+      matches!(inst.opcode, "bar" | "barrier")
+        && !inst.has_exact_mod("warp")
+        && !inst.has_exact_mod("cluster")
+        && (inst.has_mod("sync") || inst.has_mod("arrive"))
+        && inst.operands.first().and_then(Operand::as_i64) == Some(0)
+        && (inst.operands.len() <= 1 || inst.operands.get(1).and_then(Operand::as_i64) == cta_threads)
+    });
+    let dyn_ranges = if has_dyn_bar { eval_named_barrier_ranges(kernel) } else { Vec::new() };
+
+    for (idx, inst) in kernel.instructions.iter().enumerate() {
       if !matches!(inst.opcode, "bar" | "barrier")
         || inst.has_exact_mod("warp")
         || inst.has_exact_mod("cluster")
@@ -2406,6 +3191,43 @@ impl Rule for NamedBarrierInvalidRule {
               id
             ),
             mgpu_fix: "Use a valid named barrier ID in 0..=15.".into(),
+          }];
+        }
+      } else if let Some(Some((lo, hi))) = dyn_ranges.get(idx) {
+        if *lo < 0 || *hi >= 16 {
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            instruction: inst.format_short(),
+            count: 1,
+            why_slow: format!(
+              "Dynamic named barrier ID range [{}..={}] can exceed the PTX ISA 0..=15 barrier limit.",
+              lo, hi
+            ),
+            mgpu_fix: "Bound the dynamic barrier ID register strictly within 1..=15 (e.g. warpgroup_id + 1).".into(),
+          }];
+        }
+        let is_partial = matches!(
+          (inst.operands.get(1).and_then(Operand::as_i64), cta_threads),
+          (Some(cnt), Some(cta)) if cnt > 0 && cnt < cta
+        );
+        if is_partial && has_full_bar0 && *lo <= 0 && *hi >= 0 {
+          return vec![Finding {
+            rule_id: self.id().into(),
+            severity: Severity::Reject,
+            kernel: kernel.name.to_string(),
+            line: inst.line,
+            loop_depth: inst.loop_depth,
+            instruction: inst.format_short(),
+            count: 1,
+            why_slow: format!(
+              "Partial-CTA dynamic barrier ID range [{}..={}] includes barrier 0, which aliases full-CTA `bar.sync 0` used in the same kernel and risks deadlock.",
+              lo, hi
+            ),
+            mgpu_fix: "Offset dynamic warpgroup barrier IDs by +1 (`add.u32 %r_bar, %r_wg, 1;`) so partial barriers stay in 1..=15 and never collide with `bar.sync 0`.".into(),
           }];
         }
       }

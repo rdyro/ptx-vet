@@ -290,10 +290,40 @@ impl Rule for HotLoopLayoutRelayoutRule {
       }];
     }
 
-    // Scope prmt floods per loop and emit Warn when no dynamic shfl.idx is present
-    // (avoids hard-rejecting legitimate INT4/FP8 in-register dequantization loops).
+    // Scope prmt floods per loop and emit Warn when no dynamic shfl.idx is present,
+    // exempting recognized INT4/INT8/FP8 magic-bias dequantization loops.
+    let is_magic_dequant_imm = |v: i64| -> bool {
+      let u = v as u64 & 0xFFFF_FFFF;
+      matches!(
+        u,
+        0x4B00
+          | 0x6400
+          | 0x4300
+          | 0x4B00_0000
+          | 0x6400_6400
+          | 0x4300_4300
+          | 0x6408_6408
+          | 0x4308_4308
+          | 0xE480_E480
+          | 0xC308_C308
+          | 0x8080_8080
+      )
+    };
+    let kernel_has_magic_dequant = kernel.instructions.iter().any(|i| {
+      if i.opcode == "prmt" {
+        i.operands
+          .get(1..=2)
+          .is_some_and(|ops| ops.iter().any(|o| o.as_i64().is_some_and(is_magic_dequant_imm)))
+      } else {
+        matches!(i.opcode, "mov" | "lop3" | "or" | "xor" | "sub" | "add")
+          && i.operands.iter().skip(1).any(|o| o.as_i64().is_some_and(is_magic_dequant_imm))
+      }
+    });
     for lp in &kernel.loops {
       let mut prmts: Vec<&Instruction<'_>> = Vec::new();
+      let mut has_lop3_or_bfe = false;
+      let mut has_packed_fp_arith = false;
+      let mut has_magic_in_loop = false;
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
@@ -301,10 +331,34 @@ impl Rule for HotLoopLayoutRelayoutRule {
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           if inst.opcode == "prmt" {
             prmts.push(inst);
+            // Check only data operands (1..=2), never the byte-selector immediate (operand 3).
+            if inst
+              .operands
+              .get(1..=2)
+              .is_some_and(|ops| ops.iter().any(|o| o.as_i64().is_some_and(is_magic_dequant_imm)))
+            {
+              has_magic_in_loop = true;
+            }
+          } else if matches!(inst.opcode, "lop3" | "bfe") {
+            has_lop3_or_bfe = true;
+          } else if matches!(inst.opcode, "sub" | "add" | "fma")
+            && matches!(inst.dtype, Some(DataType::F16x2 | DataType::Bf16x2))
+          {
+            has_packed_fp_arith = true;
+          } else if inst.opcode == "sub"
+            && inst.dtype == Some(DataType::F32)
+            && inst.operands.iter().any(|o| match o {
+              Operand::Imm(s) => s.eq_ignore_ascii_case("0f4b000000") || s.eq_ignore_ascii_case("0f4b000080"),
+              _ => false,
+            })
+          {
+            has_magic_in_loop = true;
           }
         }
       }
-      if prmts.len() >= 4 {
+      let is_dequant_loop =
+        has_magic_in_loop || (has_packed_fp_arith && (has_lop3_or_bfe || kernel_has_magic_dequant));
+      if prmts.len() >= 4 && !is_dequant_loop {
         let first = prmts[0];
         return vec![Finding {
           rule_id: self.id().into(),

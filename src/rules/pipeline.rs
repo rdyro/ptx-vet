@@ -794,19 +794,133 @@ impl Rule for ExcessiveBarSyncRule {
     let cta_threads = kernel.directives.threads_per_cta();
     let is_cta_bar = |i: &Instruction<'_>| classify_cta_barrier(i, cta_threads).is_some_and(|(_, full)| full);
 
-    let mut prologue_dup_bar: Option<&Instruction<'_>> = None;
-    for block in &kernel.blocks {
-      let mut prev_bar: Option<(String, Option<(&str, bool)>)> = None;
-      for inst in &kernel.instructions[block.inst_range.clone()] {
+    let bar_key = |inst: &Instruction<'_>| -> (String, Option<(String, bool)>) {
+      let cur_id = inst.operands.first().map_or_else(String::new, |o| {
+        let mut s = String::new();
+        o.format(&mut s);
+        s
+      });
+      let cur_pred = inst.predicate.as_ref().map(|p| (p.reg.to_string(), p.negated));
+      (cur_id, cur_pred)
+    };
+    let resets_bar = |inst: &Instruction<'_>, cur: &(String, Option<(String, bool)>)| -> bool {
+      let id_is_reg = !cur.0.is_empty() && cur.0.parse::<i64>().is_err();
+      let mut clobbers_key = false;
+      inst.for_each_dst_reg(|d| {
+        if id_is_reg && d == cur.0 {
+          clobbers_key = true;
+        }
+        if let Some((ref preg, _)) = cur.1 {
+          if d == preg {
+            clobbers_key = true;
+          }
+        }
+      });
+      if clobbers_key {
+        return true;
+      }
+      matches!(
+        inst.opcode,
+        "ld"
+          | "st"
+          | "cp"
+          | "atom"
+          | "red"
+          | "mma"
+          | "wgmma"
+          | "tcgen05"
+          | "tcgen06"
+          | "ldmatrix"
+          | "stmatrix"
+          | "mbarrier"
+          | "fence"
+          | "membar"
+          | "call"
+          | "tensormap"
+          | "multimem"
+          | "bar"
+          | "barrier"
+          | "setmaxnreg"
+          | "clusterlaunchcontrol"
+          | "griddepcontrol"
+      )
+    };
+
+    // Forward CFG must-analysis: tracks whether ALL incoming paths from entry have already
+    // executed an identical full-CTA `bar.sync` with zero intervening memory/shared/async/call ops.
+    #[derive(Clone, PartialEq, Eq)]
+    enum BarState {
+      Top,
+      None,
+      Bar(String, Option<(String, bool)>),
+    }
+    let nb = kernel.blocks.len();
+    let mut reachable = vec![false; nb];
+    for &bid in &kernel.rpo {
+      reachable[bid] = true;
+    }
+    let mut out_state = vec![BarState::Top; nb];
+    let meet = |a: &BarState, b: &BarState| -> BarState {
+      match (a, b) {
+        (BarState::Top, x) | (x, BarState::Top) => x.clone(),
+        (BarState::Bar(id1, p1), BarState::Bar(id2, p2)) if id1 == id2 && p1 == p2 => {
+          BarState::Bar(id1.clone(), p1.clone())
+        }
+        _ => BarState::None,
+      }
+    };
+    let transfer_block = |bid: usize, init: BarState| -> BarState {
+      let mut st = init;
+      for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
         if is_cta_bar(inst) {
-          let cur_id = inst.operands.first().map_or_else(String::new, |o| {
-            let mut s = String::new();
-            o.format(&mut s);
-            s
-          });
-          let cur_pred = inst.predicate.as_ref().map(|p| (p.reg, p.negated));
-          if let Some((ref pid, ppred)) = prev_bar {
-            if pid == &cur_id && ppred == cur_pred {
+          let (id, pred) = bar_key(inst);
+          st = BarState::Bar(id, pred);
+        } else if let BarState::Bar(ref id, ref pred) = st {
+          if resets_bar(inst, &(id.clone(), pred.clone())) {
+            st = BarState::None;
+          }
+        }
+      }
+      st
+    };
+    let compute_in = |bid: usize, out_st: &[BarState]| -> BarState {
+      if bid == 0 || kernel.blocks[bid].preds.is_empty() {
+        return BarState::None;
+      }
+      let mut acc = BarState::Top;
+      let mut any_pred = false;
+      for &p in &kernel.blocks[bid].preds {
+        if !reachable[p] {
+          continue;
+        }
+        any_pred = true;
+        acc = meet(&acc, &out_st[p]);
+      }
+      if any_pred { acc } else { BarState::None }
+    };
+    for _ in 0..nb.saturating_mul(2).max(16) {
+      let mut changed = false;
+      for &bid in &kernel.rpo {
+        let in_st = compute_in(bid, &out_state);
+        let next = transfer_block(bid, in_st);
+        if next != out_state[bid] {
+          out_state[bid] = next;
+          changed = true;
+        }
+      }
+      if !changed {
+        break;
+      }
+    }
+
+    let mut prologue_dup_bar: Option<&Instruction<'_>> = None;
+    for &bid in &kernel.rpo {
+      let mut st = compute_in(bid, &out_state);
+      for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+        if is_cta_bar(inst) {
+          let (cur_id, cur_pred) = bar_key(inst);
+          if let BarState::Bar(ref pid, ref ppred) = st {
+            if pid == &cur_id && ppred == &cur_pred {
               if inst.loop_depth >= 1 {
                 return vec![Finding {
                   rule_id: self.id().into(),
@@ -825,44 +939,10 @@ impl Rule for ExcessiveBarSyncRule {
               }
             }
           }
-          prev_bar = Some((cur_id, cur_pred));
-        } else if prev_bar.is_some() {
-          let mut clobbers_pred = false;
-          if let Some((_, Some((preg, _)))) = prev_bar {
-            inst.for_each_dst_reg(|d| {
-              if d == preg {
-                clobbers_pred = true;
-              }
-            });
-          }
-          if clobbers_pred
-            || matches!(
-              inst.opcode,
-              "ld"
-                | "st"
-                | "cp"
-                | "atom"
-                | "red"
-                | "mma"
-                | "wgmma"
-                | "tcgen05"
-                | "tcgen06"
-                | "ldmatrix"
-                | "stmatrix"
-                | "mbarrier"
-                | "fence"
-                | "membar"
-                | "call"
-                | "tensormap"
-                | "multimem"
-                | "bar"
-                | "barrier"
-                | "setmaxnreg"
-                | "clusterlaunchcontrol"
-                | "griddepcontrol"
-            )
-          {
-            prev_bar = None;
+          st = BarState::Bar(cur_id, cur_pred);
+        } else if let BarState::Bar(ref id, ref pred) = st {
+          if resets_bar(inst, &(id.clone(), pred.clone())) {
+            st = BarState::None;
           }
         }
       }

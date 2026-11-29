@@ -25,6 +25,7 @@ pub struct PtxasKernelStats {
   pub spill_stores: u32,
   pub spill_loads: u32,
   pub smem_bytes: u64,
+  pub dyn_smem_bytes: u64,
   pub has_dynamic_smem: bool,
   pub cmem_bytes: u64,
   pub active_ctas_per_sm: u32,
@@ -32,15 +33,26 @@ pub struct PtxasKernelStats {
 }
 
 impl PtxasKernelStats {
+  /// Apply dynamic SMEM bytes (from `--dyn-smem` or `// @dyn_smem`) and recompute occupancy.
+  pub fn apply_dyn_smem(&mut self, arch: Arch, threads_per_cta: u32, dyn_smem_bytes: u64) {
+    self.dyn_smem_bytes = dyn_smem_bytes;
+    let total = self.smem_bytes.saturating_add(dyn_smem_bytes);
+    let (ctas, occ) =
+      estimate_occupancy_with_barriers(arch, self.registers, threads_per_cta, total, self.barriers);
+    self.active_ctas_per_sm = ctas;
+    self.occupancy_pct = occ;
+  }
+
   pub fn to_json(&self) -> String {
     format!(
-      "{{\"name\":{},\"registers\":{},\"barriers\":{},\"spill_stores\":{},\"spill_loads\":{},\"smem_bytes\":{},\"has_dynamic_smem\":{},\"cmem_bytes\":{},\"active_ctas_per_sm\":{},\"occupancy_pct\":{}}}",
+      "{{\"name\":{},\"registers\":{},\"barriers\":{},\"spill_stores\":{},\"spill_loads\":{},\"smem_bytes\":{},\"dyn_smem_bytes\":{},\"has_dynamic_smem\":{},\"cmem_bytes\":{},\"active_ctas_per_sm\":{},\"occupancy_pct\":{}}}",
       json_escape(&self.name),
       self.registers,
       self.barriers,
       self.spill_stores,
       self.spill_loads,
       self.smem_bytes,
+      self.dyn_smem_bytes,
       self.has_dynamic_smem,
       self.cmem_bytes,
       self.active_ctas_per_sm,
@@ -118,7 +130,10 @@ pub fn estimate_occupancy_with_barriers(
   // Per CUDA `cuda_occupancy.h`: sm_80+ reserves 1024B/CTA and allocates in 128B chunks (256B on sm_75).
   let (smem_gran, smem_reserved): (u64, u64) = if arch.sm >= 80 { (128, 1024) } else { (256, 0) };
   let smem_aligned = if smem_bytes > 0 || smem_reserved > 0 {
-    smem_bytes.saturating_add(smem_reserved).div_ceil(smem_gran) * smem_gran
+    smem_bytes
+      .saturating_add(smem_reserved)
+      .div_ceil(smem_gran)
+      .saturating_mul(smem_gran)
   } else {
     0
   };
@@ -180,6 +195,7 @@ pub fn parse_ptxas_stderr(stderr: &str, arch: Arch, kernel_threads: &[(String, u
           spill_stores: 0,
           spill_loads: 0,
           smem_bytes: 0,
+          dyn_smem_bytes: 0,
           has_dynamic_smem: false,
           cmem_bytes: 0,
           active_ctas_per_sm: 0,

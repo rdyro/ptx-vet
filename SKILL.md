@@ -27,10 +27,10 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
 2. **Named-register authoring & live-register pressure (`--alloc-regs`, `--reg-report`)**:
    ```bash
    ptx-vet --alloc-regs kernel_named.ptx | ptx-vet --ptxas -
-   ptx-vet --reg-report kernel.ptx
+   ptx-vet --reg-report --dyn-smem 98304 kernel.ptx
    ```
    - Avoid hand-numbering `%r0..%r99` pools: author with named virtual registers, scoped `{ .reg ... }` blocks, and `// @helper name out:%rA` ... `// @endhelper` annotations so `scoped-reg-collision` and `loop-ptr-reg-clobber` catch accidental clobbers, then compact pools with `--alloc-regs`.
-   - Use `--reg-report` to pinpoint peak live pressure lines, per-prefix counts, live-across-backedge counts, and exact CTA/SM register occupancy cliffs (`threads * regs <= 65,536`).
+   - Use `--reg-report` to pinpoint peak live pressure lines, per-prefix counts, top-10 `peak_culprits` (flagging `0-use-in-loop` hoisted registers to rematerialize or defer), live-across-backedge counts, and exact CTA/SM register & dynamic SMEM occupancy cliffs (`threads * regs <= 65,536`).
 
 3. **32-lane SMEM bank-conflict, Tensor Core fragment, and stage-ring simulation (`--warp-report`, `--tc-report`, `--stage-report`)**:
    ```bash
@@ -49,12 +49,12 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
    - Tracks tagged SMEM byte offsets into every `mma` operand (`A`/`B` across all 32 lanes) and tagged MMA accumulator bytes into every SMEM epilogue store (`st.shared` / `stmatrix`).
    - Run whenever rewriting SMEM swizzles, switching `ld.shared` to `ldmatrix`, or switching `st.shared` to `stmatrix`: exit `0` (`LAYOUT MATCH`) proves 32-lane byte-level equivalence before compiling or running on GPU.
 
-5. **Physical register, spill, and SM occupancy ground truth (`--ptxas`)**:
+5. **Physical register, spill, and SM occupancy ground truth (`--ptxas`, `--dyn-smem`)**:
    ```bash
-   ptx-vet --ptxas kernel.ptx
+   ptx-vet --ptxas --dyn-smem 98304 kernel.ptx
    ```
    - Shells out to `ptxas -v -O3 -arch=<target>` (respects `PTXAS` env var).
-   - Prints exact `ptxas: <N>r, <S>B/<L>B spill, <M>B smem, <O>% occ` in the kernel header.
+   - Prints exact `ptxas: <N>r, <S>B/<L>B spill, <M>B[+<D>B dyn|+dyn] smem, <C> CTA(s)/SM (<O>% occ)` in the kernel header; pass `--dyn-smem <bytes>` or annotate kernels with `// @dyn_smem <bytes>` to fold `.extern .shared` allocations into SMEM occupancy and enforce `smem-optin-overflow`.
    - Rejects with `ptxas-physical-spill` if `spill_stores > 0 || spill_loads > 0` (catches `ptxas` CSE register spills that virtual PTX liveness alone cannot see).
    - Use `--allow ptxas-physical-spill` only when intentionally inspecting stats while debugging a spilling kernel.
 
@@ -69,6 +69,7 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
 - `--profile scientific`: `core` rules only (allows intentional FP64, exact IEEE `div.rn`/`sqrt.rn`, and scalar FMA solvers while still rejecting spills, bank conflicts, int div/rem, and sync hazards).
 - `--profile strict`: adds Hopper+/Blackwell architecture enforcement (`legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`).
 - `--arch <target>`: override SM target (`a100`, `sm_80`, `ada`, `h100`, `sm_90a`, `b200`, `sm_100a`, `b300`, `sm_103a`, `rtx50`, `sm_120a`, `vr200`, `sm_107a`, `rubin`, `sm_130a`).
+- `--dyn-smem <bytes>`: specify runtime dynamic `.extern .shared` allocation per CTA (overrides `// @dyn_smem <bytes>`) for `smem-optin-overflow`, `--ptxas`, and `--reg-report`.
 - `--allow <ids>`, `--enable <ids>`, `--only <ids>`: fine-grained rule control.
 - `--rules <file.toml>`: load custom declarative IR rules and `[config]` overrides without recompiling Rust.
 - `--json`: machine-readable output for all modes (`vet`, `--list-rules`, `--warp-report`, `--tc-report`, `--stage-report`, `--reg-report`, `--diff-layout`, and multi-file sweeps).
@@ -78,10 +79,12 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
 When `ptx-vet` rejects a kernel, fix the root cause in this priority order:
 
 1. **Correctness & Safety (never suppress)**:
+   - `ptx-syntax-invalid`: `.extern .shared` inside `.entry`/`.func` or immediate operands on packed `.f16x2`/`.bf16x2` instructions.
    - `reg-def-use-safety`: undeclared or uninitialized register read on some CFG path.
    - `divergent-sync-hazard`: `bar.sync` / `barrier.sync` / `bar.warp.sync` reachable under lane-divergent branch (`%tid` / `%laneid`).
+   - `named-barrier-invalid`: static or dynamic named barrier ID outside `0..=15`, partial-CTA aliasing barrier `0`, or invalid arrival thread count.
    - `tma-store-ordering-hazard`: missing `fence.proxy.async.shared::cta` before `cp.async.bulk.tensor` SMEM->GMEM.
-   - `smem-static-oob`: constant SMEM access past declared `.shared` buffer bounds.
+   - `smem-static-oob` / `smem-optin-overflow`: constant SMEM access past `.shared` bounds or static + dynamic SMEM exceeding target SM opt-in limit.
    - `wgmma-sync-hazard` / `tcgen05-sync-hazard`: missing `fence` / `commit_group` / `wait_group` / `mbarrier` sync around async MMA.
 
 2. **Physical Spills & Register Cliffs (`local-mem-spill`, `register-pressure-cliff`, `ptxas-physical-spill`)**:
@@ -97,18 +100,18 @@ When `ptx-vet` rejects a kernel, fix the root cause in this priority order:
    - Replace synchronous `ld.global` + `st.shared` staging with `cp.async.cg.shared.global` (16B, bypasses L1) or TMA `cp.async.bulk.tensor`.
    - Use multi-stage ring buffers (`N >= 2` stages): prefetch `N-1` stages in prologue, then in the K-loop issue `cp.async` for stage `k + N - 1`, `cp.async.commit_group`, `cp.async.wait_group N-2`, `bar.sync 0`, compute stage `k`.
 
-5. **Memory Width & ALU Hygiene (`narrow-gmem-in-loop`, `narrow-smem-store`, `int-divrem-in-loop`, `accidental-fp64`)**:
+5. **Memory Width & ALU Hygiene (`narrow-gmem-in-loop`, `narrow-smem-store`, `int-divrem-in-loop`, `accidental-fp64`, `ftz-norm-rsqrt`)**:
    - Vectorize global memory loops to 128-bit (`v4.b32`) or 256-bit (`v8.b32` on `sm_100+`/`sm_120a`); keep any scalar remainder in a small dedicated tail loop.
    - Hoist integer division/modulo out of inner loops or replace with shifts/magic-number multiplies.
-   - Use `mul.wide.u32` / `mad.wide.u32` instead of `cvt.u64` chains where possible, and keep float math in FP32/BF16/FP16 rather than FP64.
+   - Use `mul.wide.u32` / `mad.wide.u32` instead of `cvt.u64` chains where possible, keep float math in FP32/BF16/FP16 rather than FP64, and drop `.ftz` on norm `rsqrt.approx.f32` (or clamp with a compile-time positive normal floor) when using runtime `eps`.
 
 ## 4. Python Integration
 
 ```python
 from python.ptx_vet import vet_ptx, warp_report, diff_layout, vet_mgpu_kernel
 
-rep = vet_ptx(ptx_src, arch="sm_120a", ptxas=True, raise_on_reject=False)
-ptxas_stats = rep["kernels"][0]["ptxas"]  # registers, spill_stores, spill_loads, smem_bytes, occupancy_pct
+rep = vet_ptx(ptx_src, arch="sm_120a", ptxas=True, dyn_smem=98304, raise_on_reject=False)
+ptxas_stats = rep["kernels"][0]["ptxas"]  # registers, spill_stores, spill_loads, smem_bytes, dyn_smem_bytes, occupancy_pct
 sim = warp_report(ptx_src, warp=0)
 diff = diff_layout(orig_ptx, edited_ptx, warp=0)
 assert diff["matched"], diff["mismatches"]

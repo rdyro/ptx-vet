@@ -173,6 +173,16 @@ impl Arch {
     }
   }
 
+  /// Per-CTA driver-reserved SMEM overhead (`cuda_occupancy.h`: 1024 B on sm_80+, 0 B on sm_75).
+  pub fn smem_reserved_bytes(self) -> u64 {
+    if self.sm >= 80 { 1024 } else { 0 }
+  }
+
+  /// Maximum opt-in shared memory per CTA (`CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN`).
+  pub fn max_optin_smem_bytes(self) -> u64 {
+    self.max_smem_bytes().saturating_sub(self.smem_reserved_bytes())
+  }
+
   pub fn label(self) -> String {
     match self.suffix {
       Some(c) => format!("sm_{}{c}", self.sm),
@@ -498,6 +508,7 @@ pub struct Predicate<'a> {
 #[derive(Debug, Clone)]
 pub enum Operand<'a> {
   Reg(&'a str),
+  NegReg(&'a str),
   RegPair(&'a str, &'a str),
   Vec(Vec<&'a str>),
   VecPair(Vec<&'a str>, &'a str),
@@ -515,7 +526,7 @@ impl<'a> Operand<'a> {
   pub fn for_each_reg(&self, mut f: impl FnMut(&'a str)) {
     let is_reg = |s: &str| s != "_" && !s.as_bytes().first().is_some_and(u8::is_ascii_digit);
     match self {
-      Operand::Reg(r) if is_reg(r) => f(r),
+      Operand::Reg(r) | Operand::NegReg(r) if is_reg(r) => f(r),
       Operand::RegPair(a, b) => {
         if is_reg(a) {
           f(a);
@@ -570,6 +581,10 @@ impl<'a> Operand<'a> {
   pub fn format(&self, out: &mut String) {
     match self {
       Operand::Reg(r) | Operand::Imm(r) | Operand::Ident(r) => out.push_str(r),
+      Operand::NegReg(r) => {
+        out.push('!');
+        out.push_str(r);
+      }
       Operand::SymExpr(s) | Operand::ConstInt(_, s) => out.push_str(s),
       Operand::NegImm(r) => {
         out.push('-');
@@ -1123,11 +1138,15 @@ pub struct KernelIr<'a> {
   pub name: &'a str,
   pub is_entry: bool,
   pub line: usize,
+  pub end_line: usize,
   pub directives: KernelDirectives,
   pub regs: RegSummary,
   pub max_live_32bit_regs: u32,
   pub local_decls: Vec<LocalDecl<'a>>,
   pub shared_bytes: u64,
+  pub module_shared_bytes: u64,
+  pub dyn_smem_bytes: Option<u64>,
+  pub extern_shared_lines: Vec<usize>,
   pub shared_decls: Vec<SharedDecl<'a>>,
   pub total_shared_decls: usize,
   pub instructions: Vec<Instruction<'a>>,
@@ -1152,5 +1171,6 @@ pub struct PtxModule<'a> {
   pub address_size: Option<u32>,
   pub global_shared_bytes: u64,
   pub has_extern_shared: bool,
+  pub dyn_smem_bytes: Option<u64>,
   pub kernels: Vec<KernelIr<'a>>,
 }

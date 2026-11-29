@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal, Read};
 use std::process::ExitCode;
 
 use ptx_vet::ir::{Arch, KernelIr};
-use ptx_vet::liveness_report::{analyze_reg_pressure, RegPressureReport};
+use ptx_vet::liveness_report::{analyze_reg_pressure_with_dyn_smem, RegPressureReport};
 use ptx_vet::parser::{parse_ptx_no_liveness, parse_ptx_no_liveness_jobs};
 use ptx_vet::reg_alloc::allocate_registers;
 use ptx_vet::report::{json_escape, VetReport};
@@ -30,7 +30,8 @@ fn print_usage() {
        --enable <r1,r2,...>      Opt into specific strict/ml rule IDs (comma-separated, repeatable)\n  \
        --only <r1,r2,...>        Run only specified rule IDs (comma-separated, repeatable)\n  \
        --ptxas                   Also run `ptxas -v` ground-truth pass (physical regs, real spills, SMEM, occupancy %)\n  \
-       --reg-report              Print per-line live-register heatmap, peak hotspots, and occupancy cliff hints\n  \
+       --dyn-smem <bytes>        Dynamic `.extern .shared` SMEM budget in bytes (overrides `// @dyn_smem` for occupancy & opt-in limit checks)\n  \
+       --reg-report              Print per-line live-register heatmap, peak hotspots, spill culprits, and occupancy cliff hints\n  \
        --alloc-regs              Graph-color named/scoped virtual registers into minimal compact PTX register pools\n  \
        --tc-report               Print symbolic Tensor Core ldmatrix/mma.sync/stmatrix fragment mapping report\n  \
        --stage-report            Print static SMEM cp.async/barrier stage-liveness timeline and ring race checks\n  \
@@ -229,6 +230,19 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
         reject_val(flag, inline_val)?;
         opts.run_ptxas = true;
       }
+      "--dyn-smem" => {
+        let val = take_value(args, &mut i, inline_val, "--dyn-smem")?;
+        let clean = val.replace('_', "");
+        let parsed = if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+          u64::from_str_radix(hex, 16).ok()
+        } else {
+          clean.parse::<u64>().ok()
+        };
+        opts.dyn_smem_bytes = Some(parsed.ok_or_else(|| {
+          eprintln!("error: invalid --dyn-smem value '{val}' (expected non-negative byte count)");
+          ExitCode::from(2)
+        })?);
+      }
       "--reg-report" => {
         reject_val(flag, inline_val)?;
         set_mode(&mut mode, Mode::RegReport)?;
@@ -353,6 +367,10 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
   let mode = mode.unwrap_or(Mode::Vet);
   if mode != Mode::Vet && (opts.run_ptxas || deny_warnings) {
     eprintln!("error: --ptxas and --deny-warnings are only valid in default vetting mode");
+    return Err(ExitCode::from(2));
+  }
+  if opts.dyn_smem_bytes.is_some() && !matches!(mode, Mode::Vet | Mode::RegReport) {
+    eprintln!("error: --dyn-smem is only valid in default vetting mode or with --reg-report");
     return Err(ExitCode::from(2));
   }
 
@@ -621,7 +639,9 @@ fn main() -> ExitCode {
   match &cli.mode {
     Mode::Vet => run_vet(&cli),
     Mode::ListRules => unreachable!(),
-    Mode::RegReport => run_kernel_report(&cli, analyze_reg_pressure),
+    Mode::RegReport => run_kernel_report(&cli, |k, arch| {
+      analyze_reg_pressure_with_dyn_smem(k, arch, cli.opts.dyn_smem_bytes)
+    }),
     Mode::TcReport => run_kernel_report(&cli, |k, _| analyze_tc_fragments(k, cli.warp_id)),
     Mode::StageReport => run_kernel_report(&cli, |k, _| analyze_stage_timeline(k)),
     Mode::WarpReport => run_kernel_report(&cli, |k, _| analyze_warp_smem(k, cli.warp_id)),

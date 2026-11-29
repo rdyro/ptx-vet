@@ -98,6 +98,13 @@ impl Profile {
 #[derive(Debug, Clone, Copy)]
 pub struct ArchContext {
   pub arch: Arch,
+  pub dyn_smem_override: Option<u64>,
+}
+
+impl ArchContext {
+  pub fn effective_dyn_smem(&self, kernel: &KernelIr<'_>) -> u64 {
+    self.dyn_smem_override.or(kernel.dyn_smem_bytes).unwrap_or(0)
+  }
 }
 
 #[derive(Debug, Clone)]
@@ -145,14 +152,17 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
     Box::new(compute::IntDivRemInLoopRule),
     Box::new(tensor_core::F32FmaLoopMissedTcRule),
     Box::new(compute::UnapproxFp32InLoopRule),
+    Box::new(compute::FtzNormRsqrtRule),
     Box::new(pipeline::ExcessiveBarSyncRule),
     Box::new(memory::SerializingAtomicsRule),
     Box::new(tensor_core::WgmmaSyncHazardRule),
     Box::new(tensor_core::Tcgen05SyncHazardRule),
     Box::new(memory::GenericAddrSpaceRule),
     Box::new(occupancy::RegisterPressureCliffRule),
+    Box::new(occupancy::SmemOptinOverflowRule),
     Box::new(occupancy::MissingLaunchBoundsRule),
     // Static PTX correctness & 32-lane warp SMEM layout/bank-conflict rules:
+    Box::new(correctness::PtxSyntaxInvalidRule),
     Box::new(correctness::RegDefUseSafetyRule),
     Box::new(correctness::DivergentSyncHazardRule),
     Box::new(correctness::TmaStoreOrderingHazardRule),

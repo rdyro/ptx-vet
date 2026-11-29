@@ -376,6 +376,10 @@ impl<'a> WarpSim<'a> {
       Operand::Reg(r) => self
         .lookup(r, sc)
         .map_or((0, 0), |id| (self.state.pred_known[id], self.state.pred_val[id])),
+      Operand::NegReg(r) => self.lookup(r, sc).map_or((0, 0), |id| {
+        let k = self.state.pred_known[id];
+        (k, k & !self.state.pred_val[id])
+      }),
       _ => match op.as_i64() {
         Some(0) => (0xFFFF_FFFFu32, 0),
         Some(_) => (0xFFFF_FFFFu32, 0xFFFF_FFFFu32),
@@ -1191,7 +1195,7 @@ impl<'a> WarpSim<'a> {
   }
 
   fn step_selp(&mut self, inst: &Instruction<'a>, sc: usize, may_mask: u32, must_mask: u32) {
-    let (Some(Operand::Reg(dst)), Some(op1), Some(op2), Some(Operand::Reg(pred))) = (
+    let (Some(Operand::Reg(dst)), Some(op1), Some(op2), Some(op3)) = (
       inst.operands.first(),
       inst.operands.get(1),
       inst.operands.get(2),
@@ -1201,9 +1205,8 @@ impl<'a> WarpSim<'a> {
     };
     let a = self.eval_operand(op1, sc);
     let b = self.eval_operand(op2, sc);
-    let pid_full = self
-      .lookup(pred, sc)
-      .filter(|&id| (self.state.pred_known[id] & may_mask) == may_mask);
+    let (pk, pv) = self.eval_pred_3val(op3, sc);
+    let pred_full = (pk & may_mask) == may_mask;
     let saved_tags = if self.track_tags {
       let id_a = match op1 {
         Operand::Reg(r) => self.lookup(r, sc),
@@ -1213,11 +1216,10 @@ impl<'a> WarpSim<'a> {
         Operand::Reg(r) => self.lookup(r, sc),
         _ => None,
       };
-      if let Some(pid) = pid_full {
-        let pm = self.state.pred_val[pid];
+      if pred_full {
         let mut out = [[0u64; 8]; 32];
         for (l, dst_l) in out.iter_mut().enumerate() {
-          *dst_l = if (pm & (1u32 << l)) != 0 {
+          *dst_l = if (pv & (1u32 << l)) != 0 {
             id_a.map_or([0u64; 8], |id| self.state.reg_tags[id][l])
           } else {
             id_b.map_or([0u64; 8], |id| self.state.reg_tags[id][l])
@@ -1232,14 +1234,13 @@ impl<'a> WarpSim<'a> {
     } else {
       None
     };
-    let res = if let Some(pid) = pid_full {
-      let pm = self.state.pred_val[pid];
-      if (pm & may_mask) == may_mask {
+    let res = if pred_full {
+      if (pv & may_mask) == may_mask {
         a
-      } else if (pm & may_mask) == 0 {
+      } else if (pv & may_mask) == 0 {
         b
       } else if a.kind == b.kind && a.kind != ValKind::Unknown {
-        let lanes = Lanes::from_fn(|l| if (pm & (1u32 << l)) != 0 { a.lanes.0[l] } else { b.lanes.0[l] });
+        let lanes = Lanes::from_fn(|l| if (pv & (1u32 << l)) != 0 { a.lanes.0[l] } else { b.lanes.0[l] });
         RegSlot { kind: a.kind, lanes }
       } else {
         RegSlot::default()

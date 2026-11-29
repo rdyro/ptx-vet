@@ -279,6 +279,10 @@ impl Rule for NarrowGmemInLoopRule {
       if lp.depth == 1 && has_vec128_gmem_loop && !lp_has_wide && scalar.len() <= 3 && lp_inst_count <= 24 {
         continue;
       }
+      // Single guarded scalar fallback or per-row metadata flag inside a loop already dominated by 128-bit+ global ops.
+      if lp_has_wide && scalar.len() == 1 {
+        continue;
+      }
       if has_vec128_gmem_loop && scalar.len() <= 2 {
         if best_warn.is_none() {
           best_warn = Some((scalar[0], scalar.len()));

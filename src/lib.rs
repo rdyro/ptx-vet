@@ -30,6 +30,8 @@ pub struct VetOptions {
   pub custom_rules: Vec<CustomRuleSpec>,
   pub check_device_funcs: bool,
   pub run_ptxas: bool,
+  /// Optional dynamic `.extern .shared` SMEM budget (bytes) overriding `// @dyn_smem`.
+  pub dyn_smem_bytes: Option<u64>,
   /// Worker thread budget (`0` = auto CPU count, `1` = single-threaded, `>= 2` = up to N threads).
   pub jobs: usize,
 }
@@ -139,7 +141,7 @@ pub fn vet_ptx_with_rules(
 ) -> Result<VetReport, ParseError> {
   let module = parse_ptx_opts(src, true, opts.jobs)?;
   let arch = opts.arch_override.unwrap_or(module.arch);
-  let ctx = ArchContext { arch };
+  let ctx = ArchContext { arch, dyn_smem_override: opts.dyn_smem_bytes };
 
   let active_rules: Vec<(&dyn Rule, Option<Severity>)> = rules
     .iter()
@@ -240,6 +242,13 @@ pub fn vet_ptx_with_rules(
     let mut stats = res.map_err(|message| ParseError { line: 0, message })?;
     for st in &mut stats {
       st.has_dynamic_smem = module.has_extern_shared;
+      if let Some(k) = module.kernels.iter().find(|k| k.name == st.name) {
+        let eff_dyn = ctx.effective_dyn_smem(k);
+        if eff_dyn > 0 {
+          let threads = k.directives.threads_per_cta().unwrap_or(256);
+          st.apply_dyn_smem(arch, threads, eff_dyn);
+        }
+      }
     }
     let ptxas_rule_enabled = !opts.allow_rules.contains("ptxas-physical-spill")
       && (opts.only_rules.is_empty() || opts.only_rules.contains("ptxas-physical-spill"));
