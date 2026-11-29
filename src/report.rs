@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::ir::PtxModule;
 use crate::ptxas::PtxasKernelStats;
 use crate::rules::{Finding, Severity};
@@ -88,35 +90,21 @@ impl VetReport {
       ("", "", "", "", "", "", "")
     };
 
-    let mut out = String::new();
-    let ver = self
-      .ptx_version
-      .map_or_else(|| "?".into(), |(a, b)| format!("{a}.{b}"));
-    out.push_str(&format!(
-      "{bold}ptx-vet{reset} target={cyan}{}{reset} ({}) ptx={ver} kernels={}\n",
-      self.target,
-      self.gpu_gen,
-      self.kernels.len()
-    ));
+    let mut out = String::with_capacity(256 + self.kernels.len() * 128 + self.findings.len() * 256);
+    let _ = write!(out, "{bold}ptx-vet{reset} target={cyan}{}{reset} ({}) ptx=", self.target, self.gpu_gen);
+    match self.ptx_version {
+      Some((a, b)) => {
+        let _ = write!(out, "{a}.{b}");
+      }
+      None => out.push('?'),
+    }
+    let _ = writeln!(out, " kernels={}", self.kernels.len());
 
     for k in &self.kernels {
       let tag = if k.is_entry { "entry" } else { "func" };
-      let ptxas_suffix = k.ptxas.as_ref().map_or_else(String::new, |p| {
-        let cta_unit = if p.active_ctas_per_sm == 1 { "CTA" } else { "CTAs" };
-        let dyn_tag = if p.dyn_smem_bytes > 0 {
-          format!("+{}B dyn", p.dyn_smem_bytes)
-        } else if p.has_dynamic_smem {
-          "+dyn".to_string()
-        } else {
-          String::new()
-        };
-        format!(
-          " | ptxas: {}r, {}B/{}B spill, {}B{dyn_tag} smem, {} {cta_unit}/SM ({}% occ)",
-          p.registers, p.spill_stores, p.spill_loads, p.smem_bytes, p.active_ctas_per_sm, p.occupancy_pct
-        )
-      });
-      out.push_str(&format!(
-        "  {dim}[{tag}] {} | {} insts, {} BBs, {} loop(s) (max depth {}), {} live/{} vregs, {}B smem, {}B local | tc={} tma={} cp_async={}{ptxas_suffix}{reset}\n",
+      let _ = write!(
+        out,
+        "  {dim}[{tag}] {} | {} insts, {} BBs, {} loop(s) (max depth {}), {} live/{} vregs, {}B smem, {}B local | tc={} tma={} cp_async={}",
         k.name,
         k.instructions,
         k.basic_blocks,
@@ -129,29 +117,43 @@ impl VetReport {
         if k.has_tensor_core { "yes" } else { "no" },
         if k.has_tma { "yes" } else { "no" },
         if k.has_cp_async { "yes" } else { "no" },
-      ));
+      );
+      if let Some(p) = &k.ptxas {
+        let cta_unit = if p.active_ctas_per_sm == 1 { "CTA" } else { "CTAs" };
+        let _ = write!(out, " | ptxas: {}r, {}B/{}B spill, {}B", p.registers, p.spill_stores, p.spill_loads, p.smem_bytes);
+        if p.dyn_smem_bytes > 0 {
+          let _ = write!(out, "+{}B dyn", p.dyn_smem_bytes);
+        } else if p.has_dynamic_smem {
+          out.push_str("+dyn");
+        }
+        let _ = write!(out, " smem, {} {cta_unit}/SM ({}% occ)", p.active_ctas_per_sm, p.occupancy_pct);
+      }
+      let _ = writeln!(out, "{reset}");
     }
 
     let skipped_funcs = self.kernels.len().saturating_sub(self.checked_kernels);
     if self.findings.is_empty() {
       if self.checked_kernels == 0 && !self.kernels.is_empty() {
-        out.push_str(&format!(
-          "\n{dim}note: 0 .entry kernels checked ({} .func body/bodies skipped; pass --check-funcs to inspect){reset}\n",
+        let _ = writeln!(
+          out,
+          "\n{dim}note: 0 .entry kernels checked ({} .func body/bodies skipped; pass --check-funcs to inspect){reset}",
           self.kernels.len()
-        ));
+        );
       } else if skipped_funcs > 0 {
-        out.push_str(&format!(
-          "\n{dim}note: {skipped_funcs} .func body/bodies skipped (pass --check-funcs to inspect){reset}\n"
-        ));
+        let _ = writeln!(
+          out,
+          "\n{dim}note: {skipped_funcs} .func body/bodies skipped (pass --check-funcs to inspect){reset}"
+        );
       }
-      out.push_str(&format!("\n{green}{bold}PASS{reset}: 0 rejections, 0 warnings\n"));
+      let _ = writeln!(out, "\n{green}{bold}PASS{reset}: 0 rejections, 0 warnings");
       return out;
     }
 
     if skipped_funcs > 0 {
-      out.push_str(&format!(
-        "\n{dim}note: {skipped_funcs} .func body/bodies skipped (pass --check-funcs to inspect){reset}\n"
-      ));
+      let _ = writeln!(
+        out,
+        "\n{dim}note: {skipped_funcs} .func body/bodies skipped (pass --check-funcs to inspect){reset}"
+      );
     }
     out.push('\n');
     for f in &self.findings {
@@ -159,50 +161,58 @@ impl VetReport {
         Severity::Reject => (red, "REJECT"),
         Severity::Warn => (yellow, "WARN"),
       };
-      let count_note = if f.count > 1 { format!(" (x{})", f.count) } else { String::new() };
-      out.push_str(&format!(
-        "{sev_color}{bold}{sev_label}{reset}[{bold}{}{reset}] {}:{}{count_note} (loop_depth={})\n",
-        f.rule_id, f.kernel, f.line, f.loop_depth
-      ));
-      out.push_str(&format!("  {dim}inst:{reset} {}\n", f.instruction));
-      out.push_str(&format!("  {dim}why :{reset} {}\n", f.why_slow));
-      out.push_str(&format!("  {dim}fix :{reset} {}\n\n", f.mgpu_fix));
+      let _ = write!(out, "{sev_color}{bold}{sev_label}{reset}[{bold}{}{reset}] {}:{}", f.rule_id, f.kernel, f.line);
+      if f.count > 1 {
+        let _ = write!(out, " (x{})", f.count);
+      }
+      let _ = writeln!(out, " (loop_depth={})", f.loop_depth);
+      let _ = writeln!(out, "  {dim}inst:{reset} {}", f.instruction);
+      let _ = writeln!(out, "  {dim}why :{reset} {}", f.why_slow);
+      let _ = writeln!(out, "  {dim}fix :{reset} {}\n", f.mgpu_fix);
     }
 
-    let status = if self.is_rejected(deny_warnings) {
-      format!("{red}{bold}REJECTED{reset}")
+    if self.is_rejected(deny_warnings) {
+      let _ = write!(out, "{red}{bold}REJECTED{reset}");
     } else {
-      format!("{green}{bold}PASSED (with warnings){reset}")
-    };
-    out.push_str(&format!(
-      "{status}: {} rejection(s), {} warning(s)\n",
-      self.reject_count(),
-      self.warn_count()
-    ));
+      let _ = write!(out, "{green}{bold}PASSED (with warnings){reset}");
+    }
+    let _ = writeln!(out, ": {} rejection(s), {} warning(s)", self.reject_count(), self.warn_count());
     out
   }
 
   pub fn to_json(&self, deny_warnings: bool) -> String {
-    let mut s = String::from("{");
-    s.push_str(&format!("\"rejected\":{},", self.is_rejected(deny_warnings)));
-    s.push_str(&format!("\"target\":{},", json_escape(&self.target)));
-    s.push_str(&format!("\"gpu_gen\":{},", json_escape(&self.gpu_gen)));
+    let mut s = String::with_capacity(256 + self.kernels.len() * 256 + self.findings.len() * 384);
+    self.write_json(&mut s, deny_warnings);
+    s
+  }
+
+  pub fn write_json(&self, s: &mut String, deny_warnings: bool) {
+    let _ = write!(s, "{{\"rejected\":{},\"target\":", self.is_rejected(deny_warnings));
+    json_escape_into(s, &self.target);
+    s.push_str(",\"gpu_gen\":");
+    json_escape_into(s, &self.gpu_gen);
     match self.ptx_version {
-      Some((a, b)) => s.push_str(&format!("\"ptx_version\":\"{a}.{b}\",")),
-      None => s.push_str("\"ptx_version\":null,"),
+      Some((a, b)) => {
+        let _ = write!(s, ",\"ptx_version\":\"{a}.{b}\"");
+      }
+      None => s.push_str(",\"ptx_version\":null"),
     }
-    s.push_str(&format!("\"reject_count\":{},", self.reject_count()));
-    s.push_str(&format!("\"warn_count\":{},", self.warn_count()));
-    s.push_str(&format!("\"checked_kernels\":{},", self.checked_kernels));
-    s.push_str("\"kernels\":[");
+    let _ = write!(
+      s,
+      ",\"reject_count\":{},\"warn_count\":{},\"checked_kernels\":{},\"kernels\":[",
+      self.reject_count(),
+      self.warn_count(),
+      self.checked_kernels
+    );
     for (i, k) in self.kernels.iter().enumerate() {
       if i > 0 {
         s.push(',');
       }
-      let ptxas_json = k.ptxas.as_ref().map_or_else(|| "null".to_string(), PtxasKernelStats::to_json);
-      s.push_str(&format!(
-        "{{\"name\":{},\"is_entry\":{},\"instructions\":{},\"basic_blocks\":{},\"loops\":{},\"max_loop_depth\":{},\"virtual_32bit_regs\":{},\"max_live_32bit_regs\":{},\"shared_bytes\":{},\"local_bytes\":{},\"has_tensor_core\":{},\"has_tma\":{},\"has_cp_async\":{},\"ptxas\":{ptxas_json}}}",
-        json_escape(&k.name),
+      s.push_str("{\"name\":");
+      json_escape_into(s, &k.name);
+      let _ = write!(
+        s,
+        ",\"is_entry\":{},\"instructions\":{},\"basic_blocks\":{},\"loops\":{},\"max_loop_depth\":{},\"virtual_32bit_regs\":{},\"max_live_32bit_regs\":{},\"shared_bytes\":{},\"local_bytes\":{},\"has_tensor_core\":{},\"has_tma\":{},\"has_cp_async\":{},\"ptxas\":",
         k.is_entry,
         k.instructions,
         k.basic_blocks,
@@ -215,45 +225,67 @@ impl VetReport {
         k.has_tensor_core,
         k.has_tma,
         k.has_cp_async
-      ));
+      );
+      match &k.ptxas {
+        Some(p) => s.push_str(&p.to_json()),
+        None => s.push_str("null"),
+      }
+      s.push('}');
     }
     s.push_str("],\"findings\":[");
     for (i, f) in self.findings.iter().enumerate() {
       if i > 0 {
         s.push(',');
       }
-      s.push_str(&format!(
-        "{{\"rule_id\":{},\"severity\":{},\"kernel\":{},\"line\":{},\"loop_depth\":{},\"instruction\":{},\"count\":{},\"why_slow\":{},\"mgpu_fix\":{}}}",
-        json_escape(&f.rule_id),
-        json_escape(f.severity.as_str()),
-        json_escape(&f.kernel),
-        f.line,
-        f.loop_depth,
-        json_escape(&f.instruction),
-        f.count,
-        json_escape(&f.why_slow),
-        json_escape(&f.mgpu_fix)
-      ));
+      s.push_str("{\"rule_id\":");
+      json_escape_into(s, &f.rule_id);
+      s.push_str(",\"severity\":");
+      json_escape_into(s, f.severity.as_str());
+      s.push_str(",\"kernel\":");
+      json_escape_into(s, &f.kernel);
+      let _ = write!(s, ",\"line\":{},\"loop_depth\":{},\"instruction\":", f.line, f.loop_depth);
+      json_escape_into(s, &f.instruction);
+      let _ = write!(s, ",\"count\":{},\"why_slow\":", f.count);
+      json_escape_into(s, &f.why_slow);
+      s.push_str(",\"mgpu_fix\":");
+      json_escape_into(s, &f.mgpu_fix);
+      s.push('}');
     }
     s.push_str("]}");
-    s
   }
+}
+
+pub fn json_escape_into(out: &mut String, v: &str) {
+  out.push('"');
+  let mut last = 0usize;
+  for (idx, b) in v.bytes().enumerate() {
+    let esc = match b {
+      b'"' => Some("\\\""),
+      b'\\' => Some("\\\\"),
+      b'\n' => Some("\\n"),
+      b'\r' => Some("\\r"),
+      b'\t' => Some("\\t"),
+      0..=0x1F => None,
+      _ => continue,
+    };
+    if idx > last {
+      out.push_str(&v[last..idx]);
+    }
+    if let Some(s) = esc {
+      out.push_str(s);
+    } else {
+      let _ = write!(out, "\\u{:04x}", b);
+    }
+    last = idx + 1;
+  }
+  if last < v.len() {
+    out.push_str(&v[last..]);
+  }
+  out.push('"');
 }
 
 pub fn json_escape(v: &str) -> String {
   let mut out = String::with_capacity(v.len() + 2);
-  out.push('"');
-  for ch in v.chars() {
-    match ch {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-      c => out.push(c),
-    }
-  }
-  out.push('"');
+  json_escape_into(&mut out, v);
   out
 }

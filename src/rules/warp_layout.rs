@@ -57,64 +57,70 @@ fn findings_for_report(rule_id: &str, kernel: &KernelIr<'_>, report: &crate::war
   if let Some(bad) = report.accesses.iter().find(|a| a.misaligned_lanes > 0) {
     let align = bad.bytes_per_lane.min(16);
     let inst = &kernel.instructions[bad.inst_idx];
-    return vec![Finding {
-      rule_id: rule_id.into(),
-      severity: Severity::Reject,
-      kernel: kernel.name.to_string(),
-      line: bad.line,
-      loop_depth: bad.loop_depth,
-      instruction: inst.format_short(),
-      count: report.misaligned_ops,
-      why_slow: format!(
+    return vec![Finding::at_inst(
+      rule_id,
+      Severity::Reject,
+      kernel,
+      inst,
+      report.misaligned_ops,
+      format!(
         "32-lane warp simulation found {}/{} active lanes misaligned for {}-byte alignment on {}; misaligned shared-memory accesses trap or fault at runtime.",
         bad.misaligned_lanes, bad.active_lanes, align, inst.raw_opcode
       ),
-      mgpu_fix: format!(
+      format!(
         "Ensure SMEM base and per-lane offsets are multiples of {} bytes (e.g. 16-byte aligned row pointers for ldmatrix/stmatrix and v4 loads).",
         align
       ),
-    }];
+    )];
   }
 
   // 2. Severe (>=8-way) in-loop SMEM bank conflicts -> Reject; moderate (4..7-way) -> Warn.
-  let severe: Vec<_> =
-    report.accesses.iter().filter(|a| a.loop_depth >= 1 && a.bank_ways >= 8).collect();
-  if let Some(worst) = severe.iter().max_by_key(|a| a.bank_ways) {
+  let (mut severe_cnt, mut severe_worst): (usize, Option<&crate::warp_sim::SmemAccessInfo>) = (0, None);
+  let (mut mod_cnt, mut mod_worst): (usize, Option<&crate::warp_sim::SmemAccessInfo>) = (0, None);
+  for a in &report.accesses {
+    if a.loop_depth >= 1 && a.bank_ways >= 4 {
+      mod_cnt += 1;
+      if mod_worst.is_none_or(|w| a.bank_ways >= w.bank_ways) {
+        mod_worst = Some(a);
+      }
+      if a.bank_ways >= 8 {
+        severe_cnt += 1;
+        if severe_worst.is_none_or(|w| a.bank_ways >= w.bank_ways) {
+          severe_worst = Some(a);
+        }
+      }
+    }
+  }
+  if let Some(worst) = severe_worst {
     let inst = &kernel.instructions[worst.inst_idx];
-    return vec![Finding {
-      rule_id: rule_id.into(),
-      severity: Severity::Reject,
-      kernel: kernel.name.to_string(),
-      line: worst.line,
-      loop_depth: worst.loop_depth,
-      instruction: inst.format_short(),
-      count: severe.len(),
-      why_slow: format!(
+    return vec![Finding::at_inst(
+      rule_id,
+      Severity::Reject,
+      kernel,
+      inst,
+      severe_cnt,
+      format!(
         "32-lane warp simulation measured a {}-way SMEM bank conflict inside a loop on {}, serializing shared-memory throughput by {}x.",
         worst.bank_ways, inst.raw_opcode, worst.bank_ways
       ),
-      mgpu_fix: "Apply plgpu.SwizzleTransform(128/64/32) or pad/permute SMEM tile columns so the 32 lanes spread across distinct 32-bit banks.".into(),
-    }];
+      "Apply plgpu.SwizzleTransform(128/64/32) or pad/permute SMEM tile columns so the 32 lanes spread across distinct 32-bit banks.",
+    )];
   }
 
-  let moderate: Vec<_> =
-    report.accesses.iter().filter(|a| a.loop_depth >= 1 && a.bank_ways >= 4).collect();
-  if let Some(worst) = moderate.iter().max_by_key(|a| a.bank_ways) {
+  if let Some(worst) = mod_worst {
     let inst = &kernel.instructions[worst.inst_idx];
-    return vec![Finding {
-      rule_id: rule_id.into(),
-      severity: Severity::Warn,
-      kernel: kernel.name.to_string(),
-      line: worst.line,
-      loop_depth: worst.loop_depth,
-      instruction: inst.format_short(),
-      count: moderate.len(),
-      why_slow: format!(
+    return vec![Finding::at_inst(
+      rule_id,
+      Severity::Warn,
+      kernel,
+      inst,
+      mod_cnt,
+      format!(
         "32-lane warp simulation measured a {}-way SMEM bank conflict inside a loop on {}, reducing shared-memory bandwidth by {}x.",
         worst.bank_ways, inst.raw_opcode, worst.bank_ways
       ),
-      mgpu_fix: "Adjust SMEM swizzle/padding or column permutation so adjacent warp lanes map to distinct 32-bit banks.".into(),
-    }];
+      "Adjust SMEM swizzle/padding or column permutation so adjacent warp lanes map to distinct 32-bit banks.",
+    )];
   }
 
   Vec::new()

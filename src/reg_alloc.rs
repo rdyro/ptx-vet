@@ -706,7 +706,6 @@ pub fn allocate_registers(src: &str) -> Result<RegAllocReport, ParseError> {
 
     let liv = compute_cfg_liveness(
       &kernel.instructions,
-      &kernel.inst_scopes,
       &kernel.blocks,
       &kernel.rpo,
       &kernel.scoped_regs,
@@ -977,7 +976,6 @@ impl Rule for ScopedRegCollisionRule {
     }
     let liv = compute_cfg_liveness(
       &kernel.instructions,
-      &kernel.inst_scopes,
       &kernel.blocks,
       &kernel.rpo,
       &kernel.scoped_regs,

@@ -32,7 +32,20 @@ pub enum TokenKind<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token<'a> {
   pub kind: TokenKind<'a>,
-  pub line: usize,
+  pub line: u32,
+  pub start: u32,
+}
+
+impl Token<'_> {
+  #[inline]
+  pub fn end(&self) -> usize {
+    let s = self.start as usize;
+    match self.kind {
+      TokenKind::Ident(x) | TokenKind::Number(x) | TokenKind::Str(x) => s + x.len(),
+      TokenKind::LShift | TokenKind::RShift => s + 2,
+      _ => s + 1,
+    }
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,19 +62,36 @@ impl std::fmt::Display for LexError {
 
 impl std::error::Error for LexError {}
 
-fn is_ident_start(b: u8) -> bool {
-  b.is_ascii_alphabetic() || matches!(b, b'_' | b'.' | b'$' | b'%')
-}
+const IDENT_START: [bool; 256] = {
+  let mut t = [false; 256];
+  let mut i = 0;
+  while i < 256 {
+    let b = i as u8;
+    t[i] = b.is_ascii_alphabetic() || matches!(b, b'_' | b'.' | b'$' | b'%');
+    i += 1;
+  }
+  t
+};
 
-fn is_ident_cont(b: u8) -> bool {
-  b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'%')
-}
+const IDENT_CONT: [bool; 256] = {
+  let mut t = [false; 256];
+  let mut i = 0;
+  while i < 256 {
+    let b = i as u8;
+    t[i] = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$' | b'%');
+    i += 1;
+  }
+  t
+};
 
 pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
+  if src.len() > u32::MAX as usize {
+    return Err(LexError { line: 0, message: "input exceeds 4 GiB limit".into() });
+  }
   let bytes = src.as_bytes();
   let len = bytes.len();
   let mut i = 0usize;
-  let mut line = 1usize;
+  let mut line = 1u32;
   let mut tokens = Vec::with_capacity(len / 5);
 
   while i < len {
@@ -98,7 +128,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
         i += 1;
       }
       if !closed {
-        return Err(LexError { line: start_line, message: "unterminated block comment".into() });
+        return Err(LexError { line: start_line as usize, message: "unterminated block comment".into() });
       }
       continue;
     }
@@ -128,9 +158,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
         }
       }
       if !closed {
-        return Err(LexError { line: start_line, message: "unterminated string literal".into() });
+        return Err(LexError { line: start_line as usize, message: "unterminated string literal".into() });
       }
-      tokens.push(Token { kind: TokenKind::Str(&src[start..i]), line: start_line });
+      tokens.push(Token { kind: TokenKind::Str(&src[start..i]), line: start_line, start: start as u32 });
       continue;
     }
     if b.is_ascii_digit() {
@@ -149,14 +179,14 @@ pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
         }
         i += 1;
       }
-      tokens.push(Token { kind: TokenKind::Number(&src[start..i]), line });
+      tokens.push(Token { kind: TokenKind::Number(&src[start..i]), line, start: start as u32 });
       continue;
     }
-    if is_ident_start(b) {
+    if IDENT_START[b as usize] {
       let start = i;
       i += 1;
       while i < len {
-        if is_ident_cont(bytes[i]) {
+        if IDENT_CONT[bytes[i] as usize] {
           i += 1;
         } else if bytes[i] == b':' && i + 1 < len && bytes[i + 1] == b':' {
           // Keep PTX scope/qualifier pairs like `ld.param::entry.b64` or `shared::cta` as one token.
@@ -165,16 +195,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
           break;
         }
       }
-      tokens.push(Token { kind: TokenKind::Ident(&src[start..i]), line });
+      tokens.push(Token { kind: TokenKind::Ident(&src[start..i]), line, start: start as u32 });
       continue;
     }
     if b == b'<' && i + 1 < len && bytes[i + 1] == b'<' {
-      tokens.push(Token { kind: TokenKind::LShift, line });
+      tokens.push(Token { kind: TokenKind::LShift, line, start: i as u32 });
       i += 2;
       continue;
     }
     if b == b'>' && i + 1 < len && bytes[i + 1] == b'>' {
-      tokens.push(Token { kind: TokenKind::RShift, line });
+      tokens.push(Token { kind: TokenKind::RShift, line, start: i as u32 });
       i += 2;
       continue;
     }
@@ -214,7 +244,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token<'_>>, LexError> {
         continue;
       }
     };
-    tokens.push(Token { kind, line });
+    tokens.push(Token { kind, line, start: i as u32 });
     i += 1;
   }
   Ok(tokens)

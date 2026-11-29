@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{BasicBlock, FastHashMap, Instruction, NaturalLoop, RegDeclTable};
-use crate::parser::BodyItem;
 
 fn resolve_scoped<'a, 'm, T>(
   map: &'m FastHashMap<(usize, &'a str), T>,
@@ -22,21 +21,15 @@ fn resolve_scoped<'a, 'm, T>(
 
 #[allow(clippy::type_complexity)]
 pub(crate) fn build_cfg_and_loops<'a>(
-  items: Vec<BodyItem<'a>>,
+  instructions: &mut [Instruction<'a>],
+  inst_scopes: &[usize],
+  labels: &[(usize, &'a str, usize)],
   scope_parents: &[Option<usize>],
   branch_targets: &FastHashMap<(usize, &'a str), Vec<&'a str>>,
-) -> (
-  Vec<Instruction<'a>>,
-  Vec<usize>,
-  Vec<BasicBlock<'a>>,
-  Vec<NaturalLoop>,
-  Vec<usize>,
-  Vec<Option<usize>>,
-) {
-  let mut instructions: Vec<Instruction<'a>> = Vec::new();
-  let mut inst_scopes: Vec<usize> = Vec::new();
-  let mut blocks: Vec<BasicBlock<'a>> = Vec::new();
-  let mut label_to_block: FastHashMap<(usize, &'a str), usize> = FastHashMap::default();
+) -> (Vec<BasicBlock<'a>>, Vec<NaturalLoop>, Vec<usize>, Vec<Option<usize>>) {
+  let mut blocks: Vec<BasicBlock<'a>> = Vec::with_capacity(labels.len().saturating_mul(2).max(4));
+  let mut label_to_block: FastHashMap<(usize, &'a str), usize> =
+    FastHashMap::with_capacity_and_hasher(labels.len(), Default::default());
 
   let mut cur_label: Option<(&'a str, usize)> = None;
   let mut cur_start = 0usize;
@@ -65,32 +58,26 @@ pub(crate) fn build_cfg_and_loops<'a>(
     }
   };
 
-  for item in items {
-    match item {
-      BodyItem::Label { name, scope_id } => {
-        flush_block(&mut blocks, &mut label_to_block, &mut cur_label, &mut cur_start, instructions.len());
-        cur_label = Some((name, scope_id));
-      }
-      BodyItem::Inst { inst, scope_id } => {
-        let is_term = inst.is_terminator();
-        instructions.push(inst);
-        inst_scopes.push(scope_id);
-        if is_term {
-          flush_block(
-            &mut blocks,
-            &mut label_to_block,
-            &mut cur_label,
-            &mut cur_start,
-            instructions.len(),
-          );
-        }
-      }
+  let mut li = 0usize;
+  for (idx, inst) in instructions.iter().enumerate() {
+    while li < labels.len() && labels[li].0 == idx {
+      flush_block(&mut blocks, &mut label_to_block, &mut cur_label, &mut cur_start, idx);
+      cur_label = Some((labels[li].1, labels[li].2));
+      li += 1;
     }
+    if inst.is_terminator() {
+      flush_block(&mut blocks, &mut label_to_block, &mut cur_label, &mut cur_start, idx + 1);
+    }
+  }
+  while li < labels.len() {
+    flush_block(&mut blocks, &mut label_to_block, &mut cur_label, &mut cur_start, instructions.len());
+    cur_label = Some((labels[li].1, labels[li].2));
+    li += 1;
   }
   flush_block(&mut blocks, &mut label_to_block, &mut cur_label, &mut cur_start, instructions.len());
 
   if blocks.is_empty() {
-    return (instructions, inst_scopes, blocks, Vec::new(), Vec::new(), Vec::new());
+    return (blocks, Vec::new(), Vec::new(), Vec::new());
   }
 
   let n = blocks.len();
@@ -161,7 +148,7 @@ pub(crate) fn build_cfg_and_loops<'a>(
     .into_iter()
     .map(|mut lp| {
       lp.depth = blocks[lp.header].loop_depth;
-      lp.is_mbarrier_spin = compute_is_mbarrier_spin(&instructions, &blocks, &lp.body);
+      lp.is_mbarrier_spin = compute_is_mbarrier_spin(instructions, &blocks, &lp.body);
       lp
     })
     .collect();
@@ -173,7 +160,7 @@ pub(crate) fn build_cfg_and_loops<'a>(
     loops[i].has_nested_compute = has_nested;
   }
 
-  (instructions, inst_scopes, blocks, loops, rpo, doms)
+  (blocks, loops, rpo, doms)
 }
 
 fn compute_is_mbarrier_spin(
@@ -418,15 +405,20 @@ fn tarjan_sccs(blocks: &[BasicBlock<'_>], idom: &[Option<usize>]) -> Vec<Vec<usi
           lowlink[parent] = lowlink[parent].min(lowlink[v_id]);
         }
         if lowlink[v_id] == index[v_id] {
-          let mut comp = Vec::new();
-          while let Some(w) = tarjan_stack.pop() {
-            on_stack[w] = false;
-            comp.push(w);
-            if w == v_id {
-              break;
+          if tarjan_stack.last() == Some(&v_id) && !blocks[v_id].succs.contains(&v_id) {
+            tarjan_stack.pop();
+            on_stack[v_id] = false;
+          } else {
+            let mut comp = Vec::new();
+            while let Some(w) = tarjan_stack.pop() {
+              on_stack[w] = false;
+              comp.push(w);
+              if w == v_id {
+                break;
+              }
             }
+            sccs.push(comp);
           }
-          sccs.push(comp);
         }
       }
     }
@@ -434,77 +426,98 @@ fn tarjan_sccs(blocks: &[BasicBlock<'_>], idom: &[Option<usize>]) -> Vec<Vec<usi
   sccs
 }
 
+#[inline]
 pub(crate) fn is_ptx_special_reg(r: &str) -> bool {
-  const SPECIAL_PREFIXES: &[&str] = &[
-    "%tid.",
-    "%ntid.",
-    "%ctaid.",
-    "%nctaid.",
-    "%clusterid.",
-    "%nclusterid.",
-    "%cluster_ctaid.",
-    "%cluster_nctaid.",
-    "%lanemask_",
-    "%reserved_smem_offset_",
-  ];
-  if SPECIAL_PREFIXES.iter().any(|p| r.starts_with(p)) {
-    return true;
+  let b = r.as_bytes();
+  // Fast reject normal virtual regs (`%r0`, `%f12`, `%p0`, `%rd5`, `%r_foo`) in 3 instructions.
+  if b.len() < 4 || b[0] != b'%' || !b[2].is_ascii_lowercase() {
+    return false;
   }
-  if let Some(rest) = r.strip_prefix("%envreg") {
-    return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+  match b[1] {
+    b't' => r.starts_with("%tid.") || matches!(r, "%tid" | "%total_smem_size"),
+    b'n' => {
+      r.starts_with("%ntid.")
+        || r.starts_with("%nctaid.")
+        || r.starts_with("%nclusterid.")
+        || matches!(r, "%ntid" | "%nctaid" | "%nclusterid" | "%nwarpid" | "%nsmid")
+    }
+    b'c' => {
+      r.starts_with("%ctaid.")
+        || r.starts_with("%clusterid.")
+        || r.starts_with("%cluster_ctaid.")
+        || r.starts_with("%cluster_nctaid.")
+        || matches!(
+          r,
+          "%ctaid"
+            | "%clusterid"
+            | "%cluster_ctaid"
+            | "%cluster_nctaid"
+            | "%clock"
+            | "%clock_hi"
+            | "%clock64"
+            | "%cluster_ctarank"
+            | "%cluster_nctarank"
+            | "%current_graph_exec"
+        )
+    }
+    b'l' => r == "%laneid" || r.starts_with("%lanemask_"),
+    b'w' => r == "%warpid",
+    b's' => r == "%smid",
+    b'g' => matches!(r, "%gridid" | "%globaltimer" | "%globaltimer_lo" | "%globaltimer_hi"),
+    b'd' => r == "%dynamic_smem_size",
+    b'a' => r == "%aggr_smem_size",
+    b'i' => r == "%is_explicit_cluster",
+    b'r' => r.starts_with("%reserved_smem_offset_"),
+    b'e' => r
+      .strip_prefix("%envreg")
+      .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit())),
+    b'p' => r.strip_prefix("%pm").is_some_and(|rest| {
+      let idx = rest.strip_suffix("_64").unwrap_or(rest);
+      idx.len() == 1 && matches!(idx.as_bytes()[0], b'0'..=b'7')
+    }),
+    _ => false,
   }
-  if let Some(rest) = r.strip_prefix("%pm") {
-    let idx = rest.strip_suffix("_64").unwrap_or(rest);
-    return idx.len() == 1 && matches!(idx.as_bytes()[0], b'0'..=b'7');
-  }
-  matches!(
-    r,
-    "%tid"
-      | "%ntid"
-      | "%ctaid"
-      | "%nctaid"
-      | "%clusterid"
-      | "%nclusterid"
-      | "%cluster_ctaid"
-      | "%cluster_nctaid"
-      | "%laneid"
-      | "%warpid"
-      | "%nwarpid"
-      | "%smid"
-      | "%nsmid"
-      | "%gridid"
-      | "%clock"
-      | "%clock_hi"
-      | "%clock64"
-      | "%globaltimer"
-      | "%globaltimer_lo"
-      | "%globaltimer_hi"
-      | "%dynamic_smem_size"
-      | "%total_smem_size"
-      | "%aggr_smem_size"
-      | "%is_explicit_cluster"
-      | "%cluster_ctarank"
-      | "%cluster_nctarank"
-      | "%current_graph_exec"
-  )
 }
 
+#[inline]
 pub(crate) fn strip_vec_lane(name: &str) -> &str {
-  match name.rsplit_once('.') {
-    Some((lhs, "x" | "y" | "z" | "w" | "r" | "g" | "b" | "a")) => lhs,
-    _ => name,
+  let b = name.as_bytes();
+  if b.len() >= 2
+    && b[b.len() - 2] == b'.'
+    && matches!(b[b.len() - 1], b'x' | b'y' | b'z' | b'w' | b'r' | b'g' | b'b' | b'a')
+  {
+    &name[..b.len() - 2]
+  } else {
+    name
   }
 }
 
+#[inline]
 pub(crate) fn has_vec_lane_suffix(name: &str) -> bool {
-  strip_vec_lane(name) != name
+  strip_vec_lane(name).len() != name.len()
 }
 
-/// Flat-bitset CFG liveness analysis estimating peak simultaneous live 32-bit registers.
-/// Uses contiguous `nb * words` bitsets, CSR per-instruction def/use tables, and O(1) incremental
-/// live-slot counting for high CPU throughput on multi-thousand-register kernels.
-/// Build a shared scoped-register index once per kernel for reuse across correctness rules
-/// and the 32-lane warp simulator (eliminating redundant HashMap builds per rule).
+#[inline]
+fn special_reg_bit(r: &str) -> u16 {
+  use crate::ir::*;
+  match r {
+    "%tid.x" => SPEC_TID_X,
+    "%tid.y" => SPEC_TID_Y,
+    "%tid.z" => SPEC_TID_Z,
+    "%laneid" => SPEC_LANEID,
+    "%ctaid.x" => SPEC_CTAID_X,
+    "%ctaid.y" => SPEC_CTAID_Y,
+    "%ctaid.z" => SPEC_CTAID_Z,
+    "%nctaid.x" => SPEC_NCTAID_X,
+    "%nctaid.y" => SPEC_NCTAID_Y,
+    "%nctaid.z" => SPEC_NCTAID_Z,
+    "%ntid.x" | "%ntid.y" | "%ntid.z" | "%warpid" | "%nwarpid" => SPEC_CTA_SMALL_OTHER,
+    _ => 0,
+  }
+}
+
+/// Build a shared scoped-register index + flat per-instruction def/use CSR once per kernel
+/// for reuse across liveness, correctness rules, and the 32-lane warp simulator.
 pub fn build_scoped_reg_index<'a>(
   instructions: &[Instruction<'a>],
   inst_scopes: &[usize],
@@ -512,18 +525,27 @@ pub fn build_scoped_reg_index<'a>(
   reg_decls: &RegDeclTable<'a>,
   entry_defined_regs: &[&'a str],
 ) -> crate::ir::ScopedRegIndex<'a> {
-  let mut decl_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-  let mut use_map: FastHashMap<(usize, &'a str), u32> = FastHashMap::default();
-  let mut id_slots: Vec<u32> = Vec::new();
-  let mut id_decl_bits: Vec<u32> = Vec::new();
-  let mut id_names: Vec<(usize, &'a str)> = Vec::new();
-  let mut intern = |r: &'a str, sc: usize| {
+  let n_inst = instructions.len();
+  let single_scope = scope_parents.len() <= 1;
+  let est = (n_inst / 2).clamp(32, 1024);
+  let mut decl_map: FastHashMap<(usize, &'a str), u32> = if single_scope {
+    FastHashMap::default()
+  } else {
+    FastHashMap::with_capacity_and_hasher(est, Default::default())
+  };
+  let mut use_map: FastHashMap<(usize, &'a str), u32> =
+    FastHashMap::with_capacity_and_hasher(est, Default::default());
+  let mut id_slots: Vec<u32> = Vec::with_capacity(est);
+  let mut id_decl_bits: Vec<u32> = Vec::with_capacity(est);
+  let mut id_names: Vec<(usize, &'a str)> = Vec::with_capacity(est);
+  let mut intern = |r: &'a str, sc: usize| -> Option<(u32, bool)> {
     if r == "_" || is_ptx_special_reg(r) {
-      return;
+      return None;
     }
     let canon = strip_vec_lane(r);
-    if use_map.contains_key(&(sc, canon)) {
-      return;
+    let has_lane = canon.len() != r.len();
+    if let Some(&existing) = use_map.get(&(sc, canon)) {
+      return Some((existing, has_lane));
     }
     let (decl_sc, slots, decl_bits) =
       if let Some((s, sl, bits)) = reg_decls.resolve(scope_parents, sc, canon) {
@@ -541,7 +563,13 @@ pub fn build_scoped_reg_index<'a>(
       } else {
         (0, u32::MAX, 0)
       };
-    let id = if let Some(&existing) = decl_map.get(&(decl_sc, canon)) {
+    let id = if single_scope {
+      let next = id_slots.len() as u32;
+      id_slots.push(slots);
+      id_decl_bits.push(decl_bits);
+      id_names.push((decl_sc, canon));
+      next
+    } else if let Some(&existing) = decl_map.get(&(decl_sc, canon)) {
       existing
     } else {
       let next = id_slots.len() as u32;
@@ -552,17 +580,59 @@ pub fn build_scoped_reg_index<'a>(
       next
     };
     use_map.insert((sc, canon), id);
+    Some((id, has_lane))
   };
   for &r in entry_defined_regs {
-    intern(r, 0);
+    let _ = intern(r, 0);
   }
+  let mut inst_def_offs = Vec::with_capacity(n_inst + 1);
+  let mut inst_def_data = Vec::with_capacity(n_inst + (n_inst >> 2));
+  let mut inst_use_offs = Vec::with_capacity(n_inst + 1);
+  let mut inst_use_data = Vec::with_capacity(n_inst.saturating_mul(2));
+  let mut inst_pred_id = vec![u32::MAX; n_inst];
+  let mut inst_special_srcs = vec![0u16; n_inst];
+  inst_def_offs.push(0u32);
+  inst_use_offs.push(0u32);
   for (idx, inst) in instructions.iter().enumerate() {
     let sc = inst_scopes[idx];
-    inst.for_each_dst_reg(|r| intern(r, sc));
-    inst.for_each_src_reg(|r| intern(r, sc));
+    inst.for_each_dst_reg(|r| {
+      if let Some((id, has_lane)) = intern(r, sc) {
+        inst_def_data.push((id << 1) | u32::from(has_lane));
+      }
+    });
+    inst_def_offs.push(inst_def_data.len() as u32);
+    if let Some(p) = &inst.predicate {
+      if p.reg != "_" {
+        if let Some((id, _)) = intern(p.reg, sc) {
+          inst_pred_id[idx] = id;
+        }
+      }
+    }
+    let mut spec = 0u16;
+    inst.for_each_data_src_reg(|r| {
+      if let Some((id, _)) = intern(r, sc) {
+        inst_use_data.push(id);
+      } else if r.starts_with('%') {
+        spec |= special_reg_bit(r);
+      }
+    });
+    inst_special_srcs[idx] = spec;
+    inst_use_offs.push(inst_use_data.len() as u32);
   }
   let num_regs = id_slots.len();
-  crate::ir::ScopedRegIndex { map: use_map, num_regs, id_slots, id_decl_bits, id_names }
+  crate::ir::ScopedRegIndex {
+    map: use_map,
+    num_regs,
+    id_slots,
+    id_decl_bits,
+    id_names,
+    inst_def_offs,
+    inst_def_data,
+    inst_use_offs,
+    inst_use_data,
+    inst_pred_id,
+    inst_special_srcs,
+  }
 }
 
 /// Shared CFG reaching-defs + backward liveness result reused by `compute_max_live_32bit_regs`,
@@ -581,10 +651,8 @@ pub(crate) struct CfgLiveness<'a> {
   pub live_out: Vec<u64>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_cfg_liveness<'a>(
   instructions: &[Instruction<'a>],
-  inst_scopes: &[usize],
   blocks: &[BasicBlock<'a>],
   rpo: &[usize],
   scoped_regs: &crate::ir::ScopedRegIndex<'a>,
@@ -627,24 +695,32 @@ pub(crate) fn compute_cfg_liveness<'a>(
   let entry_ids: Vec<u32> = entry_defined_regs.iter().filter_map(|&r| lookup(r, 0)).collect();
   let n_inst = instructions.len();
   let mut def_offs = Vec::with_capacity(n_inst + 1);
-  let mut def_data: Vec<u32> = Vec::with_capacity(n_inst * 2);
+  let mut def_data: Vec<u32> = Vec::with_capacity(scoped_regs.inst_def_data.len());
   let mut use_offs = Vec::with_capacity(n_inst + 1);
-  let mut use_data: Vec<u32> = Vec::with_capacity(n_inst * 3);
+  let mut use_data: Vec<u32> = Vec::with_capacity(scoped_regs.inst_use_data.len());
   def_offs.push(0u32);
   use_offs.push(0u32);
-  for (idx, inst) in instructions.iter().enumerate() {
-    let sc = inst_scopes[idx];
-    inst.for_each_dst_reg(|r| {
-      if let Some(id) = lookup(r, sc) {
-        def_data.push((id << 1) | u32::from(has_vec_lane_suffix(r)));
+  for idx in 0..n_inst {
+    for &packed in scoped_regs.inst_defs(idx) {
+      let lid = raw_to_liv[(packed >> 1) as usize];
+      if lid != u32::MAX {
+        def_data.push((lid << 1) | (packed & 1));
       }
-    });
+    }
     def_offs.push(def_data.len() as u32);
-    inst.for_each_src_reg(|r| {
-      if let Some(id) = lookup(r, sc) {
-        use_data.push(id);
+    let pid = scoped_regs.inst_pred_id[idx];
+    if pid != u32::MAX {
+      let lid = raw_to_liv[pid as usize];
+      if lid != u32::MAX {
+        use_data.push(lid);
       }
-    });
+    }
+    for &raw in scoped_regs.inst_uses(idx) {
+      let lid = raw_to_liv[raw as usize];
+      if lid != u32::MAX {
+        use_data.push(lid);
+      }
+    }
     use_offs.push(use_data.len() as u32);
   }
 
@@ -841,7 +917,6 @@ pub(crate) fn compute_cfg_liveness<'a>(
 
 pub(crate) fn compute_max_live_32bit_regs<'a>(
   instructions: &[Instruction<'a>],
-  inst_scopes: &[usize],
   blocks: &[BasicBlock<'a>],
   rpo: &[usize],
   scoped_regs: &crate::ir::ScopedRegIndex<'a>,
@@ -849,7 +924,6 @@ pub(crate) fn compute_max_live_32bit_regs<'a>(
 ) -> u32 {
   let liv = compute_cfg_liveness(
     instructions,
-    inst_scopes,
     blocks,
     rpo,
     scoped_regs,

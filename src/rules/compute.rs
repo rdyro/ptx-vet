@@ -197,7 +197,8 @@ fn parse_pos_normal_f32(op: &crate::ir::Operand<'_>, is_bit_dtype: bool) -> Opti
         return Some(v);
       }
     }
-    crate::ir::Operand::ConstInt(val, _) if is_bit_dtype => {
+    crate::ir::Operand::ConstInt(ci) if is_bit_dtype => {
+      let val = &ci.0;
       if let Ok(bits) = u32::try_from(*val) {
         let v = f32::from_bits(bits);
         if v.is_normal() && v > 0.0 {
@@ -231,7 +232,12 @@ impl Rule for FtzNormRsqrtRule {
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
     let nb = kernel.blocks.len();
     let num_regs = kernel.scoped_regs.num_regs;
-    if nb == 0 {
+    if nb == 0
+      || !kernel
+        .instructions
+        .iter()
+        .any(|i| i.opcode == "rsqrt" && i.dtype == Some(DataType::F32) && i.has_exact_mod("ftz"))
+    {
       return Vec::new();
     }
     let lookup = |r: &str, sc: usize| kernel.scoped_regs.lookup(r, sc);
@@ -363,7 +369,8 @@ impl Rule for FtzNormRsqrtRule {
                   new_pred_guards.push((pid, guarded_id, true_means_ge));
                 }
               }
-              Some(crate::ir::Operand::RegPair(p, q)) => {
+              Some(crate::ir::Operand::RegPair(pair)) => {
+                let (p, q) = &**pair;
                 let p_opt = if *p == "_" { None } else { lookup_scalar(p, sc) };
                 let q_opt = if *q == "_" { None } else { lookup_scalar(q, sc) };
                 if !(p_opt.is_some() && p_opt == q_opt) {

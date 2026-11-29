@@ -45,17 +45,17 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
       }
 
       if inst.opcode == "ld" && inst.state_space == StateSpace::Shared {
-        let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem { .. }));
+        let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem(_)));
         let addr_info = mem_op.and_then(|o| sim.eval_mem_addr(o, sc));
         sim.step_inst(inst, sc);
         if let Some((base, addrs)) = addr_info {
           let elem_bytes = inst.dtype.map_or(4, |d| d.bit_width().div_ceil(8)) as usize;
-          let dst_list: Vec<&str> = match inst.operands.first() {
-            Some(Operand::Vec(v)) => v.clone(),
-            Some(Operand::Reg(r)) => vec![*r],
-            _ => Vec::new(),
+          let dst_list: &[&str] = match inst.operands.first() {
+            Some(Operand::Vec(v)) => v,
+            Some(Operand::Reg(r)) => std::slice::from_ref(r),
+            _ => &[],
           };
-          for (ri, r) in dst_list.into_iter().enumerate() {
+          for (ri, &r) in dst_list.iter().enumerate() {
             if r == "_" {
               continue;
             }
@@ -76,18 +76,18 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
       }
 
       if inst.opcode == "ldmatrix" {
-        let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem { .. }));
+        let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem(_)));
         let addr_info = mem_op.and_then(|o| sim.eval_mem_addr(o, sc));
         sim.step_inst(inst, sc);
         if let Some((base, addrs)) = addr_info {
           if inst.has_exact_mod("m8n8") {
             let trans = inst.has_exact_mod("trans");
-            let dst_list: Vec<&str> = match inst.operands.first() {
-              Some(Operand::Vec(v)) => v.clone(),
-              Some(Operand::Reg(r)) => vec![*r],
-              _ => Vec::new(),
+            let dst_list: &[&str] = match inst.operands.first() {
+              Some(Operand::Vec(v)) => v,
+              Some(Operand::Reg(r)) => std::slice::from_ref(r),
+              _ => &[],
             };
-            for (m, r) in dst_list.into_iter().enumerate().take(4) {
+            for (m, &r) in dst_list.iter().enumerate().take(4) {
               if r == "_" {
                 continue;
               }
@@ -150,7 +150,7 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
       }
 
       if inst.opcode == "st" && inst.state_space == StateSpace::Shared {
-        let mem_op = inst.operands.first().filter(|o| matches!(o, Operand::Mem { .. }));
+        let mem_op = inst.operands.first().filter(|o| matches!(o, Operand::Mem(_)));
         if let (Some((base, addrs)), Some(val_op)) =
           (mem_op.and_then(|o| sim.eval_mem_addr(o, sc)), inst.operands.get(1))
         {
@@ -180,7 +180,7 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
       }
 
       if inst.opcode == "stmatrix" {
-        let mem_op = inst.operands.first().filter(|o| matches!(o, Operand::Mem { .. }));
+        let mem_op = inst.operands.first().filter(|o| matches!(o, Operand::Mem(_)));
         if let (Some((base, addrs)), Some(val_op)) =
           (mem_op.and_then(|o| sim.eval_mem_addr(o, sc)), inst.operands.get(1))
         {
@@ -230,7 +230,7 @@ fn trace_kernel_layout<'a>(kernel: &'a KernelIr<'a>, warp_id: u32) -> LayoutTrac
 
       sim.step_inst(inst, sc);
     }
-    propagate_to_succs(kernel, &rpo_pos, bid, &mut sim, &mut block_in);
+    propagate_to_succs(kernel, &rpo_pos, bid, &mut sim, &mut block_in, None);
   }
 
   LayoutTrace { mma_feeds, smem_writes }

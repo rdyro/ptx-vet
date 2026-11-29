@@ -120,6 +120,30 @@ pub struct Finding {
   pub mgpu_fix: String,
 }
 
+impl Finding {
+  pub fn at_inst(
+    rule_id: &str,
+    severity: Severity,
+    kernel: &KernelIr<'_>,
+    inst: &crate::ir::Instruction<'_>,
+    count: usize,
+    why_slow: impl Into<String>,
+    mgpu_fix: impl Into<String>,
+  ) -> Self {
+    Self {
+      rule_id: rule_id.into(),
+      severity,
+      kernel: kernel.name.to_string(),
+      line: inst.line,
+      loop_depth: inst.loop_depth,
+      instruction: inst.format_short(),
+      count,
+      why_slow: why_slow.into(),
+      mgpu_fix: mgpu_fix.into(),
+    }
+  }
+}
+
 pub trait Rule: Send + Sync {
   fn id(&self) -> &str;
   fn summary(&self) -> &str;

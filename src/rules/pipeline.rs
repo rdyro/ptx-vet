@@ -24,6 +24,23 @@ pub(crate) fn is_mbarrier_wait(i: &Instruction<'_>) -> bool {
   i.opcode == "mbarrier" && (i.has_mod("try_wait") || i.has_mod("test_wait"))
 }
 
+#[inline]
+pub(crate) fn is_full_cta_barrier(i: &Instruction<'_>, cta_threads: Option<u32>) -> bool {
+  if !matches!(i.opcode, "bar" | "barrier")
+    || !i.has_mod("sync")
+    || i.has_exact_mod("warp")
+    || i.has_exact_mod("cluster")
+  {
+    return false;
+  }
+  if i.operands.len() <= 1 {
+    return true;
+  }
+  let id_const = i.operands.first().and_then(|o| o.as_i64());
+  let cnt = i.operands.get(1).and_then(|o| o.as_i64());
+  matches!((id_const, cnt, cta_threads), (Some(_), Some(c), Some(cta)) if c == i64::from(cta))
+}
+
 pub(crate) fn classify_cta_barrier(i: &Instruction<'_>, cta_threads: Option<u32>) -> Option<(String, bool)> {
   if !matches!(i.opcode, "bar" | "barrier")
     || !i.has_mod("sync")
@@ -43,11 +60,8 @@ pub(crate) fn classify_cta_barrier(i: &Instruction<'_>, cta_threads: Option<u32>
   if i.operands.len() <= 1 {
     return Some((format!("bar.sync({id_str})"), true));
   }
-  let id_const = i.operands.first().and_then(|o| o.as_i64());
+  let full_cta = is_full_cta_barrier(i, cta_threads);
   let cnt = i.operands.get(1).and_then(|o| o.as_i64());
-  // Require a constant barrier ID and known CTA size so dynamic warpgroup syncs (`bar.sync %r_wg, 128`)
-  // are never misclassified as full-CTA barriers.
-  let full_cta = matches!((id_const, cnt, cta_threads), (Some(_), Some(c), Some(cta)) if c == i64::from(cta));
   let label = match cnt {
     Some(c) => format!("bar.sync({id_str},{c})"),
     None => format!("bar.sync({id_str},dyn)"),
@@ -504,7 +518,7 @@ impl Rule for UnpipelinedTmaLoopRule {
           .operands
           .iter()
           .rev()
-          .find(|op| matches!(op, crate::ir::Operand::Mem { .. }))
+          .find(|op| matches!(op, crate::ir::Operand::Mem(_)))
           .map_or_else(Vec::new, crate::ir::Operand::regs);
         for &(w_idx, w) in &waits {
           let same_iter_after = if w.block_id == tma.block_id {
@@ -792,32 +806,51 @@ impl Rule for ExcessiveBarSyncRule {
 
   fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
     let cta_threads = kernel.directives.threads_per_cta();
-    let is_cta_bar = |i: &Instruction<'_>| classify_cta_barrier(i, cta_threads).is_some_and(|(_, full)| full);
+    let is_cta_bar = |i: &Instruction<'_>| is_full_cta_barrier(i, cta_threads);
+    if !kernel.instructions.iter().any(is_cta_bar) {
+      return Vec::new();
+    }
 
-    let bar_key = |inst: &Instruction<'_>| -> (String, Option<(String, bool)>) {
-      let cur_id = inst.operands.first().map_or_else(String::new, |o| {
-        let mut s = String::new();
-        o.format(&mut s);
-        s
-      });
-      let cur_pred = inst.predicate.as_ref().map(|p| (p.reg.to_string(), p.negated));
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BarId<'a> {
+      Empty,
+      Const(i64),
+      Reg(&'a str),
+      Other(&'a str),
+    }
+    type BarKey<'a> = (BarId<'a>, Option<(&'a str, bool)>);
+
+    fn bar_key<'a>(inst: &Instruction<'a>) -> BarKey<'a> {
+      let cur_id = match inst.operands.first() {
+        None => BarId::Empty,
+        Some(op) if op.as_i64().is_some() => BarId::Const(op.as_i64().unwrap()),
+        Some(crate::ir::Operand::Reg(r)) => BarId::Reg(r),
+        Some(
+          crate::ir::Operand::Ident(s)
+          | crate::ir::Operand::Imm(s)
+          | crate::ir::Operand::NegImm(s)
+          | crate::ir::Operand::SymExpr(s),
+        ) => BarId::Other(s),
+        Some(_) => BarId::Empty,
+      };
+      let cur_pred = inst.predicate.as_ref().map(|p| (p.reg, p.negated));
       (cur_id, cur_pred)
-    };
-    let resets_bar = |inst: &Instruction<'_>, cur: &(String, Option<(String, bool)>)| -> bool {
-      let id_is_reg = !cur.0.is_empty() && cur.0.parse::<i64>().is_err();
-      let mut clobbers_key = false;
-      inst.for_each_dst_reg(|d| {
-        if id_is_reg && d == cur.0 {
-          clobbers_key = true;
-        }
-        if let Some((ref preg, _)) = cur.1 {
-          if d == preg {
+    }
+    let resets_bar = |inst: &Instruction<'_>, cur: BarKey<'_>| -> bool {
+      let id_reg = match cur.0 {
+        BarId::Reg(r) => Some(r),
+        _ => None,
+      };
+      if id_reg.is_some() || cur.1.is_some() {
+        let mut clobbers_key = false;
+        inst.for_each_dst_reg(|d| {
+          if id_reg == Some(d) || cur.1.is_some_and(|(preg, _)| d == preg) {
             clobbers_key = true;
           }
+        });
+        if clobbers_key {
+          return true;
         }
-      });
-      if clobbers_key {
-        return true;
       }
       matches!(
         inst.opcode,
@@ -848,11 +881,11 @@ impl Rule for ExcessiveBarSyncRule {
 
     // Forward CFG must-analysis: tracks whether ALL incoming paths from entry have already
     // executed an identical full-CTA `bar.sync` with zero intervening memory/shared/async/call ops.
-    #[derive(Clone, PartialEq, Eq)]
-    enum BarState {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BarState<'a> {
       Top,
       None,
-      Bar(String, Option<(String, bool)>),
+      Bar(BarKey<'a>),
     }
     let nb = kernel.blocks.len();
     let mut reachable = vec![false; nb];
@@ -860,30 +893,27 @@ impl Rule for ExcessiveBarSyncRule {
       reachable[bid] = true;
     }
     let mut out_state = vec![BarState::Top; nb];
-    let meet = |a: &BarState, b: &BarState| -> BarState {
+    fn meet<'a>(a: BarState<'a>, b: BarState<'a>) -> BarState<'a> {
       match (a, b) {
-        (BarState::Top, x) | (x, BarState::Top) => x.clone(),
-        (BarState::Bar(id1, p1), BarState::Bar(id2, p2)) if id1 == id2 && p1 == p2 => {
-          BarState::Bar(id1.clone(), p1.clone())
-        }
+        (BarState::Top, x) | (x, BarState::Top) => x,
+        (BarState::Bar(k1), BarState::Bar(k2)) if k1 == k2 => BarState::Bar(k1),
         _ => BarState::None,
       }
-    };
-    let transfer_block = |bid: usize, init: BarState| -> BarState {
+    }
+    let transfer_block = |bid: usize, init| {
       let mut st = init;
       for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
         if is_cta_bar(inst) {
-          let (id, pred) = bar_key(inst);
-          st = BarState::Bar(id, pred);
-        } else if let BarState::Bar(ref id, ref pred) = st {
-          if resets_bar(inst, &(id.clone(), pred.clone())) {
+          st = BarState::Bar(bar_key(inst));
+        } else if let BarState::Bar(key) = st {
+          if resets_bar(inst, key) {
             st = BarState::None;
           }
         }
       }
       st
     };
-    let compute_in = |bid: usize, out_st: &[BarState]| -> BarState {
+    let compute_in = |bid: usize, out_st: &[_]| {
       if bid == 0 || kernel.blocks[bid].preds.is_empty() {
         return BarState::None;
       }
@@ -894,7 +924,7 @@ impl Rule for ExcessiveBarSyncRule {
           continue;
         }
         any_pred = true;
-        acc = meet(&acc, &out_st[p]);
+        acc = meet(acc, out_st[p]);
       }
       if any_pred { acc } else { BarState::None }
     };
@@ -918,9 +948,9 @@ impl Rule for ExcessiveBarSyncRule {
       let mut st = compute_in(bid, &out_state);
       for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
         if is_cta_bar(inst) {
-          let (cur_id, cur_pred) = bar_key(inst);
-          if let BarState::Bar(ref pid, ref ppred) = st {
-            if pid == &cur_id && ppred == &cur_pred {
+          let cur_key = bar_key(inst);
+          if let BarState::Bar(prev_key) = st {
+            if prev_key == cur_key {
               if inst.loop_depth >= 1 {
                 return vec![Finding {
                   rule_id: self.id().into(),
@@ -939,9 +969,9 @@ impl Rule for ExcessiveBarSyncRule {
               }
             }
           }
-          st = BarState::Bar(cur_id, cur_pred);
-        } else if let BarState::Bar(ref id, ref pred) = st {
-          if resets_bar(inst, &(id.clone(), pred.clone())) {
+          st = BarState::Bar(cur_key);
+        } else if let BarState::Bar(key) = st {
+          if resets_bar(inst, key) {
             st = BarState::None;
           }
         }
@@ -953,13 +983,30 @@ impl Rule for ExcessiveBarSyncRule {
       if lp.is_mbarrier_spin || lp.has_nested_compute {
         continue;
       }
+      let mut total_bars = 0usize;
+      let mut first_bar: Option<&Instruction<'_>> = None;
+      for &bid in &lp.body {
+        if kernel.blocks[bid].loop_depth != lp.depth {
+          continue;
+        }
+        for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
+          if is_cta_bar(inst) {
+            total_bars += 1;
+            if first_bar.is_none() {
+              first_bar = Some(inst);
+            }
+          }
+        }
+      }
+      if total_bars < 2 {
+        continue;
+      }
       // Count max CTA bar.sync and async waits along any acyclic path inside the loop
       // so mutually exclusive branches are never double-counted.
       let mut blk_bar_counts: FastHashMap<usize, usize> = FastHashMap::default();
       let mut blk_cp_waits: FastHashMap<usize, usize> = FastHashMap::default();
       let mut blk_mbar_waits: FastHashMap<usize, usize> = FastHashMap::default();
       let mut blk_wgmma_waits: FastHashMap<usize, usize> = FastHashMap::default();
-      let mut first_bar: Option<&Instruction<'_>> = None;
 
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
@@ -972,9 +1019,6 @@ impl Rule for ExcessiveBarSyncRule {
         for inst in &kernel.instructions[kernel.blocks[bid].inst_range.clone()] {
           if is_cta_bar(inst) {
             cnt += 1;
-            if first_bar.is_none() {
-              first_bar = Some(inst);
-            }
           } else if cp_async_wait_group_n(inst).is_some() {
             cp_w += 1;
           } else if is_mbarrier_wait(inst) {

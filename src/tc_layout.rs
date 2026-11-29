@@ -12,15 +12,15 @@ use crate::warp_sim::{
   WarpCompactPlan, WarpSim, WarpState,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FragOrigin {
   Unknown,
   LdMatrix {
-    line: usize,
+    line: u32,
     trans: bool,
     x_count: u8,
     matrix_idx: u8,
-    bank_ways: u32,
+    bank_ways: u16,
   },
   MmaAcc,
   PackedFromAcc,
@@ -83,21 +83,19 @@ fn matrix_x_count(inst: &crate::ir::Instruction<'_>) -> u8 {
 
 fn mma_shape_and_layouts(inst: &crate::ir::Instruction<'_>) -> (String, String, String) {
   let shape = inst
-    .modifiers
-    .iter()
-    .copied()
+    .modifiers()
     .find(|m| m.starts_with('m') && m.contains('n') && m.contains('k'))
     .unwrap_or("unknown")
     .to_string();
-  let mut layouts: Vec<&str> = Vec::new();
-  for &m in &inst.modifiers {
-    if matches!(m, "row" | "col") {
-      layouts.push(m);
+  let mut layouts = ["?"; 2];
+  let mut n_lay = 0usize;
+  for m in inst.modifiers() {
+    if matches!(m, "row" | "col") && n_lay < 2 {
+      layouts[n_lay] = m;
+      n_lay += 1;
     }
   }
-  let a_layout = layouts.first().copied().unwrap_or("?").to_string();
-  let b_layout = layouts.get(1).copied().unwrap_or("?").to_string();
-  (shape, a_layout, b_layout)
+  (shape, layouts[0].to_string(), layouts[1].to_string())
 }
 
 fn infer_row_stride(addrs: &[u64; 32], active_mask: u32) -> Option<i64> {
@@ -138,7 +136,7 @@ fn summarize_operand_origins(origins: &[FragOrigin]) -> String {
           norm_any = true;
         }
         x_cnt = *x_count;
-        ways = ways.max(*bank_ways);
+        ways = ways.max(u32::from(*bank_ways));
       }
       FragOrigin::MmaAcc | FragOrigin::PackedFromAcc => acc_count += 1,
       FragOrigin::Unknown => {}
@@ -168,6 +166,65 @@ fn merge_origins(dst: &mut [FragOrigin], other: &[FragOrigin]) {
   }
 }
 
+/// Precomputed compaction map of registers that can ever hold `FragOrigin::LdMatrix`
+/// (forward `ldmatrix` -> scalar `mov` cone) used when `!collect_report` so fragment tracking
+/// touches only a handful of registers instead of the full register file.
+struct LdFragCompact {
+  reg_map: Vec<u32>,
+  num_slots: usize,
+}
+
+impl LdFragCompact {
+  fn build(kernel: &KernelIr<'_>) -> Self {
+    let sr = &kernel.scoped_regs;
+    let num_regs = sr.num_regs;
+    if !kernel.caps.has_ldmatrix || num_regs == 0 {
+      return Self { reg_map: Vec::new(), num_slots: 0 };
+    }
+    let mut active = vec![false; num_regs];
+    for (idx, inst) in kernel.instructions.iter().enumerate() {
+      if inst.opcode == "ldmatrix" {
+        for &packed in sr.inst_defs(idx) {
+          active[(packed >> 1) as usize] = true;
+        }
+      }
+    }
+    loop {
+      let mut grown = false;
+      for &bid in &kernel.rpo {
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          let inst = &kernel.instructions[idx];
+          if inst.opcode == "mov"
+            && inst.operands.len() == 2
+            && matches!(inst.operands[1], Operand::Reg(_))
+            && sr.inst_uses(idx).iter().any(|&sid| active[sid as usize])
+          {
+            for &packed in sr.inst_defs(idx) {
+              let d = (packed >> 1) as usize;
+              if !active[d] {
+                active[d] = true;
+                grown = true;
+              }
+            }
+          }
+        }
+      }
+      if !grown {
+        break;
+      }
+    }
+    let mut reg_map = vec![u32::MAX; num_regs];
+    let mut num_slots = 0usize;
+    for (raw, &a) in active.iter().enumerate() {
+      if a {
+        reg_map[raw] = num_slots as u32;
+        num_slots += 1;
+      }
+    }
+    Self { reg_map, num_slots }
+  }
+}
+
 /// Analyze Tensor Core `ldmatrix`/`mma.sync`/`stmatrix` fragment mappings and verify consistency.
 pub fn analyze_tc_fragments(kernel: &KernelIr<'_>, warp_id: u32) -> TcLayoutReport {
   let has_tc = kernel.caps.has_mma || kernel.caps.has_ldmatrix || kernel.caps.has_stmatrix;
@@ -179,12 +236,13 @@ pub fn analyze_tc_fragments(kernel: &KernelIr<'_>, warp_id: u32) -> TcLayoutRepo
     };
   }
   let plan = WarpCompactPlan::build(kernel, true);
-  analyze_tc_fragments_with_plan(kernel, &plan, warp_id, true)
+  analyze_tc_fragments_with_plan(kernel, &plan, None, warp_id, true)
 }
 
 fn analyze_tc_fragments_with_plan(
   kernel: &KernelIr<'_>,
   plan: &WarpCompactPlan,
+  ld_compact: Option<&LdFragCompact>,
   warp_id: u32,
   collect_report: bool,
 ) -> TcLayoutReport {
@@ -194,27 +252,64 @@ fn analyze_tc_fragments_with_plan(
     ..TcLayoutReport::default()
   };
 
-  let n_regs = kernel.scoped_regs.num_regs;
+  let sr = &kernel.scoped_regs;
+  let frag_slots = match ld_compact {
+    Some(lc) if !collect_report => lc.num_slots,
+    _ => sr.num_regs,
+  };
+  let track_frags = frag_slots > 0;
   let mut sim = WarpSim::new_compact(kernel, plan, warp_id);
   let mut block_in: Vec<Option<WarpState>> = vec![None; kernel.blocks.len()];
-  let mut frag_in: Vec<Option<Vec<FragOrigin>>> = vec![None; kernel.blocks.len()];
+  let mut frag_in: Vec<Option<Vec<FragOrigin>>> = if track_frags {
+    vec![None; kernel.blocks.len()]
+  } else {
+    Vec::new()
+  };
   let entry_bid = kernel.rpo[0];
   block_in[entry_bid] = Some(std::mem::replace(&mut sim.state, WarpState::new(0, false)));
-  frag_in[entry_bid] = Some(vec![FragOrigin::Unknown; n_regs]);
+  if track_frags {
+    frag_in[entry_bid] = Some(vec![FragOrigin::Unknown; frag_slots]);
+  }
 
-  let lookup_frag = |r: &str, sc: usize| kernel.scoped_regs.lookup(r, sc);
+  let map_frag = |raw: usize| -> Option<usize> {
+    if !track_frags {
+      return None;
+    }
+    match ld_compact {
+      Some(lc) if !collect_report => {
+        let m = lc.reg_map[raw];
+        (m != u32::MAX).then_some(m as usize)
+      }
+      _ => Some(raw),
+    }
+  };
+  let lookup_frag = |r: &str, sc: usize| -> Option<usize> {
+    if !track_frags {
+      return None;
+    }
+    map_frag(sr.lookup(r, sc)?)
+  };
+  let mut live_succs: Vec<usize> = Vec::with_capacity(4);
 
   for &bid in &kernel.rpo {
     let Some(st) = block_in[bid].take() else {
       continue;
     };
-    let mut frags = frag_in[bid].take().unwrap_or_else(|| vec![FragOrigin::Unknown; n_regs]);
+    let mut frags = if track_frags {
+      frag_in[bid].take().unwrap_or_else(|| vec![FragOrigin::Unknown; frag_slots])
+    } else {
+      Vec::new()
+    };
     sim.state = st;
 
     for idx in kernel.blocks[bid].inst_range.clone() {
       let inst = &kernel.instructions[idx];
       let sc = kernel.inst_scopes[idx];
-      let mask = sim.active_mask_for(inst, sc);
+      let mask = if inst.predicate.is_some() {
+        sim.active_mask_for(inst, sc)
+      } else {
+        sim.state.active_mask
+      };
       if mask == 0 {
         continue;
       }
@@ -226,8 +321,17 @@ fn analyze_tc_fragments_with_plan(
         let (row_bytes, align, mat_mask, groups) = matrix_smem_geometry(inst);
         let eff = mask & mat_mask;
 
-        let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem { .. }));
-        let addr_info = mem_op.and_then(|o| sim.eval_mem_addr(o, sc));
+        let need_addr = collect_report
+          || (groups >= 2 && (inst.has_exact_mod("m8n8") || inst.has_exact_mod("m16n8")));
+        let addr_info = if need_addr {
+          inst
+            .operands
+            .iter()
+            .find(|o| matches!(o, Operand::Mem(_)))
+            .and_then(|o| sim.eval_mem_addr(o, sc))
+        } else {
+          None
+        };
         let (bank_ways, misaligned_lanes, row_stride_bytes, dup_pair) =
           if let Some((_, addrs)) = addr_info {
             let ways = if collect_report { compute_smem_bank_ways(&addrs.0, eff, row_bytes) } else { 1 };
@@ -285,24 +389,26 @@ fn analyze_tc_fragments_with_plan(
           let mut n_seen = 0usize;
           if let Some(src_op) = inst.operands.get(1) {
             src_op.for_each_reg(|r| {
-              let is_uniform_const = sim
-                .lookup(r, sc)
-                .is_some_and(|id| matches!(sim.state.reg_vals[id], RegVal::Uniform(_)));
               let is_dup = seen_regs[..n_seen].contains(&r);
               if !is_dup && n_seen < seen_regs.len() {
                 seen_regs[n_seen] = r;
                 n_seen += 1;
               }
-              if is_dup && !is_uniform_const {
-                rep.issues.push(TcIssue {
-                  severity: Severity::Reject,
-                  line: inst.line,
-                  loop_depth: inst.loop_depth,
-                  instruction: inst.format_short(),
-                  kind: "duplicate-fragment-reg".into(),
-                  detail: format!("stmatrix source tuple repeats register '{}' (copy-paste fragment typo).", r),
-                  fix: "Pass distinct packed accumulator registers to stmatrix.".into(),
-                });
+              if is_dup {
+                let is_uniform_const = sim
+                  .lookup(r, sc)
+                  .is_some_and(|id| matches!(sim.state.reg_vals[id], RegVal::Uniform(_)));
+                if !is_uniform_const {
+                  rep.issues.push(TcIssue {
+                    severity: Severity::Reject,
+                    line: inst.line,
+                    loop_depth: inst.loop_depth,
+                    instruction: inst.format_short(),
+                    kind: "duplicate-fragment-reg".into(),
+                    detail: format!("stmatrix source tuple repeats register '{}' (copy-paste fragment typo).", r),
+                    fix: "Pass distinct packed accumulator registers to stmatrix.".into(),
+                  });
+                }
               }
               if collect_report {
                 if let Some(id) = lookup_frag(r, sc) {
@@ -333,11 +439,11 @@ fn analyze_tc_fragments_with_plan(
               if r != "_" {
                 if let Some(id) = lookup_frag(r, sc) {
                   frags[id] = FragOrigin::LdMatrix {
-                    line: inst.line,
+                    line: inst.line as u32,
                     trans,
                     x_count,
                     matrix_idx: m_idx as u8,
-                    bank_ways,
+                    bank_ways: bank_ways.min(u32::from(u16::MAX)) as u16,
                   };
                 }
               }
@@ -369,34 +475,36 @@ fn analyze_tc_fragments_with_plan(
           let mut seen: [&str; 16] = [""; 16];
           let mut n_seen = 0usize;
           let mut origins: Vec<FragOrigin> = if collect_report { Vec::with_capacity(4) } else { Vec::new() };
-          let mut ld_tile_seen: [(usize, u8); 16] = [(0, 0); 16];
+          let mut ld_tile_seen: [(u32, u8); 16] = [(0, 0); 16];
           let mut n_tiles = 0usize;
           let mut has_trans = false;
           let mut has_norm = false;
           inst.operands[op_idx].for_each_reg(|r| {
-            let is_uniform_const = sim
-              .lookup(r, sc)
-              .is_some_and(|id| matches!(sim.state.reg_vals[id], RegVal::Uniform(_)));
             let is_new = !seen[..n_seen].contains(&r);
             if is_new && n_seen < seen.len() {
               seen[n_seen] = r;
               n_seen += 1;
             }
-            if !is_new && !is_uniform_const {
-              rep.issues.push(TcIssue {
-                severity: Severity::Reject,
-                line: inst.line,
-                loop_depth: inst.loop_depth,
-                instruction: inst.format_short(),
-                kind: "duplicate-fragment-reg".into(),
-                detail: format!(
-                  "mma.sync {role} operand repeats register '{}' within the same fragment tuple.",
-                  r
-                ),
-                fix: format!("Pass distinct fragment registers for mma.sync {role}."),
-              });
+            if !is_new {
+              let is_uniform_const = sim
+                .lookup(r, sc)
+                .is_some_and(|id| matches!(sim.state.reg_vals[id], RegVal::Uniform(_)));
+              if !is_uniform_const {
+                rep.issues.push(TcIssue {
+                  severity: Severity::Reject,
+                  line: inst.line,
+                  loop_depth: inst.loop_depth,
+                  instruction: inst.format_short(),
+                  kind: "duplicate-fragment-reg".into(),
+                  detail: format!(
+                    "mma.sync {role} operand repeats register '{}' within the same fragment tuple.",
+                    r
+                  ),
+                  fix: format!("Pass distinct fragment registers for mma.sync {role}."),
+                });
+              }
             }
-            let orig = lookup_frag(r, sc).map_or(FragOrigin::Unknown, |id| frags[id].clone());
+            let orig = lookup_frag(r, sc).map_or(FragOrigin::Unknown, |id| frags[id]);
             if let FragOrigin::LdMatrix { line: ld_line, trans, matrix_idx, .. } = orig {
               if trans {
                 has_trans = true;
@@ -478,72 +586,102 @@ fn analyze_tc_fragments_with_plan(
             a_origin: summarize_operand_origins(&a_origins),
             b_origin: summarize_operand_origins(&b_origins),
           });
-        }
-
-        inst.operands[0].for_each_reg(|r| {
-          if let Some(id) = lookup_frag(r, sc) {
-            frags[id] = FragOrigin::MmaAcc;
+          for &packed in sr.inst_defs(idx) {
+            if let Some(id) = map_frag((packed >> 1) as usize) {
+              frags[id] = FragOrigin::MmaAcc;
+            }
           }
-        });
+        } else if track_frags {
+          for &packed in sr.inst_defs(idx) {
+            if let Some(id) = map_frag((packed >> 1) as usize) {
+              frags[id] = FragOrigin::Unknown;
+            }
+          }
+        }
         if plan.inst_active[idx] {
           sim.step_inst(inst, sc);
         }
         continue;
       }
 
-      // Propagate fragment provenance across `mov` (scalar & vector pack), `cvt`, `prmt`, `selp`, and epilogue math.
-      if inst.opcode == "mov" && inst.operands.len() == 2 {
-        let src_orig = match &inst.operands[1] {
-          Operand::Reg(sr) => lookup_frag(sr, sc).map_or(FragOrigin::Unknown, |id| frags[id].clone()),
-          Operand::Vec(v) => {
-            let any_acc = v.iter().any(|&sr| {
-              lookup_frag(sr, sc)
-                .is_some_and(|id| matches!(frags[id], FragOrigin::MmaAcc | FragOrigin::PackedFromAcc))
-            });
-            if any_acc { FragOrigin::PackedFromAcc } else { FragOrigin::Unknown }
-          }
-          _ => FragOrigin::Unknown,
-        };
-        inst.for_each_dst_reg(|d| {
-          if let Some(id) = lookup_frag(d, sc) {
-            frags[id] = src_orig.clone();
-          }
-        });
-      } else if matches!(inst.opcode, "cvt" | "prmt") {
-        let mut any_acc = false;
-        inst.for_each_data_src_reg(|sr| {
-          if let Some(id) = lookup_frag(sr, sc) {
-            if matches!(frags[id], FragOrigin::MmaAcc | FragOrigin::PackedFromAcc) {
-              any_acc = true;
-            }
-          }
-        });
-        inst.for_each_dst_reg(|d| {
-          if let Some(id) = lookup_frag(d, sc) {
-            frags[id] = if any_acc { FragOrigin::PackedFromAcc } else { FragOrigin::Unknown };
-          }
-        });
-      } else {
-        let is_acc_arith = matches!(inst.opcode, "mul" | "add" | "sub" | "fma" | "mad" | "max" | "min" | "selp");
-        let mut propagated = FragOrigin::Unknown;
-        if is_acc_arith {
-          inst.for_each_data_src_reg(|sr| {
-            if let Some(id) = lookup_frag(sr, sc) {
-              match frags[id] {
-                FragOrigin::MmaAcc => propagated = FragOrigin::MmaAcc,
-                FragOrigin::PackedFromAcc if propagated == FragOrigin::Unknown => {
-                  propagated = FragOrigin::PackedFromAcc;
-                }
-                _ => {}
+      // Propagate fragment provenance across `mov` (and when collecting full reports, `cvt`/`prmt`/epilogue math).
+      if track_frags {
+        let defs = sr.inst_defs(idx);
+        if !defs.is_empty() {
+          if !collect_report {
+            // Fast rule mode: only `LdMatrix` origins matter (only scalar `mov` preserves `LdMatrix`).
+            let src_orig = if inst.opcode == "mov"
+              && inst.operands.len() == 2
+              && matches!(inst.operands[1], Operand::Reg(_))
+            {
+              sr.inst_uses(idx)
+                .first()
+                .and_then(|&sid| map_frag(sid as usize))
+                .map_or(FragOrigin::Unknown, |id| frags[id])
+            } else {
+              FragOrigin::Unknown
+            };
+            for &packed in defs {
+              if let Some(id) = map_frag((packed >> 1) as usize) {
+                frags[id] = src_orig;
               }
             }
-          });
-        }
-        inst.for_each_dst_reg(|d| {
-          if let Some(id) = lookup_frag(d, sc) {
-            frags[id] = propagated.clone();
+          } else if inst.opcode == "mov" && inst.operands.len() == 2 {
+            let src_orig = match &inst.operands[1] {
+              Operand::Reg(_) => sr
+                .inst_uses(idx)
+                .first()
+                .and_then(|&sid| map_frag(sid as usize))
+                .map_or(FragOrigin::Unknown, |id| frags[id]),
+              Operand::Vec(_) => {
+                let any_acc = sr.inst_uses(idx).iter().any(|&sid| {
+                  map_frag(sid as usize)
+                    .is_some_and(|id| matches!(frags[id], FragOrigin::MmaAcc | FragOrigin::PackedFromAcc))
+                });
+                if any_acc { FragOrigin::PackedFromAcc } else { FragOrigin::Unknown }
+              }
+              _ => FragOrigin::Unknown,
+            };
+            for &packed in defs {
+              if let Some(id) = map_frag((packed >> 1) as usize) {
+                frags[id] = src_orig;
+              }
+            }
+          } else if matches!(inst.opcode, "cvt" | "prmt") {
+            let any_acc = sr.inst_uses(idx).iter().any(|&sid| {
+              map_frag(sid as usize)
+                .is_some_and(|id| matches!(frags[id], FragOrigin::MmaAcc | FragOrigin::PackedFromAcc))
+            });
+            let dst_orig = if any_acc { FragOrigin::PackedFromAcc } else { FragOrigin::Unknown };
+            for &packed in defs {
+              if let Some(id) = map_frag((packed >> 1) as usize) {
+                frags[id] = dst_orig;
+              }
+            }
+          } else {
+            let is_acc_arith = matches!(inst.opcode, "mul" | "add" | "sub" | "fma" | "mad" | "max" | "min" | "selp");
+            let mut propagated = FragOrigin::Unknown;
+            if is_acc_arith {
+              for &sid in sr.inst_uses(idx) {
+                if let Some(id) = map_frag(sid as usize) {
+                  match frags[id] {
+                    FragOrigin::MmaAcc => {
+                      propagated = FragOrigin::MmaAcc;
+                      break;
+                    }
+                    FragOrigin::PackedFromAcc => propagated = FragOrigin::PackedFromAcc,
+                    _ => {}
+                  }
+                }
+              }
+            }
+            for &packed in defs {
+              if let Some(id) = map_frag((packed >> 1) as usize) {
+                frags[id] = propagated;
+              }
+            }
           }
-        });
+        }
       }
       if plan.inst_active[idx] {
         sim.step_inst(inst, sc);
@@ -551,15 +689,24 @@ fn analyze_tc_fragments_with_plan(
     }
 
     // Propagate WarpSim state and fragment provenance ONLY along live forward RPO edges.
-    let live_succs = propagate_to_succs(kernel, &plan.rpo_pos, bid, &mut sim, &mut block_in);
-    let n_live = live_succs.len();
-    for (i, &s) in live_succs.iter().enumerate() {
-      if let Some(existing) = &mut frag_in[s] {
-        merge_origins(existing, &frags);
-      } else if i + 1 == n_live {
-        frag_in[s] = Some(std::mem::take(&mut frags));
-      } else {
-        frag_in[s] = Some(frags.clone());
+    propagate_to_succs(
+      kernel,
+      &plan.rpo_pos,
+      bid,
+      &mut sim,
+      &mut block_in,
+      if track_frags { Some(&mut live_succs) } else { None },
+    );
+    if track_frags {
+      let n_live = live_succs.len();
+      for (i, &s) in live_succs.iter().enumerate() {
+        if let Some(existing) = &mut frag_in[s] {
+          merge_origins(existing, &frags);
+        } else if i + 1 == n_live {
+          frag_in[s] = Some(std::mem::take(&mut frags));
+        } else {
+          frag_in[s] = Some(frags.clone());
+        }
       }
     }
   }
@@ -707,11 +854,12 @@ impl Rule for TcFragmentMismatchRule {
       return Vec::new();
     }
     let plan = WarpCompactPlan::build(kernel, true);
+    let ld_compact = LdFragCompact::build(kernel);
     let cta_threads = kernel.directives.threads_per_cta().unwrap_or(0);
     let (probes, n_probes) = probe_warps(cta_threads);
     let mut first_warn: Option<Finding> = None;
     for &wid in &probes[..n_probes] {
-      let rep = analyze_tc_fragments_with_plan(kernel, &plan, wid, false);
+      let rep = analyze_tc_fragments_with_plan(kernel, &plan, Some(&ld_compact), wid, false);
       if rep.issues.is_empty() {
         continue;
       }

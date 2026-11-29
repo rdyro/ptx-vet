@@ -1,7 +1,8 @@
 use crate::cfg::{build_cfg_and_loops, build_scoped_reg_index, compute_max_live_32bit_regs};
 use crate::ir::{
   parse_ptx_int, Arch, DataType, FastHashMap, HelperScope, Instruction, KernelCaps, KernelDirectives,
-  KernelIr, LocalDecl, Operand, Predicate, PtxModule, RegDeclTable, RegSummary, SharedDecl, StateSpace,
+  KernelIr, LocalDecl, MemOperand, Operand, Predicate, PtxModule, RegDeclTable, RegSummary, SharedDecl,
+  SmallOperands, StateSpace,
 };
 use crate::lexer::{tokenize, LexError, Token, TokenKind};
 
@@ -47,22 +48,12 @@ pub(crate) fn parse_ptx_opts(
   jobs: usize,
 ) -> Result<PtxModule<'_>, ParseError> {
   let tokens = tokenize(src)?;
-  let mut p = Parser { tokens: &tokens, pos: 0, compute_liveness, jobs };
+  let mut p = Parser { src, tokens: &tokens, pos: 0, compute_liveness, jobs, scratch_tokens: Vec::with_capacity(16) };
   let mut module = p.parse_module()?;
   if src.contains("@helper") || src.contains("@dyn_smem") {
     attach_annotations(src, &mut module);
   }
   Ok(module)
-}
-
-fn parse_byte_size(raw: &str) -> Option<u64> {
-  let tok = raw.split_whitespace().next()?.trim_end_matches(';');
-  let clean = tok.replace('_', "");
-  if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
-    u64::from_str_radix(hex, 16).ok()
-  } else {
-    clean.parse::<u64>().ok()
-  }
 }
 
 fn attach_annotations(src: &str, module: &mut PtxModule<'_>) {
@@ -146,7 +137,11 @@ fn attach_annotations(src: &str, module: &mut PtxModule<'_>) {
       }
     }
     if let Some(rest) = starts_word(trimmed, "@dyn_smem") {
-      if let Some(val) = parse_byte_size(rest) {
+      if let Some(val) = rest
+        .split_whitespace()
+        .next()
+        .and_then(|tok| crate::ir::parse_u64_bytes(tok.trim_end_matches(';')))
+      {
         if let Some(ki) = cur_kernel {
           kernel_dyn_smem[ki] = Some(val);
         } else if seen_kernel {
@@ -189,10 +184,12 @@ fn attach_annotations(src: &str, module: &mut PtxModule<'_>) {
 }
 
 struct Parser<'a, 't> {
+  src: &'a str,
   tokens: &'t [Token<'a>],
   pos: usize,
   compute_liveness: bool,
   jobs: usize,
+  scratch_tokens: Vec<TokenKind<'a>>,
 }
 
 struct RawKernel<'a> {
@@ -207,16 +204,25 @@ struct RawKernel<'a> {
   extern_shared_lines: Vec<usize>,
   shared_decls: Vec<SharedDecl<'a>>,
   total_shared_decls: usize,
-  items: Vec<BodyItem<'a>>,
+  instructions: Vec<Instruction<'a>>,
+  inst_scopes: Vec<usize>,
+  labels: Vec<(usize, &'a str, usize)>,
   scope_parents: Vec<Option<usize>>,
   branch_targets: FastHashMap<(usize, &'a str), Vec<&'a str>>,
   reg_decls: RegDeclTable<'a>,
   entry_defined_regs: Vec<&'a str>,
 }
 
-fn finalize_kernel<'a>(raw: RawKernel<'a>, want_liveness: bool) -> KernelIr<'a> {
-  let (instructions, inst_scopes, blocks, loops, rpo, idom) =
-    build_cfg_and_loops(raw.items, &raw.scope_parents, &raw.branch_targets);
+fn finalize_kernel<'a>(mut raw: RawKernel<'a>, want_liveness: bool) -> KernelIr<'a> {
+  let (blocks, loops, rpo, idom) = build_cfg_and_loops(
+    &mut raw.instructions,
+    &raw.inst_scopes,
+    &raw.labels,
+    &raw.scope_parents,
+    &raw.branch_targets,
+  );
+  let instructions = raw.instructions;
+  let inst_scopes = raw.inst_scopes;
   let scoped_regs = build_scoped_reg_index(
     &instructions,
     &inst_scopes,
@@ -225,14 +231,7 @@ fn finalize_kernel<'a>(raw: RawKernel<'a>, want_liveness: bool) -> KernelIr<'a> 
     &raw.entry_defined_regs,
   );
   let max_live_32bit_regs = if want_liveness {
-    compute_max_live_32bit_regs(
-      &instructions,
-      &inst_scopes,
-      &blocks,
-      &rpo,
-      &scoped_regs,
-      &raw.entry_defined_regs,
-    )
+    compute_max_live_32bit_regs(&instructions, &blocks, &rpo, &scoped_regs, &raw.entry_defined_regs)
   } else {
     0
   };
@@ -295,12 +294,6 @@ fn finalize_kernel<'a>(raw: RawKernel<'a>, want_liveness: bool) -> KernelIr<'a> 
     caps,
     helper_scopes: Vec::new(),
   }
-}
-
-#[derive(Debug)]
-pub(crate) enum BodyItem<'a> {
-  Label { name: &'a str, scope_id: usize },
-  Inst { inst: Instruction<'a>, scope_id: usize },
 }
 
 impl<'a, 't> Parser<'a, 't> {
@@ -416,7 +409,7 @@ impl<'a, 't> Parser<'a, 't> {
     }
   }
 
-  fn skip_loc_directive(&mut self, dir_line: usize) {
+  fn skip_loc_directive(&mut self, dir_line: u32) {
     self.bump(); // consume .loc
     for _ in 0..3 {
       if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Number(_))) {
@@ -456,7 +449,7 @@ impl<'a, 't> Parser<'a, 't> {
     }
   }
 
-  fn skip_file_directive(&mut self, dir_line: usize) {
+  fn skip_file_directive(&mut self, dir_line: u32) {
     self.bump();
     while let Some(t) = self.peek() {
       if t.line != dir_line {
@@ -542,7 +535,7 @@ impl<'a, 't> Parser<'a, 't> {
           }
         }
         TokenKind::Ident(s) if directive_head(s) == Some("shared") => {
-          let decl_line = tok.line;
+          let decl_line = tok.line as usize;
           let is_extern = saw_extern;
           saw_extern = false;
           if is_extern {
@@ -583,7 +576,7 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
-    let total_items: usize = raw_kernels.iter().map(|k| k.items.len()).sum();
+    let total_items: usize = raw_kernels.iter().map(|k| k.instructions.len()).sum();
     let eff_jobs = if total_items >= 2_000 { crate::resolve_jobs(self.jobs) } else { 1 };
     let compute_liveness = self.compute_liveness;
     let mut kernels: Vec<KernelIr<'a>> =
@@ -614,7 +607,7 @@ impl<'a, 't> Parser<'a, 't> {
 
   fn parse_kernel_raw(&mut self, is_entry: bool) -> Result<Option<RawKernel<'a>>, ParseError> {
     let start_tok = self.bump().unwrap();
-    let start_line = start_tok.line;
+    let start_line = start_tok.line as usize;
 
     let mut regs = RegSummary::default();
     let mut reg_decls = RegDeclTable::default();
@@ -694,7 +687,9 @@ impl<'a, 't> Parser<'a, 't> {
     let mut extern_shared_lines = Vec::new();
     let mut shared_decls: Vec<SharedDecl<'a>> = Vec::new();
     let mut total_shared_decls = 0usize;
-    let mut items = Vec::new();
+    let mut instructions: Vec<Instruction<'a>> = Vec::with_capacity(64);
+    let mut inst_scopes: Vec<usize> = Vec::with_capacity(64);
+    let mut labels: Vec<(usize, &'a str, usize)> = Vec::new();
     let mut branch_targets: FastHashMap<(usize, &'a str), Vec<&'a str>> = FastHashMap::default();
     let mut saw_extern = false;
 
@@ -714,7 +709,7 @@ impl<'a, 't> Parser<'a, 't> {
         }
         TokenKind::RBrace => {
           saw_extern = false;
-          end_line = tok.line;
+          end_line = tok.line as usize;
           self.bump();
           scope_stack.pop();
           if scope_stack.is_empty() {
@@ -738,13 +733,13 @@ impl<'a, 't> Parser<'a, 't> {
         }
         TokenKind::Ident(s) if directive_head(s) == Some("local") => {
           saw_extern = false;
-          let decl_line = tok.line;
+          let decl_line = tok.line as usize;
           for (decl_name, bytes, _) in self.parse_mem_decl() {
             local_decls.push(LocalDecl { name: decl_name, bytes, line: decl_line });
           }
         }
         TokenKind::Ident(s) if directive_head(s) == Some("shared") => {
-          let decl_line = tok.line;
+          let decl_line = tok.line as usize;
           let is_extern = saw_extern;
           saw_extern = false;
           if is_extern {
@@ -790,12 +785,13 @@ impl<'a, 't> Parser<'a, 't> {
             self.bump();
             self.skip_until_semi();
           } else {
-            items.push(BodyItem::Label { name: lbl, scope_id: cur_scope });
+            labels.push((instructions.len(), lbl, cur_scope));
           }
         }
         TokenKind::At | TokenKind::Ident(_) => {
           if let Some(inst) = self.parse_instruction(&reg_decls, &scope_parents, cur_scope) {
-            items.push(BodyItem::Inst { inst, scope_id: cur_scope });
+            instructions.push(inst);
+            inst_scopes.push(cur_scope);
           }
         }
         _ => {
@@ -816,7 +812,9 @@ impl<'a, 't> Parser<'a, 't> {
       extern_shared_lines,
       shared_decls,
       total_shared_decls,
-      items,
+      instructions,
+      inst_scopes,
+      labels,
       scope_parents,
       branch_targets,
       reg_decls,
@@ -1073,14 +1071,14 @@ impl<'a, 't> Parser<'a, 't> {
             is_sized_array = false;
             self.bump();
           } else {
-            let mut expr_tokens = Vec::new();
+            self.scratch_tokens.clear();
             while let Some(t) = self.bump() {
               if matches!(t.kind, TokenKind::RBracket) {
                 break;
               }
-              expr_tokens.push(t.kind);
+              self.scratch_tokens.push(t.kind);
             }
-            if let Some(d) = eval_const_dim_expr(&expr_tokens) {
+            if let Some(d) = eval_const_dim_expr(&self.scratch_tokens) {
               cur_elems = cur_elems.saturating_mul(d);
               if d > 0 {
                 is_sized_array = true;
@@ -1110,7 +1108,7 @@ impl<'a, 't> Parser<'a, 't> {
     scope_parents: &[Option<usize>],
     cur_scope: usize,
   ) -> Option<Instruction<'a>> {
-    let start_line = self.peek()?.line;
+    let start_line = self.peek()?.line as usize;
     let mut predicate = None;
     if matches!(self.peek().map(|t| t.kind), Some(TokenKind::At)) {
       self.bump();
@@ -1136,8 +1134,8 @@ impl<'a, 't> Parser<'a, 't> {
       }
     };
 
-    let (opcode, modifiers, state_space, vec_width, dtype) = decode_opcode(raw_opcode);
-    let mut operands = Vec::new();
+    let (opcode, state_space, vec_width, mod_flags, dtype) = decode_opcode(raw_opcode);
+    let mut operands = SmallOperands::default();
 
     loop {
       match self.peek() {
@@ -1167,9 +1165,9 @@ impl<'a, 't> Parser<'a, 't> {
       predicate,
       raw_opcode,
       opcode,
-      modifiers,
       state_space,
       vec_width,
+      mod_flags,
       dtype,
       operands,
     })
@@ -1199,10 +1197,10 @@ impl<'a, 't> Parser<'a, 't> {
           self.bump();
           if let Some(Token { kind: TokenKind::Ident(pred), .. }) = self.peek() {
             self.bump();
-            return Some(Operand::VecPair(regs, pred));
+            return Some(Operand::VecPair(Box::new((regs.into_boxed_slice(), pred))));
           }
         }
-        Some(Operand::Vec(regs))
+        Some(Operand::Vec(regs.into_boxed_slice()))
       }
       TokenKind::LParen if opcode == "call" => {
         self.bump();
@@ -1225,30 +1223,30 @@ impl<'a, 't> Parser<'a, 't> {
             _ => {}
           }
         }
-        Some(Operand::ParamList(regs))
+        Some(Operand::ParamList(regs.into_boxed_slice()))
       }
       TokenKind::LParen => self.parse_const_operand(),
       TokenKind::LBracket => {
+        let open_start = tok.start as usize;
+        let mut close_end = tok.end();
         self.bump();
         let mut base = None;
-        let mut regs = Vec::new();
-        let mut raw = String::from("[");
-        let mut off_tokens: Vec<TokenKind<'a>> = Vec::new();
+        let mut extra_regs: Vec<&'a str> = Vec::new();
+        self.scratch_tokens.clear();
         let mut seen_base_token = false;
         let mut off_invalid = false;
         let mut brace_depth = 0u32;
         while let Some(t) = self.bump() {
+          close_end = t.end();
           match t.kind {
-            TokenKind::RBracket => {
-              raw.push(']');
-              break;
-            }
+            TokenKind::RBracket => break,
             TokenKind::Ident(s) => {
               if s.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, s) {
                 if brace_depth == 0 && base.is_none() {
                   base = Some(s);
+                } else {
+                  extra_regs.push(s);
                 }
-                regs.push(s);
               }
               if brace_depth == 0 {
                 if !seen_base_token {
@@ -1257,109 +1255,37 @@ impl<'a, 't> Parser<'a, 't> {
                   off_invalid = true;
                 }
               }
-              raw.push_str(s);
             }
-            TokenKind::Plus => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Plus);
-              }
-              raw.push('+');
+            TokenKind::Plus
+            | TokenKind::Minus
+            | TokenKind::Number(_)
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::LShift
+            | TokenKind::RShift
+            | TokenKind::Amp
+            | TokenKind::Caret
+            | TokenKind::Pipe
+            | TokenKind::Tilde
+            | TokenKind::LParen
+            | TokenKind::RParen
+              if brace_depth == 0 && !off_invalid =>
+            {
+              self.scratch_tokens.push(t.kind);
             }
-            TokenKind::Minus => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Minus);
-              }
-              raw.push('-');
-            }
-            TokenKind::Number(n) => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Number(n));
-              }
-              raw.push_str(n);
-            }
-            TokenKind::Star => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Star);
-              }
-              raw.push('*');
-            }
-            TokenKind::Slash => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Slash);
-              }
-              raw.push('/');
-            }
-            TokenKind::LShift => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::LShift);
-              }
-              raw.push_str("<<");
-            }
-            TokenKind::RShift => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::RShift);
-              }
-              raw.push_str(">>");
-            }
-            TokenKind::Amp => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Amp);
-              }
-              raw.push('&');
-            }
-            TokenKind::Caret => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Caret);
-              }
-              raw.push('^');
-            }
-            TokenKind::Pipe => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Pipe);
-              }
-              raw.push('|');
-            }
-            TokenKind::Tilde => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::Tilde);
-              }
-              raw.push('~');
-            }
-            TokenKind::Comma => {
-              if brace_depth == 0 {
-                off_invalid = true;
-              }
-              raw.push_str(", ");
-            }
-            TokenKind::LBrace => {
-              brace_depth += 1;
-              raw.push('{');
-            }
-            TokenKind::RBrace => {
-              brace_depth = brace_depth.saturating_sub(1);
-              raw.push('}');
-            }
-            TokenKind::LParen => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::LParen);
-              }
-              raw.push('(');
-            }
-            TokenKind::RParen => {
-              if brace_depth == 0 && !off_invalid {
-                off_tokens.push(TokenKind::RParen);
-              }
-              raw.push(')');
-            }
+            TokenKind::Comma if brace_depth == 0 => off_invalid = true,
+            TokenKind::LBrace => brace_depth += 1,
+            TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
             _ => {}
           }
         }
-        let offset = if !off_invalid && !off_tokens.is_empty() {
-          eval_const_i64_expr(&off_tokens)
+        let offset = if !off_invalid && !self.scratch_tokens.is_empty() {
+          eval_const_i64_expr(&self.scratch_tokens)
         } else {
           None
         };
-        Some(Operand::Mem { base, regs, offset, raw })
+        let extra_regs = (!extra_regs.is_empty()).then(|| extra_regs.into_boxed_slice());
+        Some(Operand::Mem(Box::new(MemOperand { base, extra_regs, offset, raw: &self.src[open_start..close_end] })))
       }
       TokenKind::Bang => {
         if let Some(Token { kind: TokenKind::Ident(s), .. }) = self.peek_n(1) {
@@ -1374,67 +1300,59 @@ impl<'a, 't> Parser<'a, 't> {
       }
       TokenKind::Minus | TokenKind::Tilde | TokenKind::Number(_) => self.parse_const_operand(),
       TokenKind::Ident(s) => {
+        let start = tok.start as usize;
+        let mut end = tok.end();
         self.bump();
         if matches!(self.peek().map(|t| t.kind), Some(TokenKind::Pipe)) {
           self.bump();
           if let Some(Token { kind: TokenKind::Ident(rhs), .. }) = self.peek() {
             self.bump();
-            return Some(Operand::RegPair(s, rhs));
+            return Some(Operand::RegPair(Box::new((s, rhs))));
           }
         }
         let is_reg = s.starts_with('%') || reg_decls.is_declared(scope_parents, cur_scope, s);
         // Handle symbol+offset (`smem_var+16`) or wrapper (`generic(smem_var)+16`) for non-registers.
         if !is_reg && matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
-          let mut expr = String::from(s);
-          expr.push('(');
-          self.bump();
+          if let Some(t) = self.bump() {
+            end = t.end();
+          }
           let mut depth = 1u32;
           while let Some(t) = self.bump() {
+            end = t.end();
             match t.kind {
-              TokenKind::LParen => {
-                depth += 1;
-                expr.push('(');
-              }
+              TokenKind::LParen => depth += 1,
               TokenKind::RParen => {
                 depth -= 1;
-                expr.push(')');
                 if depth == 0 {
                   break;
                 }
               }
-              TokenKind::Ident(x) | TokenKind::Number(x) => expr.push_str(x),
-              TokenKind::Plus => expr.push('+'),
-              TokenKind::Minus => expr.push('-'),
-              TokenKind::Comma => expr.push_str(", "),
               _ => {}
             }
           }
           while matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus))
             && matches!(self.peek_n(1).map(|t| t.kind), Some(TokenKind::Number(_)))
           {
-            let op_ch = if matches!(self.bump().unwrap().kind, TokenKind::Plus) { '+' } else { '-' };
-            expr.push(op_ch);
-            if let Some(Token { kind: TokenKind::Number(n), .. }) = self.bump() {
-              expr.push_str(n);
+            self.bump();
+            if let Some(t) = self.bump() {
+              end = t.end();
             }
           }
-          return Some(Operand::SymExpr(expr));
+          return Some(Operand::SymExpr(&self.src[start..end]));
         }
         if !is_reg
           && matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus))
           && matches!(self.peek_n(1).map(|t| t.kind), Some(TokenKind::Number(_)))
         {
-          let mut expr = String::from(s);
           while matches!(self.peek().map(|t| t.kind), Some(TokenKind::Plus | TokenKind::Minus))
             && matches!(self.peek_n(1).map(|t| t.kind), Some(TokenKind::Number(_)))
           {
-            let op_ch = if matches!(self.bump().unwrap().kind, TokenKind::Plus) { '+' } else { '-' };
-            expr.push(op_ch);
-            if let Some(Token { kind: TokenKind::Number(n), .. }) = self.bump() {
-              expr.push_str(n);
+            self.bump();
+            if let Some(t) = self.bump() {
+              end = t.end();
             }
           }
-          return Some(Operand::SymExpr(expr));
+          return Some(Operand::SymExpr(&self.src[start..end]));
         }
         if is_reg {
           Some(Operand::Reg(s))
@@ -1478,87 +1396,49 @@ impl<'a, 't> Parser<'a, 't> {
       }
     }
 
-    let mut expr_tokens = Vec::new();
-    let mut raw = String::new();
+    let start = first.start as usize;
+    let mut end = first.end();
+    self.scratch_tokens.clear();
     let mut paren_depth = 0u32;
     while let Some(t) = self.peek() {
       match t.kind {
         TokenKind::Comma | TokenKind::Semi | TokenKind::RBrace if paren_depth == 0 => break,
         TokenKind::LParen => {
           paren_depth += 1;
-          raw.push('(');
-          expr_tokens.push(t.kind);
+          end = t.end();
+          self.scratch_tokens.push(t.kind);
           self.bump();
         }
         TokenKind::RParen if paren_depth > 0 => {
           paren_depth -= 1;
-          raw.push(')');
-          expr_tokens.push(t.kind);
+          end = t.end();
+          self.scratch_tokens.push(t.kind);
           self.bump();
         }
-        TokenKind::Number(n) => {
-          raw.push_str(n);
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::Plus => {
-          raw.push('+');
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::Minus => {
-          raw.push('-');
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::Star => {
-          raw.push('*');
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::Slash => {
-          raw.push('/');
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::LShift => {
-          raw.push_str("<<");
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::RShift => {
-          raw.push_str(">>");
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::Amp => {
-          raw.push('&');
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::Caret => {
-          raw.push('^');
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::Pipe => {
-          raw.push('|');
-          expr_tokens.push(t.kind);
-          self.bump();
-        }
-        TokenKind::Tilde => {
-          raw.push('~');
-          expr_tokens.push(t.kind);
+        TokenKind::Number(_)
+        | TokenKind::Plus
+        | TokenKind::Minus
+        | TokenKind::Star
+        | TokenKind::Slash
+        | TokenKind::LShift
+        | TokenKind::RShift
+        | TokenKind::Amp
+        | TokenKind::Caret
+        | TokenKind::Pipe
+        | TokenKind::Tilde => {
+          end = t.end();
+          self.scratch_tokens.push(t.kind);
           self.bump();
         }
         _ => break,
       }
     }
-    if expr_tokens.is_empty() {
+    if self.scratch_tokens.is_empty() {
       return None;
     }
-    if let Some(val) = eval_const_i64_expr(&expr_tokens) {
-      Some(Operand::ConstInt(val, raw))
+    let raw = &self.src[start..end];
+    if let Some(val) = eval_const_i64_expr(&self.scratch_tokens) {
+      Some(Operand::ConstInt(Box::new((val, raw))))
     } else {
       Some(Operand::SymExpr(raw))
     }
@@ -1579,20 +1459,85 @@ fn reg_slots_per_var(dtype: DataType, vec_width: u32) -> u32 {
   }
 }
 
-fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u16, Option<DataType>) {
+fn decode_opcode(raw: &str) -> (&str, StateSpace, u16, u32, Option<DataType>) {
+  use crate::ir::*;
   let mut parts = raw.split('.');
   let opcode = parts.next().unwrap_or(raw);
-  let modifiers: Vec<&str> = parts.collect();
   let mut state_space = StateSpace::Generic;
   let mut vec_width = 1u16;
+  let mut mod_flags = 0u32;
   let mut dtype = None;
   let prefer_first_dtype = matches!(opcode, "cvt" | "mma" | "wgmma" | "tcgen05" | "tcgen06");
+  let is_tcgen = matches!(opcode, "tcgen05" | "tcgen06");
+  let is_cp = opcode == "cp";
+  let mut has_tcgen_tensor_op = false;
+  let mut cp_async = false;
+  let mut cp_bulk = false;
+  let mut cp_ctrl = false;
+  let mut cp_prefetch = false;
+  let mut cp_mbar_or_waitall = false;
+  let mut shared_pos: Option<usize> = None;
+  let mut global_pos: Option<usize> = None;
 
-  for &m in &modifiers {
+  for (idx, m) in parts.enumerate() {
     let base = m.split("::").next().unwrap_or(m);
+    if is_tcgen && matches!(base, "ld" | "st" | "mma" | "cp" | "shift") {
+      has_tcgen_tensor_op = true;
+    }
+    if is_cp {
+      match base {
+        "async" => cp_async = true,
+        "bulk" => cp_bulk = true,
+        "commit_group" | "wait_group" => cp_ctrl = true,
+        "prefetch" => cp_prefetch = true,
+        "wait_all" | "mbarrier" => cp_mbar_or_waitall = true,
+        _ => {}
+      }
+    }
     match base {
-      "global" => state_space = StateSpace::Global,
+      "sync" => mod_flags |= MOD_SYNC,
+      "matrix" => mod_flags |= MOD_MATRIX,
+      "mma_async" => mod_flags |= MOD_MMA_ASYNC,
+      "red" => mod_flags |= MOD_RED,
+      "approx" => mod_flags |= MOD_APPROX,
+      _ => {}
+    }
+    match m {
+      "wide" => mod_flags |= MOD_WIDE,
+      "lo" => mod_flags |= MOD_LO,
+      "hi" => mod_flags |= MOD_HI,
+      "trans" => mod_flags |= MOD_TRANS,
+      "uni" => mod_flags |= MOD_UNI,
+      "ftz" => mod_flags |= MOD_FTZ,
+      "sp" => mod_flags |= MOD_SP,
+      "f16x2" => mod_flags |= MOD_F16X2,
+      "bf16x2" => mod_flags |= MOD_BF16X2,
+      "x1" => mod_flags |= MOD_X1,
+      "x2" => mod_flags |= MOD_X2,
+      "x4" => mod_flags |= MOD_X4,
+      "m8n8" => mod_flags |= MOD_M8N8,
+      "m16n8" => mod_flags |= MOD_M16N8,
+      "m16n16" => mod_flags |= MOD_M16N16,
+      "m16n8k16" => mod_flags |= MOD_M16N8K16,
+      "eq" => mod_flags |= MOD_EQ,
+      "ne" => mod_flags |= MOD_NE,
+      "lt" => mod_flags |= MOD_LT,
+      "le" => mod_flags |= MOD_LE,
+      "gt" => mod_flags |= MOD_GT,
+      "ge" => mod_flags |= MOD_GE,
+      _ => {}
+    }
+    match base {
+      "global" => {
+        if global_pos.is_none() {
+          global_pos = Some(idx);
+        }
+        state_space = StateSpace::Global;
+      }
       "shared" => {
+        if shared_pos.is_none() {
+          shared_pos = Some(idx);
+        }
         if state_space == StateSpace::Generic {
           state_space = StateSpace::Shared;
         }
@@ -1600,7 +1545,7 @@ fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u16, Option<DataTyp
       "local" => state_space = StateSpace::Local,
       "param" => state_space = StateSpace::Param,
       "const" => state_space = StateSpace::Const,
-      "tensor" if matches!(opcode, "tcgen05" | "tcgen06") => state_space = StateSpace::Tensor,
+      "tensor" if is_tcgen => state_space = StateSpace::Tensor,
       "v2" | "x2" => vec_width = 2,
       "v4" | "x4" => vec_width = 4,
       "v8" | "x8" => vec_width = 8,
@@ -1618,16 +1563,26 @@ fn decode_opcode(raw: &str) -> (&str, Vec<&str>, StateSpace, u16, Option<DataTyp
     }
   }
 
-  if state_space == StateSpace::Generic
-    && matches!(opcode, "tcgen05" | "tcgen06")
-    && modifiers
-      .iter()
-      .any(|m| matches!(m.split("::").next().unwrap_or(m), "ld" | "st" | "mma" | "cp" | "shift"))
-  {
+  if is_cp && cp_async && !cp_ctrl {
+    if cp_bulk && !cp_prefetch {
+      mod_flags |= MOD_IS_TMA;
+      if let (Some(s), Some(g)) = (shared_pos, global_pos) {
+        if s < g {
+          mod_flags |= MOD_IS_TMA_G2S;
+        } else if g < s {
+          mod_flags |= MOD_IS_TMA_S2G;
+        }
+      }
+    } else if !cp_bulk && !cp_mbar_or_waitall {
+      mod_flags |= MOD_IS_CP_ASYNC;
+    }
+  }
+
+  if state_space == StateSpace::Generic && has_tcgen_tensor_op {
     state_space = StateSpace::Tensor;
   }
 
-  (opcode, modifiers, state_space, vec_width, dtype)
+  (opcode, state_space, vec_width, mod_flags, dtype)
 }
 
 /// Evaluates constant integer expressions with C/PTX operator precedence and parentheses.

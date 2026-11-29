@@ -232,13 +232,7 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
       }
       "--dyn-smem" => {
         let val = take_value(args, &mut i, inline_val, "--dyn-smem")?;
-        let clean = val.replace('_', "");
-        let parsed = if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
-          u64::from_str_radix(hex, 16).ok()
-        } else {
-          clean.parse::<u64>().ok()
-        };
-        opts.dyn_smem_bytes = Some(parsed.ok_or_else(|| {
+        opts.dyn_smem_bytes = Some(ptx_vet::ir::parse_u64_bytes(val).ok_or_else(|| {
           eprintln!("error: invalid --dyn-smem value '{val}' (expected non-negative byte count)");
           ExitCode::from(2)
         })?);
@@ -510,14 +504,41 @@ fn run_vet(cli: &Cli) -> ExitCode {
 
   let mut file_opts = cli.opts.clone();
   file_opts.jobs = (cli.jobs / cli.input_paths.len().max(1)).max(1);
-  let results: Vec<Result<(String, VetReport), String>> = parallel_map(&cli.input_paths, cli.jobs, |path| {
-    let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-    let report = vet_ptx_with_rules(&src, &file_opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
-    if report.kernels.is_empty() && report.ptx_version.is_none() {
-      return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
+  // Schedule largest files first when running multi-threaded to avoid tail-straggler imbalance,
+  // then restore the original CLI path ordering for deterministic output.
+  let results: Vec<Result<(String, VetReport), String>> = if cli.jobs > 1 {
+    let mut order: Vec<(usize, u64)> = cli
+      .input_paths
+      .iter()
+      .enumerate()
+      .map(|(idx, p)| (idx, fs::metadata(p).map_or(0, |m| m.len())))
+      .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let sorted_res = parallel_map(&order, cli.jobs, |&(idx, _)| {
+      let path = &cli.input_paths[idx];
+      let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
+      let report = vet_ptx_with_rules(&src, &file_opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
+      if report.kernels.is_empty() && report.ptx_version.is_none() {
+        return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
+      }
+      Ok((idx, path.clone(), report))
+    });
+    let mut ordered: Vec<Option<Result<(String, VetReport), String>>> =
+      (0..cli.input_paths.len()).map(|_| None).collect();
+    for (&(idx, _), res) in order.iter().zip(sorted_res) {
+      ordered[idx] = Some(res.map(|(_, path, rep)| (path, rep)));
     }
-    Ok((path.clone(), report))
-  });
+    ordered.into_iter().map(Option::unwrap).collect()
+  } else {
+    parallel_map(&cli.input_paths, 1, |path| {
+      let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
+      let report = vet_ptx_with_rules(&src, &file_opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
+      if report.kernels.is_empty() && report.ptx_version.is_none() {
+        return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
+      }
+      Ok((path.clone(), report))
+    })
+  };
   let mut reports = Vec::with_capacity(results.len());
   let mut had_error = false;
   for res in results {
@@ -545,14 +566,20 @@ fn run_vet(cli: &Cli) -> ExitCode {
   }
 
   if cli.json_out {
-    println!(
-      "{}",
-      json_array(&reports, |(path, r)| format!(
-        "{{\"file\":{},\"report\":{}}}",
-        json_escape(path),
-        r.to_json(cli.deny_warnings)
-      ))
-    );
+    let mut out = String::with_capacity(reports.len() * 1024);
+    out.push('[');
+    for (idx, (path, r)) in reports.iter().enumerate() {
+      if idx > 0 {
+        out.push(',');
+      }
+      out.push_str("{\"file\":");
+      ptx_vet::report::json_escape_into(&mut out, path);
+      out.push_str(",\"report\":");
+      r.write_json(&mut out, cli.deny_warnings);
+      out.push('}');
+    }
+    out.push(']');
+    println!("{out}");
   } else {
     for (idx, (path, r)) in reports.iter().enumerate() {
       if idx > 0 {

@@ -11,7 +11,7 @@ use super::{
 fn cvt_dtypes(inst: &Instruction<'_>) -> (Option<DataType>, Option<DataType>) {
   let mut dt_first: Option<DataType> = None;
   let mut dt_last: Option<DataType> = None;
-  for &m in &inst.modifiers {
+  for m in inst.modifiers() {
     if let Some(dt) = DataType::parse(m) {
       if dt_first.is_none() {
         dt_first = Some(dt);
@@ -54,22 +54,21 @@ impl WarpCompactPlan {
       return Self { reg_map, num_slots: 0, rpo_pos: build_rpo_pos(kernel), inst_active };
     }
 
-    // Build flat CSR `reg -> defining instructions` and track which regs can ever become non-Unknown.
+    // Build flat CSR `reg -> defining instructions` from `scoped_regs` CSR (zero HashMap lookups).
+    let sr = &kernel.scoped_regs;
     let mut def_counts = vec![0u32; num_regs];
     let mut has_non_unknown_def = vec![false; num_regs];
     let mut inst_can_produce = vec![false; n_inst];
     for (idx, inst) in kernel.instructions.iter().enumerate() {
       let can_prod = can_produce_non_unknown(inst);
       inst_can_produce[idx] = can_prod;
-      let sc = kernel.inst_scopes[idx];
-      inst.for_each_dst_reg(|r| {
-        if let Some(raw_id) = kernel.scoped_regs.lookup(r, sc) {
-          def_counts[raw_id] += 1;
-          if can_prod {
-            has_non_unknown_def[raw_id] = true;
-          }
+      for &packed in sr.inst_defs(idx) {
+        let raw_id = (packed >> 1) as usize;
+        def_counts[raw_id] += 1;
+        if can_prod {
+          has_non_unknown_def[raw_id] = true;
         }
-      });
+      }
     }
     let mut def_offs = Vec::with_capacity(num_regs + 1);
     let mut total_defs = 0u32;
@@ -80,15 +79,13 @@ impl WarpCompactPlan {
     def_offs.push(total_defs);
     let mut def_insts = vec![0u32; total_defs as usize];
     let mut cursor = def_offs[..num_regs].to_vec();
-    for (idx, inst) in kernel.instructions.iter().enumerate() {
-      let sc = kernel.inst_scopes[idx];
-      inst.for_each_dst_reg(|r| {
-        if let Some(raw_id) = kernel.scoped_regs.lookup(r, sc) {
-          let pos = cursor[raw_id] as usize;
-          def_insts[pos] = idx as u32;
-          cursor[raw_id] += 1;
-        }
-      });
+    for idx in 0..n_inst {
+      for &packed in sr.inst_defs(idx) {
+        let raw_id = (packed >> 1) as usize;
+        let pos = cursor[raw_id] as usize;
+        def_insts[pos] = idx as u32;
+        cursor[raw_id] += 1;
+      }
     }
 
     // Backward slice from SMEM addr/predicates, branch/exit predicates, and (optionally) TC ops.
@@ -100,38 +97,53 @@ impl WarpCompactPlan {
         worklist.push(raw_id);
       }
     };
+    let seed_dup_regs = |op: &Operand<'_>, sc: usize, needed: &mut [bool], worklist: &mut Vec<usize>| {
+      let mut seen: [&str; 16] = [""; 16];
+      let mut n_seen = 0usize;
+      op.for_each_reg(|r| {
+        let is_dup = seen[..n_seen].contains(&r);
+        if is_dup || n_seen >= seen.len() {
+          if let Some(id) = sr.lookup(r, sc) {
+            mark(id, needed, worklist);
+          }
+        } else {
+          seen[n_seen] = r;
+          n_seen += 1;
+        }
+      });
+    };
     for (idx, inst) in kernel.instructions.iter().enumerate() {
       let sc = kernel.inst_scopes[idx];
       let is_smem = !include_tc_seeds
         && ((matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Shared)
           || matches!(inst.opcode, "ldmatrix" | "stmatrix"));
       let is_ctrl = matches!(inst.opcode, "bra" | "ret" | "exit" | "trap");
-      let is_tc = include_tc_seeds && matches!(inst.opcode, "mma" | "ldmatrix" | "stmatrix");
+      let is_tc_mat = include_tc_seeds && matches!(inst.opcode, "ldmatrix" | "stmatrix");
       if is_smem || is_ctrl || include_tc_seeds {
-        if let Some(p) = &inst.predicate {
-          if let Some(pid) = kernel.scoped_regs.lookup(p.reg, sc) {
-            mark(pid, &mut needed, &mut worklist);
-          }
+        let pid = sr.inst_pred_id[idx];
+        if pid != u32::MAX {
+          mark(pid as usize, &mut needed, &mut worklist);
         }
       }
-      if is_smem {
+      if is_smem || is_tc_mat {
         for op in &inst.operands {
-          if matches!(op, Operand::Mem { .. }) {
+          if matches!(op, Operand::Mem(_)) {
             op.for_each_reg(|r| {
-              if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
+              if let Some(id) = sr.lookup(r, sc) {
                 mark(id, &mut needed, &mut worklist);
               }
             });
           }
         }
       }
-      if is_tc {
-        for op in &inst.operands {
-          op.for_each_reg(|r| {
-            if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-              mark(id, &mut needed, &mut worklist);
-            }
-          });
+      if include_tc_seeds {
+        if inst.opcode == "stmatrix" {
+          if let Some(src_op) = inst.operands.get(1) {
+            seed_dup_regs(src_op, sc, &mut needed, &mut worklist);
+          }
+        } else if inst.opcode == "mma" && inst.operands.len() >= 4 {
+          seed_dup_regs(&inst.operands[1], sc, &mut needed, &mut worklist);
+          seed_dup_regs(&inst.operands[2], sc, &mut needed, &mut worklist);
         }
       }
     }
@@ -142,19 +154,14 @@ impl WarpCompactPlan {
       }
       for &inst_u32 in &def_insts[def_offs[r] as usize..def_offs[r + 1] as usize] {
         let idx = inst_u32 as usize;
-        let inst = &kernel.instructions[idx];
-        let sc = kernel.inst_scopes[idx];
-        if let Some(p) = &inst.predicate {
-          if let Some(pid) = kernel.scoped_regs.lookup(p.reg, sc) {
-            mark(pid, &mut needed, &mut worklist);
-          }
+        let pid = sr.inst_pred_id[idx];
+        if pid != u32::MAX {
+          mark(pid as usize, &mut needed, &mut worklist);
         }
         if inst_can_produce[idx] {
-          inst.for_each_data_src_reg(|sr| {
-            if let Some(sid) = kernel.scoped_regs.lookup(sr, sc) {
-              mark(sid, &mut needed, &mut worklist);
-            }
-          });
+          for &sid in sr.inst_uses(idx) {
+            mark(sid as usize, &mut needed, &mut worklist);
+          }
         }
       }
     }
@@ -234,7 +241,7 @@ impl<'a> WarpSim<'a> {
     b
   }
 
-  fn eval_sym_expr(&self, expr: &str) -> RegSlot {
+  fn eval_sym_expr_val(&self, expr: &str) -> RegVal {
     let s = expr.trim();
     let (inner, trailing) = if let Some(rest) = s.strip_prefix("generic(") {
       if let Some((inside, after)) = rest.split_once(')') {
@@ -248,7 +255,7 @@ impl<'a> WarpSim<'a> {
     let split_pos = inner.find(['+', '-']).unwrap_or(inner.len());
     let sym = inner[..split_pos].trim();
     if sym.is_empty() {
-      return RegSlot::default();
+      return RegVal::Unknown;
     }
     let sum_terms = |part: &str| -> u64 {
       let mut acc = 0i64;
@@ -279,7 +286,38 @@ impl<'a> WarpSim<'a> {
       acc as u64
     };
     let off = sum_terms(&inner[split_pos..]).wrapping_add(sum_terms(trailing));
-    RegSlot { kind: ValKind::BasePtr(canonical_sym_base(sym)), lanes: Lanes::splat(off) }
+    RegVal::UniformBase(canonical_sym_base(sym), off)
+  }
+
+  #[inline]
+  fn eval_reg_val(&self, r: &str, sc: usize) -> Option<RegVal> {
+    let [nx, ny, nz] = self.cta_dims;
+    match r {
+      "%laneid" | "%tid.x" | "%tid.y" | "%tid.z" | "%lanemask_lt" => None,
+      "%ctaid.x" | "%ctaid.y" | "%ctaid.z" => Some(RegVal::Uniform(0)),
+      "%warpid" => Some(RegVal::Uniform(self.warp_id)),
+      "%nwarpid" => {
+        let cta_threads = nx.saturating_mul(ny).saturating_mul(nz);
+        Some(RegVal::Uniform((cta_threads / 32).max(1)))
+      }
+      "%ntid.x" => Some(RegVal::Uniform(nx)),
+      "%ntid.y" => Some(RegVal::Uniform(ny)),
+      "%ntid.z" => Some(RegVal::Uniform(nz)),
+      _ => Some(self.lookup(r, sc).map_or(RegVal::Unknown, |id| self.state.reg_vals[id])),
+    }
+  }
+
+  #[inline]
+  fn eval_operand_val(&self, op: &Operand<'a>, sc: usize) -> Option<RegVal> {
+    if let Some(v) = op.as_i64() {
+      return Some(RegVal::Uniform(v as u64));
+    }
+    match op {
+      Operand::Reg(r) => self.eval_reg_val(r, sc),
+      Operand::Ident(sym) => Some(self.eval_sym_expr_val(sym)),
+      Operand::SymExpr(expr) => Some(self.eval_sym_expr_val(expr)),
+      _ => Some(RegVal::Unknown),
+    }
   }
 
   fn eval_operand(&self, op: &Operand<'a>, sc: usize) -> RegSlot {
@@ -288,8 +326,8 @@ impl<'a> WarpSim<'a> {
     }
     match op {
       Operand::Reg(r) => self.eval_reg_name(r, sc),
-      Operand::Ident(sym) => self.eval_sym_expr(sym),
-      Operand::SymExpr(expr) => self.eval_sym_expr(expr),
+      Operand::Ident(sym) => self.expand_val(self.eval_sym_expr_val(sym)),
+      Operand::SymExpr(expr) => self.expand_val(self.eval_sym_expr_val(expr)),
       _ => RegSlot::default(),
     }
   }
@@ -327,14 +365,14 @@ impl<'a> WarpSim<'a> {
   }
 
   pub(crate) fn eval_mem_addr(&self, op: &Operand<'a>, sc: usize) -> Option<(u16, Lanes)> {
-    let Operand::Mem { base, regs, offset, raw } = op else {
+    let Operand::Mem(m) = op else {
       return None;
     };
-    if regs.len() > 1 {
+    if m.extra_regs.is_some() {
       return None;
     }
-    let delta = offset.unwrap_or(0) as u64;
-    if let Some(reg) = base {
+    let delta = m.offset.unwrap_or(0) as u64;
+    if let Some(reg) = m.base {
       let slot = self.eval_reg_name(reg, sc);
       match slot.kind {
         ValKind::BasePtr(b) => {
@@ -345,9 +383,9 @@ impl<'a> WarpSim<'a> {
           Some((b, out))
         }
         ValKind::Concrete => {
-          let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+          let inner = m.raw.trim().trim_start_matches('[').trim_end_matches(']');
           let first = inner.split(['+', '-']).next().unwrap_or("").trim();
-          let b = if !first.is_empty() && first != *reg && !first.as_bytes()[0].is_ascii_digit() {
+          let b = if !first.is_empty() && first != reg && !first.as_bytes()[0].is_ascii_digit() {
             canonical_sym_base(first)
           } else {
             0
@@ -360,13 +398,11 @@ impl<'a> WarpSim<'a> {
         }
         ValKind::Unknown => None,
       }
-    } else if regs.is_empty() {
-      let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    } else {
+      let inner = m.raw.trim().trim_start_matches('[').trim_end_matches(']');
       let sym = inner.split(['+', '-']).next().unwrap_or("").trim();
       let b = canonical_sym_base(sym);
       Some((b, Lanes::splat(delta)))
-    } else {
-      None
     }
   }
 
@@ -433,6 +469,48 @@ impl<'a> WarpSim<'a> {
   }
 
   #[inline]
+  fn write_reg_val(&mut self, r: &str, sc: usize, val: RegVal, may_mask: u32, must_mask: u32) {
+    let Some(id) = self.lookup(r, sc) else {
+      return;
+    };
+    self.state.pred_known[id] = 0;
+    self.state.pred_val[id] = 0;
+    self.clear_tags_masked(id, may_mask);
+    let uncertain = may_mask & !must_mask;
+    if uncertain == 0 && (must_mask == 0xFFFF_FFFFu32 || must_mask == self.state.active_mask) {
+      self.state.reg_vals[id] = val;
+    } else if may_mask != 0 {
+      if self.state.reg_vals[id] == val {
+        return;
+      }
+      let slot = self.expand_val(val);
+      self.merge_write_slot(id, slot, must_mask, uncertain);
+    }
+  }
+
+  #[inline]
+  fn merge_write_slot(&mut self, id: usize, val: RegSlot, must_mask: u32, uncertain: u32) {
+    let cur = self.expand_val(self.state.reg_vals[id]);
+    if cur.kind == val.kind && cur.kind != ValKind::Unknown {
+      let mut ok = true;
+      let mut merged = cur;
+      for l in 0..32 {
+        let bit = 1u32 << l;
+        if (uncertain & bit) != 0 && cur.lanes.0[l] != val.lanes.0[l] {
+          ok = false;
+          break;
+        }
+        if (must_mask & bit) != 0 {
+          merged.lanes.0[l] = val.lanes.0[l];
+        }
+      }
+      self.state.reg_vals[id] = if ok { self.intern_slot(merged) } else { RegVal::Unknown };
+    } else {
+      self.state.reg_vals[id] = RegVal::Unknown;
+    }
+  }
+
+  #[inline]
   fn write_reg(&mut self, r: &str, sc: usize, val: RegSlot, may_mask: u32, must_mask: u32) {
     let Some(id) = self.lookup(r, sc) else {
       return;
@@ -444,24 +522,7 @@ impl<'a> WarpSim<'a> {
     if uncertain == 0 && (must_mask == 0xFFFF_FFFFu32 || must_mask == self.state.active_mask) {
       self.state.reg_vals[id] = self.intern_slot(val);
     } else if may_mask != 0 {
-      let cur = self.expand_val(self.state.reg_vals[id]);
-      if cur.kind == val.kind && cur.kind != ValKind::Unknown {
-        let mut ok = true;
-        let mut merged = cur;
-        for l in 0..32 {
-          let bit = 1u32 << l;
-          if (uncertain & bit) != 0 && cur.lanes.0[l] != val.lanes.0[l] {
-            ok = false;
-            break;
-          }
-          if (must_mask & bit) != 0 {
-            merged.lanes.0[l] = val.lanes.0[l];
-          }
-        }
-        self.state.reg_vals[id] = if ok { self.intern_slot(merged) } else { RegVal::Unknown };
-      } else {
-        self.state.reg_vals[id] = RegVal::Unknown;
-      }
+      self.merge_write_slot(id, val, must_mask, uncertain);
     }
   }
 
@@ -482,11 +543,15 @@ impl<'a> WarpSim<'a> {
       "mov" => self.step_mov(inst, sc, may_mask, must_mask),
       "cvta" => {
         if let (Some(Operand::Reg(dst)), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-          let mut v = self.eval_operand(src, sc);
-          if v.kind == ValKind::Unknown {
-            v = RegSlot { kind: ValKind::BasePtr(self.alloc_anon_base()), lanes: Lanes::splat(0) };
+          if let Some(mut v) = self.eval_operand_val(src, sc) {
+            if v == RegVal::Unknown {
+              v = RegVal::UniformBase(self.alloc_anon_base(), 0);
+            }
+            self.write_reg_val(dst, sc, v, may_mask, must_mask);
+          } else {
+            let v = self.eval_operand(src, sc);
+            self.write_reg(dst, sc, v, may_mask, must_mask);
           }
-          self.write_reg(dst, sc, v, may_mask, must_mask);
         }
       }
       "cvt" => self.step_cvt(inst, sc, may_mask, must_mask),
@@ -554,25 +619,20 @@ impl<'a> WarpSim<'a> {
         if inst.state_space == StateSpace::Param {
           if let Some(Operand::Reg(dst)) = inst.operands.first() {
             let b = self.alloc_anon_base();
-            self.write_reg(
-              dst,
-              sc,
-              RegSlot { kind: ValKind::BasePtr(b), lanes: Lanes::splat(0) },
-              may_mask,
-              must_mask,
-            );
+            self.write_reg_val(dst, sc, RegVal::UniformBase(b, 0), may_mask, must_mask);
           } else {
-            inst.for_each_dst_reg(|d| self.write_reg(d, sc, RegSlot::default(), may_mask, must_mask));
+            inst.for_each_dst_reg(|d| self.write_reg_val(d, sc, RegVal::Unknown, may_mask, must_mask));
           }
         } else {
-          inst.for_each_dst_reg(|d| self.write_reg(d, sc, RegSlot::default(), may_mask, must_mask));
+          inst.for_each_dst_reg(|d| self.write_reg_val(d, sc, RegVal::Unknown, may_mask, must_mask));
         }
       }
       "elect" => {
         let pred = match inst.operands.first() {
-          Some(Operand::RegPair(r0, p)) => {
+          Some(Operand::RegPair(pair)) => {
+            let (r0, p) = **pair;
             self.write_reg(r0, sc, RegSlot::default(), may_mask, must_mask);
-            Some(*p)
+            Some(p)
           }
           Some(Operand::Reg(p)) => Some(*p),
           _ => None,
@@ -614,7 +674,7 @@ impl<'a> WarpSim<'a> {
         }
       }
       _ => {
-        inst.for_each_dst_reg(|d| self.write_reg(d, sc, RegSlot::default(), may_mask, must_mask));
+        inst.for_each_dst_reg(|d| self.write_reg_val(d, sc, RegVal::Unknown, may_mask, must_mask));
       }
     }
   }
@@ -768,18 +828,27 @@ impl<'a> WarpSim<'a> {
             }
           }
           _ => {
-            let v = self.eval_operand(src, sc);
-            let src_id = if self.track_tags {
-              if let Operand::Reg(sr) = src { self.lookup(sr, sc) } else { None }
-            } else {
-              None
-            };
+            if !self.track_tags {
+              if let Some(val) = self.eval_operand_val(src, sc) {
+                self.write_reg_val(dst, sc, val, may_mask, must_mask);
+              } else {
+                let v = self.eval_operand(src, sc);
+                self.write_reg(dst, sc, v, may_mask, must_mask);
+              }
+              return;
+            }
+            let src_id = if let Operand::Reg(sr) = src { self.lookup(sr, sc) } else { None };
             let did_opt = self.lookup(dst, sc);
             if src_id.is_some() && src_id == did_opt {
               return;
             }
             let src_tags = src_id.map(|sid| self.state.reg_tags[sid]);
-            self.write_reg(dst, sc, v, may_mask, must_mask);
+            if let Some(val) = self.eval_operand_val(src, sc) {
+              self.write_reg_val(dst, sc, val, may_mask, must_mask);
+            } else {
+              let v = self.eval_operand(src, sc);
+              self.write_reg(dst, sc, v, may_mask, must_mask);
+            }
             if let (Some(did), Some(tags)) = (did_opt, src_tags) {
               self.write_tags_masked(did, &tags, may_mask, must_mask);
             }
@@ -869,15 +938,52 @@ impl<'a> WarpSim<'a> {
 
     let bits = inst.dtype.map_or(32, DataType::bit_width);
     if bits > 64 {
-      self.write_reg(dst, sc, RegSlot::default(), may_mask, must_mask);
+      self.write_reg_val(dst, sc, RegVal::Unknown, may_mask, must_mask);
       return;
     }
-    let a = self.eval_operand(op1, sc);
-    let b = self.eval_operand(op2, sc);
     let signed = matches!(inst.dtype, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
     let is_wide = inst.opcode == "mul" && inst.has_exact_mod("wide");
     let is_hi = inst.opcode == "mul" && inst.has_exact_mod("hi");
     let out_bits = if is_wide { (bits * 2).min(64) } else { bits };
+
+    // Fast scalar/unknown path avoiding 256-byte `Lanes` expand + 32-lane loop + intern scan.
+    let va = self.eval_operand_val(op1, sc);
+    let vb = self.eval_operand_val(op2, sc);
+    if matches!(va, Some(RegVal::Unknown)) || matches!(vb, Some(RegVal::Unknown)) {
+      self.write_reg_val(dst, sc, RegVal::Unknown, may_mask, must_mask);
+      return;
+    }
+    if let (Some(xa), Some(xb)) = (va, vb) {
+      let fast: Option<RegVal> = match (inst.opcode, xa, xb) {
+        ("add", RegVal::UniformBase(base, x), RegVal::Uniform(y))
+        | ("add", RegVal::Uniform(y), RegVal::UniformBase(base, x)) => {
+          Some(RegVal::UniformBase(base, mask_int(x.wrapping_add(y), out_bits, false)))
+        }
+        ("sub", RegVal::UniformBase(base, x), RegVal::Uniform(y)) => {
+          Some(RegVal::UniformBase(base, mask_int(x.wrapping_sub(y), out_bits, false)))
+        }
+        ("sub", RegVal::UniformBase(b1, x), RegVal::UniformBase(b2, y)) if b1 == b2 => {
+          Some(RegVal::Uniform(mask_int(x.wrapping_sub(y), out_bits, signed)))
+        }
+        ("xor", RegVal::UniformBase(base, x), RegVal::Uniform(y))
+        | ("xor", RegVal::Uniform(y), RegVal::UniformBase(base, x))
+          if y < 4096 =>
+        {
+          Some(RegVal::UniformBase(base, x ^ y))
+        }
+        (op, RegVal::Uniform(x), RegVal::Uniform(y)) => {
+          Some(RegVal::Uniform(eval_binop_scalar(op, x, y, bits, signed, is_hi, out_bits)))
+        }
+        _ => None,
+      };
+      if let Some(val) = fast {
+        self.write_reg_val(dst, sc, val, may_mask, must_mask);
+        return;
+      }
+    }
+
+    let a = va.map_or_else(|| self.eval_operand(op1, sc), |v| self.expand_val(v));
+    let b = vb.map_or_else(|| self.eval_operand(op2, sc), |v| self.expand_val(v));
 
     let res = match (inst.opcode, a.kind, b.kind) {
       ("add", ValKind::BasePtr(base), ValKind::Concrete) => RegSlot {
@@ -907,55 +1013,7 @@ impl<'a> WarpSim<'a> {
       (op, ValKind::Concrete, ValKind::Concrete) => RegSlot {
         kind: ValKind::Concrete,
         lanes: Lanes::zip_with(a.lanes, b.lanes, |x, y| {
-          let v = match op {
-            "add" => x.wrapping_add(y),
-            "sub" => x.wrapping_sub(y),
-            "mul" => eval_mul(x, y, bits, signed, is_hi),
-            "and" => x & y,
-            "or" => x | y,
-            "xor" => x ^ y,
-            "shl" => {
-              let sh = y & 0xFFFF_FFFF;
-              if sh >= u64::from(bits) { 0 } else { mask_int(x, bits, false).wrapping_shl(sh as u32) }
-            }
-            "shr" => {
-              let sh = y & 0xFFFF_FFFF;
-              if signed {
-                let sx = sext(x, bits);
-                if sh >= u64::from(bits) {
-                  if sx < 0 { !0u64 } else { 0u64 }
-                } else {
-                  (sx >> (sh as u32)) as u64
-                }
-              } else if sh >= u64::from(bits) {
-                0
-              } else {
-                mask_int(x, bits, false) >> (sh as u32)
-              }
-            }
-            "div" => {
-              let denom = if signed { sext(y, bits) as u64 } else { mask_int(y, bits, false) };
-              if denom == 0 {
-                0
-              } else if signed {
-                sext(x, bits).wrapping_div(sext(y, bits)) as u64
-              } else {
-                mask_int(x, bits, false) / mask_int(y, bits, false)
-              }
-            }
-            "rem" => {
-              let denom = if signed { sext(y, bits) as u64 } else { mask_int(y, bits, false) };
-              if denom == 0 {
-                0
-              } else if signed {
-                sext(x, bits).wrapping_rem(sext(y, bits)) as u64
-              } else {
-                mask_int(x, bits, false) % mask_int(y, bits, false)
-              }
-            }
-            _ => 0,
-          };
-          mask_int(v, out_bits, signed)
+          eval_binop_scalar(op, x, y, bits, signed, is_hi, out_bits)
         }),
       },
       _ => RegSlot::default(),
@@ -986,16 +1044,53 @@ impl<'a> WarpSim<'a> {
     }
     let bits = inst.dtype.map_or(32, DataType::bit_width);
     if bits > 64 {
-      self.write_reg(dst, sc, RegSlot::default(), may_mask, must_mask);
+      self.write_reg_val(dst, sc, RegVal::Unknown, may_mask, must_mask);
       return;
     }
-    let a = self.eval_operand(op1, sc);
-    let b = self.eval_operand(op2, sc);
-    let c = self.eval_operand(op3, sc);
+    let va = self.eval_operand_val(op1, sc);
+    let vb = self.eval_operand_val(op2, sc);
+    let vc = self.eval_operand_val(op3, sc);
+    if matches!(va, Some(RegVal::Unknown))
+      || matches!(vb, Some(RegVal::Unknown))
+      || matches!(vc, Some(RegVal::Unknown))
+    {
+      self.write_reg_val(dst, sc, RegVal::Unknown, may_mask, must_mask);
+      return;
+    }
     let signed = matches!(inst.dtype, Some(DataType::S8 | DataType::S16 | DataType::S32 | DataType::S64));
     let is_wide = inst.has_exact_mod("wide");
     let is_hi = inst.has_exact_mod("hi");
     let out_bits = if is_wide { (bits * 2).min(64) } else { bits };
+    if let (Some(RegVal::Uniform(x)), Some(RegVal::Uniform(y)), Some(zc)) = (va, vb, vc) {
+      match zc {
+        RegVal::UniformBase(base, z) => {
+          let prod = mask_int(eval_mul(x, y, bits, signed, is_hi), out_bits, signed);
+          self.write_reg_val(
+            dst,
+            sc,
+            RegVal::UniformBase(base, mask_int(z.wrapping_add(prod), out_bits, false)),
+            may_mask,
+            must_mask,
+          );
+          return;
+        }
+        RegVal::Uniform(z) => {
+          let prod = eval_mul(x, y, bits, signed, is_hi);
+          self.write_reg_val(
+            dst,
+            sc,
+            RegVal::Uniform(mask_int(prod.wrapping_add(z), out_bits, signed)),
+            may_mask,
+            must_mask,
+          );
+          return;
+        }
+        _ => {}
+      }
+    }
+    let a = va.map_or_else(|| self.eval_operand(op1, sc), |v| self.expand_val(v));
+    let b = vb.map_or_else(|| self.eval_operand(op2, sc), |v| self.expand_val(v));
+    let c = vc.map_or_else(|| self.eval_operand(op3, sc), |v| self.expand_val(v));
     let res = match (a.kind, b.kind, c.kind) {
       (ValKind::Concrete, ValKind::Concrete, ValKind::BasePtr(base)) => RegSlot {
         kind: ValKind::BasePtr(base),
@@ -1054,9 +1149,8 @@ impl<'a> WarpSim<'a> {
       return;
     };
     if inst
-      .modifiers
-      .iter()
-      .any(|&m| matches!(m, "f4e" | "b4e" | "rc8" | "ecl" | "ecr" | "rc16"))
+      .modifiers()
+      .any(|m| matches!(m, "f4e" | "b4e" | "rc8" | "ecl" | "ecr" | "rc16"))
     {
       self.write_reg(dst, sc, RegSlot::default(), may_mask, must_mask);
       return;
@@ -1108,7 +1202,7 @@ impl<'a> WarpSim<'a> {
   fn step_setp(&mut self, inst: &Instruction<'a>, sc: usize) {
     let (dst, secondary_pred) = match inst.operands.first() {
       Some(Operand::Reg(d)) => (*d, None),
-      Some(Operand::RegPair(d, q)) => (*d, Some(*q)),
+      Some(Operand::RegPair(pair)) => (pair.0, Some(pair.1)),
       _ => return,
     };
     let id = self.lookup(dst, sc);
@@ -1257,7 +1351,7 @@ impl<'a> WarpSim<'a> {
   fn step_shfl(&mut self, inst: &Instruction<'a>, sc: usize, may_mask: u32, must_mask: u32) {
     let (dst, opt_pred) = match inst.operands.first() {
       Some(Operand::Reg(r)) => (*r, None),
-      Some(Operand::RegPair(r, p)) => (*r, Some(*p)),
+      Some(Operand::RegPair(pair)) => (pair.0, Some(pair.1)),
       _ => return,
     };
     if let Some(p) = opt_pred {
@@ -1342,6 +1436,59 @@ impl<'a> WarpSim<'a> {
     }
     None
   }
+}
+
+#[inline]
+fn eval_binop_scalar(op: &str, x: u64, y: u64, bits: u32, signed: bool, is_hi: bool, out_bits: u32) -> u64 {
+  let v = match op {
+    "add" => x.wrapping_add(y),
+    "sub" => x.wrapping_sub(y),
+    "mul" => eval_mul(x, y, bits, signed, is_hi),
+    "and" => x & y,
+    "or" => x | y,
+    "xor" => x ^ y,
+    "shl" => {
+      let sh = y & 0xFFFF_FFFF;
+      if sh >= u64::from(bits) { 0 } else { mask_int(x, bits, false).wrapping_shl(sh as u32) }
+    }
+    "shr" => {
+      let sh = y & 0xFFFF_FFFF;
+      if signed {
+        let sx = sext(x, bits);
+        if sh >= u64::from(bits) {
+          if sx < 0 { !0u64 } else { 0u64 }
+        } else {
+          (sx >> (sh as u32)) as u64
+        }
+      } else if sh >= u64::from(bits) {
+        0
+      } else {
+        mask_int(x, bits, false) >> (sh as u32)
+      }
+    }
+    "div" => {
+      let denom = if signed { sext(y, bits) as u64 } else { mask_int(y, bits, false) };
+      if denom == 0 {
+        0
+      } else if signed {
+        sext(x, bits).wrapping_div(sext(y, bits)) as u64
+      } else {
+        mask_int(x, bits, false) / mask_int(y, bits, false)
+      }
+    }
+    "rem" => {
+      let denom = if signed { sext(y, bits) as u64 } else { mask_int(y, bits, false) };
+      if denom == 0 {
+        0
+      } else if signed {
+        sext(x, bits).wrapping_rem(sext(y, bits)) as u64
+      } else {
+        mask_int(x, bits, false) % mask_int(y, bits, false)
+      }
+    }
+    _ => 0,
+  };
+  mask_int(v, out_bits, signed)
 }
 
 #[inline]

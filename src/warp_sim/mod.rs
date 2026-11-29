@@ -389,10 +389,14 @@ pub(crate) fn propagate_to_succs<'a>(
   bid: usize,
   sim: &mut WarpSim<'a>,
   block_in: &mut [Option<WarpState>],
-) -> Vec<usize> {
+  mut out_ids: Option<&mut Vec<usize>>,
+) {
+  if let Some(out) = out_ids.as_deref_mut() {
+    out.clear();
+  }
   let b = &kernel.blocks[bid];
   if b.succs.is_empty() || sim.state.active_mask == 0 {
-    return Vec::new();
+    return;
   }
   let mut bra_split: Option<(&str, u32, u32)> = None;
   if let Some(last_idx) = b.inst_range.end.checked_sub(1).filter(|&i| i >= b.inst_range.start) {
@@ -405,7 +409,7 @@ pub(crate) fn propagate_to_succs<'a>(
       };
       sim.state.active_mask &= !must_exit;
       if sim.state.active_mask == 0 {
-        return Vec::new();
+        return;
       }
     }
     if last.opcode == "bra" {
@@ -422,7 +426,9 @@ pub(crate) fn propagate_to_succs<'a>(
   let base_active = sim.state.active_mask;
   let forward_taken_exists = bra_split
     .is_some_and(|(tgt, _, _)| b.succs.iter().any(|&x| rpo_pos[x] > cur_pos && kernel.blocks[x].label == Some(tgt)));
-  let mut live_succs: Vec<(usize, u32)> = Vec::new();
+  let mut stack_succs: [(usize, u32); 4] = [(0, 0); 4];
+  let mut n_stack = 0usize;
+  let mut heap_succs: Vec<(usize, u32)> = Vec::new();
   for &s in &b.succs {
     if rpo_pos[s] <= cur_pos {
       continue;
@@ -441,12 +447,22 @@ pub(crate) fn propagate_to_succs<'a>(
     if edge_mask == 0 {
       continue;
     }
-    live_succs.push((s, edge_mask));
+    if heap_succs.is_empty() && n_stack < 4 {
+      stack_succs[n_stack] = (s, edge_mask);
+      n_stack += 1;
+    } else {
+      if heap_succs.is_empty() {
+        heap_succs.extend_from_slice(&stack_succs[..n_stack]);
+      }
+      heap_succs.push((s, edge_mask));
+    }
   }
-  let n_live = live_succs.len();
-  let mut out_ids = Vec::with_capacity(n_live);
-  for (i, &(s, edge_mask)) in live_succs.iter().enumerate() {
-    out_ids.push(s);
+  let live_slice: &[(usize, u32)] = if heap_succs.is_empty() { &stack_succs[..n_stack] } else { &heap_succs };
+  let n_live = live_slice.len();
+  for (i, &(s, edge_mask)) in live_slice.iter().enumerate() {
+    if let Some(out) = out_ids.as_deref_mut() {
+      out.push(s);
+    }
     let mut edge_state = if i + 1 == n_live {
       std::mem::replace(&mut sim.state, WarpState::new(0, false))
     } else {
@@ -459,7 +475,6 @@ pub(crate) fn propagate_to_succs<'a>(
       block_in[s] = Some(edge_state);
     }
   }
-  out_ids
 }
 
 pub(crate) fn build_rpo_pos(kernel: &KernelIr<'_>) -> Vec<usize> {
@@ -520,18 +535,19 @@ pub(crate) fn analyze_warp_smem_with_plan(
         if mask == 0 {
           continue;
         }
-        let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem { .. }));
+        let mem_op = inst.operands.iter().find(|o| matches!(o, Operand::Mem(_)));
         if let Some(mem_op) = mem_op {
           if let Some((_, addrs)) = sim.eval_mem_addr(mem_op, sc) {
+            let need_ways = collect_opcodes || inst.loop_depth >= 1;
             let (bytes, align, bank_ways, active_mask) = if is_matrix {
               let (row_bytes, align, mat_mask, _) = matrix_smem_geometry(inst);
               let eff = mask & mat_mask;
-              let ways = compute_smem_bank_ways(&addrs.0, eff, row_bytes);
+              let ways = if need_ways { compute_smem_bank_ways(&addrs.0, eff, row_bytes) } else { 1 };
               (row_bytes, align, ways, eff)
             } else {
               let bytes = inst.transfer_bits().div_ceil(8);
               let align = u64::from(bytes.min(16));
-              let ways = compute_smem_bank_ways(&addrs.0, mask, bytes);
+              let ways = if need_ways { compute_smem_bank_ways(&addrs.0, mask, bytes) } else { 1 };
               (bytes, align, ways, mask)
             };
             let mut misaligned = 0u32;
@@ -550,18 +566,20 @@ pub(crate) fn analyze_warp_smem_with_plan(
             if misaligned > 0 {
               report.misaligned_ops += 1;
             }
-            report.accesses.push(SmemAccessInfo {
-              inst_idx: idx,
-              line: inst.line,
-              loop_depth: inst.loop_depth,
-              opcode: if collect_opcodes { inst.raw_opcode.to_string() } else { String::new() },
-              bytes_per_lane: bytes,
-              active_lanes: active_mask.count_ones(),
-              bank_ways,
-              misaligned_lanes: misaligned,
-              is_matrix,
-              is_store: matches!(inst.opcode, "st" | "stmatrix"),
-            });
+            if collect_opcodes || misaligned > 0 || (inst.loop_depth >= 1 && bank_ways >= 4) {
+              report.accesses.push(SmemAccessInfo {
+                inst_idx: idx,
+                line: inst.line,
+                loop_depth: inst.loop_depth,
+                opcode: if collect_opcodes { inst.raw_opcode.to_string() } else { String::new() },
+                bytes_per_lane: bytes,
+                active_lanes: active_mask.count_ones(),
+                bank_ways,
+                misaligned_lanes: misaligned,
+                is_matrix,
+                is_store: matches!(inst.opcode, "st" | "stmatrix"),
+              });
+            }
           }
         }
       }
@@ -569,7 +587,7 @@ pub(crate) fn analyze_warp_smem_with_plan(
         sim.step_inst(inst, sc);
       }
     }
-    propagate_to_succs(kernel, &plan.rpo_pos, bid, &mut sim, &mut block_in);
+    propagate_to_succs(kernel, &plan.rpo_pos, bid, &mut sim, &mut block_in, None);
   }
   report
 }

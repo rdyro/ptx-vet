@@ -400,119 +400,98 @@ impl Rule for ManualGmemToSmemRule {
       return Vec::new();
     }
 
-    let num_regs = kernel.scoped_regs.num_regs;
+    let sr = &kernel.scoped_regs;
+    let num_regs = sr.num_regs;
     let words = num_regs.div_ceil(64);
     let nb = kernel.blocks.len();
 
-    // Pre-encode per-instruction transfers once (zero HashMap lookups during fixed-point).
+    // Reuse precomputed `scoped_regs` CSR (zero dst_pool / HashMap lookups for non-selp ops).
     #[derive(Clone, Copy)]
     enum StepKind {
       Noop,
       SetDst,
-      Copy { clear_if_clean: bool },
+      CopyMov { clear_if_clean: bool },
+      CopySelp { clear_if_clean: bool, src_start: u32, src_end: u32 },
       ClearDst,
     }
-    #[derive(Clone, Copy)]
-    struct EncInst {
-      kind: StepKind,
-      src_start: u32,
-      src_end: u32,
-      dst_start: u32,
-      dst_end: u32,
-    }
-    let mut enc: Vec<EncInst> = Vec::with_capacity(kernel.instructions.len());
-    let mut src_pool: Vec<u32> = Vec::new();
-    let mut dst_pool: Vec<u32> = Vec::new();
+    let mut enc: Vec<StepKind> = Vec::with_capacity(kernel.instructions.len());
+    let mut selp_srcs: Vec<u32> = Vec::new();
     for (idx, inst) in kernel.instructions.iter().enumerate() {
-      let sc = kernel.inst_scopes[idx];
-      let src_start = src_pool.len() as u32;
-      let dst_start = dst_pool.len() as u32;
-      let kind = if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
-        inst.for_each_dst_reg(|r| {
-          if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-            dst_pool.push(id as u32);
-          }
-        });
+      let has_defs = !sr.inst_defs(idx).is_empty();
+      let kind = if !has_defs {
+        StepKind::Noop
+      } else if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
         StepKind::SetDst
-      } else if inst.opcode == "mov" {
-        if let (Some(dst), Some(src)) = (inst.operands.first(), inst.operands.get(1)) {
-          src.for_each_reg(|r| {
-            if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-              src_pool.push(id as u32);
-            }
-          });
-          dst.for_each_reg(|r| {
-            if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-              dst_pool.push(id as u32);
-            }
-          });
-        }
-        StepKind::Copy { clear_if_clean: inst.predicate.is_none() }
+      } else if inst.opcode == "mov" && inst.operands.len() >= 2 {
+        StepKind::CopyMov { clear_if_clean: inst.predicate.is_none() }
       } else if inst.opcode == "selp" {
+        let sc = kernel.inst_scopes[idx];
+        let src_start = selp_srcs.len() as u32;
         for oi in [1usize, 2usize] {
           if let Some(op) = inst.operands.get(oi) {
             op.for_each_reg(|r| {
-              if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-                src_pool.push(id as u32);
+              if let Some(id) = sr.lookup(r, sc) {
+                selp_srcs.push(id as u32);
               }
             });
           }
         }
-        inst.for_each_dst_reg(|r| {
-          if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-            dst_pool.push(id as u32);
-          }
-        });
-        StepKind::Copy { clear_if_clean: inst.predicate.is_none() }
-      } else if inst.predicate.is_none() {
-        inst.for_each_dst_reg(|r| {
-          if let Some(id) = kernel.scoped_regs.lookup(r, sc) {
-            dst_pool.push(id as u32);
-          }
-        });
-        if dst_pool.len() as u32 > dst_start {
-          StepKind::ClearDst
-        } else {
-          StepKind::Noop
+        StepKind::CopySelp {
+          clear_if_clean: inst.predicate.is_none(),
+          src_start,
+          src_end: selp_srcs.len() as u32,
         }
+      } else if inst.predicate.is_none() {
+        StepKind::ClearDst
       } else {
         StepKind::Noop
       };
-      enc.push(EncInst {
-        kind,
-        src_start,
-        src_end: src_pool.len() as u32,
-        dst_start,
-        dst_end: dst_pool.len() as u32,
-      });
+      enc.push(kind);
     }
 
-    let step_enc = |e: &EncInst, tainted: &mut [u64]| match e.kind {
+    let step_enc = |idx: usize, tainted: &mut [u64]| match enc[idx] {
       StepKind::Noop => {}
       StepKind::SetDst => {
-        for &d in &dst_pool[e.dst_start as usize..e.dst_end as usize] {
-          let id = d as usize;
+        for &packed in sr.inst_defs(idx) {
+          let id = (packed >> 1) as usize;
           tainted[id / 64] |= 1u64 << (id % 64);
         }
       }
       StepKind::ClearDst => {
-        for &d in &dst_pool[e.dst_start as usize..e.dst_end as usize] {
-          let id = d as usize;
+        for &packed in sr.inst_defs(idx) {
+          let id = (packed >> 1) as usize;
           tainted[id / 64] &= !(1u64 << (id % 64));
         }
       }
-      StepKind::Copy { clear_if_clean } => {
-        let src_taint = src_pool[e.src_start as usize..e.src_end as usize]
+      StepKind::CopyMov { clear_if_clean } => {
+        let src_taint = sr
+          .inst_uses(idx)
           .iter()
           .any(|&s| (tainted[(s as usize) / 64] & (1u64 << ((s as usize) % 64))) != 0);
         if src_taint {
-          for &d in &dst_pool[e.dst_start as usize..e.dst_end as usize] {
-            let id = d as usize;
+          for &packed in sr.inst_defs(idx) {
+            let id = (packed >> 1) as usize;
             tainted[id / 64] |= 1u64 << (id % 64);
           }
         } else if clear_if_clean {
-          for &d in &dst_pool[e.dst_start as usize..e.dst_end as usize] {
-            let id = d as usize;
+          for &packed in sr.inst_defs(idx) {
+            let id = (packed >> 1) as usize;
+            tainted[id / 64] &= !(1u64 << (id % 64));
+          }
+        }
+      }
+      StepKind::CopySelp { clear_if_clean, src_start, src_end } => {
+        let src_taint = selp_srcs[src_start as usize..src_end as usize]
+          .iter()
+          .any(|&s| (tainted[(s as usize) / 64] & (1u64 << ((s as usize) % 64))) != 0);
+        if src_taint {
+          for &packed in sr.inst_defs(idx) {
+            let id = (packed >> 1) as usize;
+            tainted[id / 64] |= 1u64 << (id % 64);
+          }
+        } else if clear_if_clean {
+          for &packed in sr.inst_defs(idx) {
+            let id = (packed >> 1) as usize;
             tainted[id / 64] &= !(1u64 << (id % 64));
           }
         }
@@ -539,8 +518,8 @@ impl Rule for ManualGmemToSmemRule {
             cur[w] |= out_bits[prow + w];
           }
         }
-        for e in &enc[kernel.blocks[bid].inst_range.clone()] {
-          step_enc(e, &mut cur);
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          step_enc(idx, &mut cur);
         }
         let row = bid * words;
         let mut blk_changed = false;
@@ -591,7 +570,7 @@ impl Rule for ManualGmemToSmemRule {
             }
           }
         } else {
-          step_enc(&enc[idx], &mut cur);
+          step_enc(idx, &mut cur);
         }
       }
     }

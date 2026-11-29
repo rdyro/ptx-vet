@@ -146,7 +146,6 @@ pub fn analyze_reg_pressure_with_dyn_smem(
   let smem = static_smem.saturating_add(dyn_smem);
   let liv = compute_cfg_liveness(
     &kernel.instructions,
-    &kernel.inst_scopes,
     &kernel.blocks,
     &kernel.rpo,
     &kernel.scoped_regs,

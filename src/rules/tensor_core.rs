@@ -75,7 +75,7 @@ impl Rule for ScalarSmemForMmaRule {
             // Check conversion direction (`cvt.<rnd>.<dst>.<src>`): only weight-dequantizing
             // sub-byte/narrow-int -> FP16/BF16/F32 conversions qualify, never output quantization.
             let dst = inst.dtype;
-            let src = inst.modifiers.iter().rev().find_map(|m| DataType::parse(m));
+            let src = inst.modifiers().rev().find_map(DataType::parse);
             let is_fp_dst = matches!(
               dst,
               Some(DataType::F16 | DataType::F16x2 | DataType::Bf16 | DataType::Bf16x2 | DataType::F32)
@@ -460,7 +460,7 @@ impl Rule for F32FmaLoopMissedTcRule {
               }
             });
           } else if inst.opcode == "cvt" {
-            for &m in &inst.modifiers {
+            for m in inst.modifiers() {
               if let Some(dt) = DataType::parse(m) {
                 let b = match dt {
                   DataType::E2m1 | DataType::E2m1x2 | DataType::E2m1x4 => 4,
