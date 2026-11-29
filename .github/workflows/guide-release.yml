@@ -3,9 +3,6 @@ name: Publish Interactive Guide Asset
 on:
   push:
     branches: ["main"]
-    paths:
-      - "docs/guide.html"
-      - ".github/workflows/guide-release.yml"
   workflow_dispatch:
 
 permissions:

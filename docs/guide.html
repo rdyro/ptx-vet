@@ -713,6 +713,40 @@ details.aside > div { margin-top: 0.55rem; font-size: 0.92rem; }
 }
 .sim-metrics { display: flex; flex-wrap: wrap; gap: 0.9rem; align-items: center; margin-top: 0.6rem; font-family: var(--font-sans); font-size: 0.85rem; font-variant-numeric: tabular-nums; }
 
+/* Chapter 4.2: SMEM Lifetime & Stage Timeline */
+.st-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1rem;
+  margin: 0.55rem 0;
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+}
+.st-skew-ctl {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-variant-numeric: tabular-nums;
+}
+.st-skew-ctl input[type="range"] { width: 132px; accent-color: var(--accent); cursor: pointer; }
+.st-svg-wrap { overflow-x: auto; padding: 0.48rem 0.55rem 0.35rem; background: var(--bg); }
+.st-svg { display: block; width: 100%; min-width: 640px; height: auto; font-family: var(--font-mono); }
+.st-ev { cursor: pointer; transition: opacity 0.12s; }
+.st-ev:hover rect, .st-ev.hi rect { stroke: var(--ink); stroke-width: 2; }
+.st-race { cursor: pointer; }
+.st-race:hover rect, .st-race.hi rect { stroke-width: 2.2; }
+.st-ptx-box { margin-top: 0.65rem; }
+.st-ptx-pre { max-height: 280px; overflow: auto; }
+.st-line { display: flex; gap: 0.6rem; padding: 0 0.25rem; margin: 0 -0.25rem; border-radius: 3px; cursor: pointer; }
+.st-line:hover, .st-line.hi { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.st-line.hl-bad { background: var(--reject-bg); box-shadow: inset 2px 0 0 var(--reject); }
+.st-line.hl-good { background: var(--pass-bg); box-shadow: inset 2px 0 0 var(--pass); }
+.st-line.hl-warn { background: var(--warn-bg); box-shadow: inset 2px 0 0 var(--warn); }
+.st-ln { flex: 0 0 1.8rem; text-align: right; color: var(--ink-muted); user-select: none; opacity: 0.72; }
+.st-code-body { flex: 1; white-space: pre; }
+
 /* Chapter 5: Custom TOML Workbench */
 .wb-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.75rem; margin-top: 0.55rem; }
 .editor-ta {
@@ -816,7 +850,7 @@ details.aside > div { margin-top: 0.55rem; font-size: 0.92rem; }
       <li><a class="toc-link" href="#architecture"><span class="toc-num">1.</span>How ptx-vet Works</a></li>
       <li><a class="toc-link" href="#profiles"><span class="toc-num">2.</span>Profiles &amp; Architectures</a></li>
       <li><a class="toc-link" href="#rules"><span class="toc-num">3.</span>The 41 Built-In Rules</a></li>
-      <li><a class="toc-link" href="#warp-sim"><span class="toc-num">4.</span>32-Lane SMEM Bank Lab</a></li>
+      <li><a class="toc-link" href="#warp-sim"><span class="toc-num">4.</span>SMEM Bank &amp; Stage Lab</a></li>
       <li><a class="toc-link" href="#custom-rules"><span class="toc-num">5.</span>Adding New Rules</a></li>
       <li><a class="toc-link" href="#case-study"><span class="toc-num">6.</span>Case Study: 6.32x GEMM</a></li>
     </ul>
@@ -953,9 +987,10 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
         </div>
       </section>
 
-      <!-- 4. 32-LANE SMEM BANK LAB -->
+      <!-- 4. SMEM BANK & STAGE LAB -->
       <section id="warp-sim">
-        <h2><span class="ch-num">4.</span>32-Lane SMEM Bank Lab</h2>
+        <h2><span class="ch-num">4.</span>SMEM Bank &amp; Stage Lab</h2>
+        <h3>4.1 32-Lane Bank Conflict Matrix</h3>
         <p>
           Shared memory is striped across <span class="term" data-term="bank"><strong>32 banks</strong></span> of 4 bytes each
           (128 bytes/cycle): byte address <code>a</code> maps to bank <code>(a / 4) mod 32</code>. A 16-byte load
@@ -1022,6 +1057,53 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
           </div>
           <div class="sim-metrics" id="simMetrics"></div>
           <div class="diag-box" id="simDiag"></div>
+        </div>
+
+        <h3 id="smem-track">4.2 SMEM Lifetime, WAR Race &amp; Stage Timeline</h3>
+        <p>
+          Avoiding bank conflicts is only half of shared-memory correctness. Across a multi-warp
+          <span class="term" data-term="cta">CTA</span> (here 128 threads = 4 warps on <code>sm_80</code>),
+          hardware schedules warps independently: without a full-CTA <code>bar.sync 0</code> wall separating
+          reads from rewrites, a fast warp can jump ahead into the next iteration or the epilogue and trigger a
+          <span class="term" data-term="war-race">WAR race</span>, or read another warp's in-flight
+          <span class="term" data-term="cp.async"><code>cp.async</code></span> <span class="term" data-term="stage-ring">stage slot</span>
+          before it retires (RAW race). Drag <strong>Warp skew</strong> from <code>0</code> (lockstep, where bugs hide)
+          to <code>4</code> cycles to watch barriers clamp skew and races emerge live on the SMEM slot tracks.
+        </p>
+
+        <div class="panel" id="smemTrackPanel">
+          <div class="control-row" id="stPresets"></div>
+          <div class="st-bar">
+            <label class="st-skew-ctl" for="stSkew">
+              <span><strong>Warp 3 skew:</strong></span>
+              <input id="stSkew" type="range" min="0" max="4" step="1" value="2">
+              <code id="stSkewVal">+2 cycles</code>
+            </label>
+            <div id="stStatus"></div>
+          </div>
+          <div class="sim-formula" id="stSummary"></div>
+          <div class="legend-row">
+            <span><span class="leg-dot" style="background:var(--accent)"></span>SMEM Write (<code>cp.async</code> / <code>st.shared</code>)</span>
+            <span><span class="leg-dot" style="background:var(--pass)"></span>SMEM Read (<code>ld.shared</code>)</span>
+            <span><span class="leg-dot" style="background:var(--warn)"></span><code>wait_group</code> (per-thread)</span>
+            <span><span class="leg-dot" style="background:transparent;border:1.5px dashed var(--ink-muted)"></span><code>bar.sync 0</code> (CTA wall)</span>
+            <span><span class="leg-dot" style="background:var(--reject)"></span>RAW / WAR race</span>
+          </div>
+          <div class="bank-frame" role="region" aria-label="Dual-warp SMEM lifetime and stage-ring timeline">
+            <div class="bank-head" id="stHead"></div>
+            <div class="st-svg-wrap">
+              <svg class="st-svg" id="stSvg" role="img" aria-label="SMEM warp timeline and buffer slot tracks"></svg>
+            </div>
+            <div class="bank-inspect" id="stInspect">Hover any timeline block, race band, or PTX line below to cross-highlight instructions and SMEM slot ownership.</div>
+          </div>
+          <div class="st-ptx-box">
+            <div class="code-pane-head">
+              <span id="stPtxTitle">Example PTX Kernel (sm_80, .reqntid 128)</span>
+              <button class="btn btn-sm" id="stCopyBtn">Copy PTX</button>
+            </div>
+            <pre class="st-ptx-pre"><code id="stPtxCode"></code></pre>
+          </div>
+          <div class="diag-box" id="stDiag"></div>
         </div>
       </section>
 
@@ -2406,6 +2488,573 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
     renderBankSim();
   }));
 
+  /* ---------- Chapter 4.2: SMEM Lifetime, WAR Race & Stage Timeline ---------- */
+  const ST_PRESETS = [
+    {
+      name: 'Back-edge WAR',
+      kernel: 'tile_backedge_war',
+      smemBytes: 4096,
+      slots: ['Slot 0 [0..4KB]'],
+      stageSummary: 'prologue=0 | ring_depth=1 | wait_group 0 (draining) | cta_bars=1',
+      ptxas: '16r, 0B/0B spill, 4096B smem, 100% occ',
+      verdictKind: 'reject',
+      rulesHit: [['smem-loop-barrier-hazard', 'reject'], ['unpipelined-async-wait', 'reject']],
+      hlLines: [12, 14],
+      hlKind: 'bad',
+      skewScale: 1.1,
+      delayEpoch0: false,
+      seedInFlight: [],
+      ops: [
+        { phase: 'Iter k',   kind: 'cp_w', label: 'W S0',     slot: 0, dur: 1.8, stage: 0, line: 12, desc: 'cp.async writes Slot 0 [0..4KB] for iter k' },
+        { phase: 'Iter k',   kind: 'wait', label: 'wt 0',     slot: 0, dur: 0.9, stage: 0, line: 14, desc: 'cp.async.wait_group 0 drains all in-flight copies (per-thread)' },
+        { phase: 'Iter k',   kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 0, line: 15, desc: 'bar.sync 0 aligns all 4 warps before Slot 0 read' },
+        { phase: 'Iter k',   kind: 'r',    label: 'R S0',     slot: 0, dur: 2.2, stage: 0, line: 16, desc: 'ld.shared.v4 reads another warp\'s bytes in Slot 0 [0..4KB]' },
+        { phase: 'Iter k+1', kind: 'cp_w', label: 'W S0',     slot: 0, dur: 1.8, stage: 1, line: 12, desc: 'Next-iter cp.async overwrites Slot 0 [0..4KB] with NO prior bar.sync' },
+        { phase: 'Iter k+1', kind: 'wait', label: 'wt 0',     slot: 0, dur: 0.9, stage: 1, line: 14, desc: 'cp.async.wait_group 0 drains iter k+1 copy' },
+        { phase: 'Iter k+1', kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 1, line: 15, desc: 'bar.sync 0 aligns warps for iter k+1 read' },
+        { phase: 'Iter k+1', kind: 'r',    label: 'R S0',     slot: 0, dur: 2.2, stage: 1, line: 16, desc: 'ld.shared.v4 reads Slot 0 [0..4KB] for iter k+1' },
+      ],
+      ptx: `.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry tile_backedge_war(.param .u64 p_in, .param .u64 p_out, .param .u32 p_k) .reqntid 128, 1, 1 {
+  .shared .align 16 .b8 smem[4096];              // 1 stage: Slot 0 [0..4KB]
+  .reg .pred %p0; .reg .u32 %r<8>; .reg .u64 %rd<2>; .reg .b32 %v<4>; .reg .f32 %f<2>;
+  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [p_k];
+  mov.u32 %r1, %tid.x; shl.b32 %r2, %r1, 4; xor.b32 %r3, %r1, 32; shl.b32 %r3, %r3, 4;
+  mov.u32 %r4, smem; add.u32 %r5, %r4, %r2; add.u32 %r6, %r4, %r3;
+  mov.u32 %r7, 0; mov.f32 %f0, 0f00000000;
+$L_k:
+  cp.async.cg.shared.global [%r5], [%rd0], 16;   // write Slot 0 (overwrites k!)
+  cp.async.commit_group;
+  cp.async.wait_group 0;                         // drains pipeline every iter
+  bar.sync 0;                                    // CTA barrier: write -> read
+  ld.shared.v4.b32 {%v0,%v1,%v2,%v3}, [%r6];     // read Slot 0 (other warp)
+  mov.b32 %f1, %v0; fma.rn.f32 %f0, %f1, %f1, %f0;
+  add.u32 %r7, %r7, 1; setp.lt.u32 %p0, %r7, %r0;
+  @%p0 bra $L_k;                                 // NO bar.sync before back-edge!
+  st.global.f32 [%rd1], %f0;
+  ret;
+}`,
+      diag: `REJECT[smem-loop-barrier-hazard] tile_backedge_war:12 (loop_depth=1)
+  inst: cp.async.cg.shared.global [%r5], [%rd0], 16
+  why : Loop-tail SMEM read reaches this loop-head SMEM write across the back-edge with zero intervening bar.sync; a fast warp can overwrite SMEM while a slower warp is still reading the previous iteration (WAR race).
+  fix : Insert \`bar.sync 0;\` after the loop's SMEM consumers (or move the stage-swap barrier to the loop tail) before overwriting SMEM in the next iteration.
+
+REJECT[unpipelined-async-wait] tile_backedge_war:14 (loop_depth=1)
+  inst: cp.async.wait_group 0`,
+    },
+    {
+      name: 'Missing CTA Sync',
+      kernel: 'pipe_missing_bar',
+      smemBytes: 12288,
+      slots: ['Slot 0 [0..4KB]', 'Slot 1 [4..8KB]', 'Slot 2 [8..12KB]'],
+      stageSummary: 'prologue=2 | ring_depth=2 | min_wait_group=1 (zero-drain) | cta_bars=0',
+      ptxas: '18r, 0B/0B spill, 12288B smem, 75% occ',
+      verdictKind: 'warn',
+      rulesHit: [['smem-stage-race', 'warn']],
+      hlLines: [13, 19],
+      hlKind: 'warn',
+      skewScale: 1.3,
+      delayEpoch0: true,
+      seedInFlight: [],
+      ops: [
+        { phase: 'Prologue', kind: 'cp_w', label: 'W S0',   slot: 0, dur: 1.5, stage: 0, line: 10, desc: 'Prologue cp.async starts DMA into Slot 0 [0..4KB] (in-flight until wait_group 1)' },
+        { phase: 'Prologue', kind: 'cp_w', label: 'W S1',   slot: 1, dur: 1.5, stage: 1, line: 11, desc: 'Prologue cp.async starts DMA into Slot 1 [4..8KB]' },
+        { phase: 'Iter k=0', kind: 'wait', label: 'wt 1',   slot: 1, dur: 0.9, stage: 0, line: 13, desc: 'wait_group 1 retires ONLY this warp\'s Slot 0 copy, NOT other warps\'' },
+        { phase: 'Iter k=0', kind: 'cp_w', label: 'W S2',   slot: 2, dur: 1.3, stage: 2, line: 16, desc: 'cp.async prefetches Slot 2 [8..12KB]' },
+        { phase: 'Iter k=0', kind: 'r',    label: 'R S0',   slot: 0, dur: 1.8, stage: 0, line: 19, desc: 'Cross-warp ld.shared reads Slot 0 with NO bar.sync after wait_group 1 (RAW race!)' },
+        { phase: 'Iter k=1', kind: 'wait', label: 'wt 1',   slot: 1, dur: 0.9, stage: 1, line: 13, desc: 'wait_group 1 retires this warp\'s Slot 1 copy (per-thread only)' },
+        { phase: 'Iter k=1', kind: 'cp_w', label: 'W S0',   slot: 0, dur: 1.3, stage: 3, line: 16, desc: 'cp.async reuses Slot 0 while slower Warp 3 still reads iter k=0 (WAR race!)' },
+        { phase: 'Iter k=1', kind: 'r',    label: 'R S1',   slot: 1, dur: 1.8, stage: 1, line: 19, desc: 'Cross-warp ld.shared reads Slot 1 before slower Warp 3 finishes DMA (RAW race!)' },
+      ],
+      ptx: `.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry pipe_missing_bar(.param .u64 p_in, .param .u64 p_out, .param .u32 p_k) .reqntid 128, 1, 1 {
+  .shared .align 16 .b8 smem[12288];             // 3 stages: Slot 0, 1, 2 (4KB ea)
+  .reg .pred %p<3>; .reg .u32 %r<12>; .reg .u64 %rd<2>; .reg .b32 %v<4>; .reg .f32 %f<2>;
+  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [p_k];
+  mov.u32 %r1, %tid.x; shl.b32 %r2, %r1, 4; xor.b32 %r3, %r1, 32; shl.b32 %r3, %r3, 4;
+  mov.u32 %r4, smem; mov.u32 %r8, 8192; mov.u32 %r9, 0; mov.u32 %r7, 0; mov.f32 %f0, 0f00000000;
+  add.u32 %r5, %r4, %r2; cp.async.cg.shared.global [%r5], [%rd0], 16; cp.async.commit_group;
+  add.u32 %r5, %r5, 4096; cp.async.cg.shared.global [%r5], [%rd0], 16; cp.async.commit_group;
+$L_k:
+  cp.async.wait_group 1;                         // per-thread wait ONLY!
+  // MISSING bar.sync 0 before cross-warp read!
+  add.u32 %r5, %r4, %r2; add.u32 %r5, %r5, %r8;
+  cp.async.cg.shared.global [%r5], [%rd0], 16;   // prefetch Slot (k+2)%3
+  cp.async.commit_group;
+  add.u32 %r6, %r4, %r3; add.u32 %r6, %r6, %r9;
+  ld.shared.v4.b32 {%v0,%v1,%v2,%v3}, [%r6];     // reads other warp's Slot k%3!
+  mov.b32 %f1, %v0; fma.rn.f32 %f0, %f1, %f1, %f0;
+  add.u32 %r8, %r8, 4096; setp.eq.u32 %p1, %r8, 12288; selp.u32 %r8, 0, %r8, %p1;
+  add.u32 %r9, %r9, 4096; setp.eq.u32 %p2, %r9, 12288; selp.u32 %r9, 0, %r9, %p2;
+  add.u32 %r7, %r7, 1; setp.lt.u32 %p0, %r7, %r0;
+  @%p0 bra $L_k;
+  cp.async.wait_group 0; bar.sync 0;
+  st.global.f32 [%rd1], %f0;
+  ret;
+}`,
+      diag: `WARN[smem-stage-race] pipe_missing_bar:19 (loop_depth=1)
+  inst: ld.shared.v4.b32 {%v0, %v1, %v2, %v3}, [%r6]
+  why : Shared-memory consumer read at line 19 follows \`cp.async.wait_group 1\` (line 13) on a 128-thread CTA with no intervening full-CTA \`bar.sync\` (unsafe unless every warp reads only its own private cp.async bytes).
+  fix : Insert \`bar.sync 0;\` after \`cp.async.wait_group\` before cross-warp SMEM reads.
+  stage-report: PROLOGUE(+2 committed) -> WAIT(1)(retire 1, live=1) -> CP_ASYNC(x1) -> COMMIT(live=2) -> CONSUME(ld.shared x1)`,
+    },
+    {
+      name: 'Post-loop Epilogue WAR',
+      kernel: 'tile_epilogue_war',
+      smemBytes: 12288,
+      slots: ['Slot 0 [0..4KB]', 'Slot 1 [4..8KB]', 'Slot 2 [8..12KB]'],
+      stageSummary: 'prologue=2 | ring_depth=2 | min_wait_group=1 (zero-drain) | cta_bars=1 (epilogue unguarded)',
+      ptxas: '20r, 0B/0B spill, 12288B smem, 75% occ',
+      verdictKind: 'reject',
+      rulesHit: [['smem-loop-barrier-hazard', 'reject']],
+      hlLines: [28],
+      hlKind: 'bad',
+      skewScale: 1.3,
+      delayEpoch0: false,
+      seedInFlight: [{ slot: 2, stage: 2, line: 16 }, { slot: 0, stage: 3, line: 16 }],
+      ops: [
+        { phase: 'Iter k=2', kind: 'wait', label: 'wt 1',     slot: 1, dur: 0.9, stage: 2, line: 13, desc: 'Retires Slot 2 copy (leaves Slot 0 in flight)' },
+        { phase: 'Iter k=2', kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 2, line: 14, desc: 'CTA wall: all warps align before reading Slot 2 & writing Slot 1' },
+        { phase: 'Iter k=2', kind: 'cp_w', label: 'W S1',     slot: 1, dur: 1.4, stage: 4, line: 16, desc: 'Prefetches Slot 1 [4..8KB] (disjoint from Slot 2 read)' },
+        { phase: 'Iter k=2', kind: 'r',    label: 'R S2',     slot: 2, dur: 1.8, stage: 2, line: 19, desc: 'Reads ready Slot 2 [8..12KB] safely' },
+        { phase: 'Iter k=3', kind: 'wait', label: 'wt 1',     slot: 1, dur: 0.9, stage: 3, line: 13, desc: 'Retires Slot 0 copy (leaves Slot 1 in flight)' },
+        { phase: 'Iter k=3', kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 3, line: 14, desc: 'CTA wall for final loop iteration k=3' },
+        { phase: 'Iter k=3', kind: 'cp_w', label: 'W S2',     slot: 2, dur: 1.4, stage: 5, line: 16, desc: 'Prefetches Slot 2 [8..12KB] (disjoint from Slot 0 read)' },
+        { phase: 'Iter k=3', kind: 'r',    label: 'R S0',     slot: 0, dur: 2.0, stage: 3, line: 19, desc: 'Final K-tile read of Slot 0 [0..4KB] (AFTER last loop bar.sync!)' },
+        { phase: 'Epilogue', kind: 'wait', label: 'wt 0',     slot: 0, dur: 0.9, stage: 4, line: 26, desc: 'Per-thread wait_group 0 does NOT wait for slow Warp 3\'s Slot 0 read!' },
+        { phase: 'Epilogue', kind: 'st_w', label: 'Epi W',    slot: 0, dur: 1.8, stage: 6, line: 28, desc: 'Epilogue st.shared reuses Slot 0 [0..4KB] while Warp 3 still reads k=3 (WAR race!)' },
+        { phase: 'Epilogue', kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 6, line: 29, desc: 'Reduction barrier arrives too late to protect final loop read' },
+        { phase: 'Epilogue', kind: 'r',    label: 'Epi R',    slot: 0, dur: 1.6, stage: 6, line: 30, desc: 'Epilogue reduction read from Slot 0' },
+      ],
+      ptx: `.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry tile_epilogue_war(.param .u64 p_in, .param .u64 p_out, .param .u32 p_k) .reqntid 128, 1, 1 {
+  .shared .align 16 .b8 smem[12288];             // 3 stages: Slot 0, 1, 2 (4KB ea)
+  .reg .pred %p<3>; .reg .u32 %r<12>; .reg .u64 %rd<2>; .reg .b32 %v<4>; .reg .f32 %f<3>;
+  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [p_k];
+  mov.u32 %r1, %tid.x; shl.b32 %r2, %r1, 4; xor.b32 %r3, %r1, 32; shl.b32 %r3, %r3, 4;
+  mov.u32 %r4, smem; mov.u32 %r8, 8192; mov.u32 %r9, 0; mov.u32 %r7, 0; mov.f32 %f0, 0f00000000;
+  add.u32 %r5, %r4, %r2; cp.async.cg.shared.global [%r5], [%rd0], 16; cp.async.commit_group;
+  add.u32 %r5, %r5, 4096; cp.async.cg.shared.global [%r5], [%rd0], 16; cp.async.commit_group;
+$L_k:
+  cp.async.wait_group 1;                         // retire oldest stage (live=1)
+  bar.sync 0;                                    // CTA wall: loop is safe!
+  add.u32 %r5, %r4, %r2; add.u32 %r5, %r5, %r8;
+  cp.async.cg.shared.global [%r5], [%rd0], 16;   // prefetch Slot (k+2)%3
+  cp.async.commit_group;
+  add.u32 %r6, %r4, %r3; add.u32 %r6, %r6, %r9;
+  ld.shared.v4.b32 {%v0,%v1,%v2,%v3}, [%r6];     // read ready Slot k%3
+  mov.b32 %f1, %v0; fma.rn.f32 %f0, %f1, %f1, %f0;
+  add.u32 %r8, %r8, 4096; setp.eq.u32 %p1, %r8, 12288; selp.u32 %r8, 0, %r8, %p1;
+  add.u32 %r9, %r9, 4096; setp.eq.u32 %p2, %r9, 12288; selp.u32 %r9, 0, %r9, %p2;
+  add.u32 %r7, %r7, 1; setp.lt.u32 %p0, %r7, %r0;
+  @%p0 bra $L_k;
+$L_epi:
+  cp.async.wait_group 0;                         // per-thread drain only
+  add.u32 %r5, %r4, %r2;
+  st.shared.f32 [%r5], %f0;                      // REUSES smem with NO bar.sync!
+  bar.sync 0;
+  ld.shared.f32 %f2, [%r6];
+  add.f32 %f0, %f0, %f2;
+  st.global.f32 [%rd1], %f0;
+  ret;
+}`,
+      diag: `REJECT[smem-loop-barrier-hazard] tile_epilogue_war:28 (loop_depth=0)
+  inst: st.shared.f32 [%r5], %f0
+  why : Post-loop SMEM write reuses the shared buffer after loop SMEM reads with zero intervening bar.sync; fast warps exiting the loop can overwrite SMEM while slower warps are still reading the final iteration (WAR race).
+  fix : Insert \`bar.sync 0;\` after the loop before reusing shared memory in the epilogue (e.g. for warp reduction).`,
+    },
+    {
+      name: 'Safe 3-Stage + Epilogue',
+      kernel: 'pipe_3stage_safe',
+      smemBytes: 12288,
+      slots: ['Slot 0 [0..4KB]', 'Slot 1 [4..8KB]', 'Slot 2 [8..12KB]'],
+      stageSummary: 'prologue=2 | ring_depth=2 | min_wait_group=1 (zero-drain) | cta_bars=1 + epilogue bar',
+      ptxas: '20r, 0B/0B spill, 12288B smem, 75% occ',
+      verdictKind: 'pass',
+      rulesHit: [],
+      hlLines: [14, 27],
+      hlKind: 'good',
+      skewScale: 1.3,
+      delayEpoch0: false,
+      seedInFlight: [{ slot: 2, stage: 2, line: 16 }, { slot: 0, stage: 3, line: 16 }],
+      ops: [
+        { phase: 'Iter k=2', kind: 'wait', label: 'wt 1',     slot: 1, dur: 0.9, stage: 2, line: 13, desc: 'Retires Slot 2 copy (leaves Slot 0 in flight)' },
+        { phase: 'Iter k=2', kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 2, line: 14, desc: 'CTA wall: synchronizes Slot 2 visibility & prior Slot 1 reads' },
+        { phase: 'Iter k=2', kind: 'cp_w', label: 'W S1',     slot: 1, dur: 1.4, stage: 4, line: 16, desc: 'Prefetches Slot 1 [4..8KB] (disjoint from Slot 2 read)' },
+        { phase: 'Iter k=2', kind: 'r',    label: 'R S2',     slot: 2, dur: 1.8, stage: 2, line: 19, desc: 'Reads ready Slot 2 [8..12KB] safely' },
+        { phase: 'Iter k=3', kind: 'wait', label: 'wt 1',     slot: 1, dur: 0.9, stage: 3, line: 13, desc: 'Retires Slot 0 copy (leaves Slot 1 in flight)' },
+        { phase: 'Iter k=3', kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 3, line: 14, desc: 'CTA wall: synchronizes Slot 0 visibility & Slot 2 reads' },
+        { phase: 'Iter k=3', kind: 'cp_w', label: 'W S2',     slot: 2, dur: 1.4, stage: 5, line: 16, desc: 'Prefetches Slot 2 [8..12KB] (disjoint from Slot 0 read)' },
+        { phase: 'Iter k=3', kind: 'r',    label: 'R S0',     slot: 0, dur: 2.0, stage: 3, line: 19, desc: 'Reads final K-tile from Slot 0 [0..4KB]' },
+        { phase: 'Epilogue', kind: 'wait', label: 'wt 0',     slot: 0, dur: 0.9, stage: 4, line: 26, desc: 'Drains remaining async copies before epilogue barrier' },
+        { phase: 'Epilogue', kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 5, line: 27, desc: 'Epilogue CTA wall: Warp 0 waits for slow Warp 3 to finish R S0!' },
+        { phase: 'Epilogue', kind: 'st_w', label: 'Epi W',    slot: 0, dur: 1.8, stage: 6, line: 29, desc: 'Safe epilogue reduction store into Slot 0 [0..4KB]' },
+        { phase: 'Epilogue', kind: 'bar',  label: 'bar.sync', slot: null, dur: 0, stage: 6, line: 30, desc: 'CTA wall before cross-warp epilogue reduction read' },
+        { phase: 'Epilogue', kind: 'r',    label: 'Epi R',    slot: 0, dur: 1.6, stage: 6, line: 31, desc: 'Safe cross-warp reduction read from Slot 0' },
+      ],
+      ptx: `.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry pipe_3stage_safe(.param .u64 p_in, .param .u64 p_out, .param .u32 p_k) .reqntid 128, 1, 1 {
+  .shared .align 16 .b8 smem[12288];             // 3 stages: Slot 0, 1, 2 (4KB ea)
+  .reg .pred %p<3>; .reg .u32 %r<12>; .reg .u64 %rd<2>; .reg .b32 %v<4>; .reg .f32 %f<3>;
+  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out]; ld.param.u32 %r0, [p_k];
+  mov.u32 %r1, %tid.x; shl.b32 %r2, %r1, 4; xor.b32 %r3, %r1, 32; shl.b32 %r3, %r3, 4;
+  mov.u32 %r4, smem; mov.u32 %r8, 8192; mov.u32 %r9, 0; mov.u32 %r7, 0; mov.f32 %f0, 0f00000000;
+  add.u32 %r5, %r4, %r2; cp.async.cg.shared.global [%r5], [%rd0], 16; cp.async.commit_group;
+  add.u32 %r5, %r5, 4096; cp.async.cg.shared.global [%r5], [%rd0], 16; cp.async.commit_group;
+$L_k:
+  cp.async.wait_group 1;                         // retire oldest stage (live=1)
+  bar.sync 0;                                    // CTA wall: safe swap + read
+  add.u32 %r5, %r4, %r2; add.u32 %r5, %r5, %r8;
+  cp.async.cg.shared.global [%r5], [%rd0], 16;   // prefetch Slot (k+2)%3
+  cp.async.commit_group;
+  add.u32 %r6, %r4, %r3; add.u32 %r6, %r6, %r9;
+  ld.shared.v4.b32 {%v0,%v1,%v2,%v3}, [%r6];     // read ready Slot k%3
+  mov.b32 %f1, %v0; fma.rn.f32 %f0, %f1, %f1, %f0;
+  add.u32 %r8, %r8, 4096; setp.eq.u32 %p1, %r8, 12288; selp.u32 %r8, 0, %r8, %p1;
+  add.u32 %r9, %r9, 4096; setp.eq.u32 %p2, %r9, 12288; selp.u32 %r9, 0, %r9, %p2;
+  add.u32 %r7, %r7, 1; setp.lt.u32 %p0, %r7, %r0;
+  @%p0 bra $L_k;
+$L_epi:
+  cp.async.wait_group 0;
+  bar.sync 0;                                    // CTA wall before SMEM reuse!
+  add.u32 %r5, %r4, %r2;
+  st.shared.f32 [%r5], %f0;                      // safe epilogue reduction write
+  bar.sync 0;
+  ld.shared.f32 %f2, [%r6];
+  add.f32 %f0, %f0, %f2;
+  st.global.f32 [%rd1], %f0;
+  ret;
+}`,
+      diag: `PASS: 0 rejections, 0 warnings
+  [entry] pipe_3stage_safe | 47 insts, 3 BBs, 1 loop(s), 17 live/23 vregs, 12288B smem | ptxas: 20r, 0B/0B spill, 75% occ
+  stage-report: PROLOGUE(+2 committed) -> WAIT(1)(retire 1, live=1) -> CTA_BAR(bar.sync(0)) -> CP_ASYNC(x1) -> COMMIT(live=2) -> CONSUME(ld.shared x1)`,
+    },
+  ];
+
+  let activeStPreset = 2; // Start on the Post-loop Epilogue WAR preset so the new feature shines immediately
+
+  function simSmemTrack(p, skew) {
+    const t = [0, skew > 0 && p.delayEpoch0 ? skew * p.skewScale : 0];
+    const inFlight = [[], []];
+    const events = [[], []], bars = [], barWaits = [], writes = [], reads = [];
+    p.seedInFlight.forEach(sd => {
+      [0, 1].forEach(w => {
+        const rec = { warp: w, slot: sd.slot, stage: sd.stage, start: 0, end: null, line: sd.line, label: `Prologue W S${sd.slot}`, seeded: true };
+        inFlight[w].push(rec);
+        writes.push(rec);
+      });
+    });
+
+    p.ops.forEach(op => {
+      if (op.kind === 'bar') {
+        const tb = Math.max(t[0], t[1]);
+        if (t[0] < tb - 0.05) barWaits.push({ warp: 0, start: t[0], end: tb, line: op.line });
+        if (t[1] < tb - 0.05) barWaits.push({ warp: 1, start: t[1], end: tb, line: op.line });
+        bars.push({ t: tb, line: op.line, label: op.label, desc: op.desc, phase: op.phase });
+        t[0] = tb + 0.35;
+        t[1] = tb + 0.35 + skew * p.skewScale;
+        return;
+      }
+      [0, 1].forEach(w => {
+        const st = t[w], en = st + op.dur;
+        t[w] = en + 0.15;
+        events[w].push({ warp: w, ...op, start: st, end: en });
+        if (op.kind === 'cp_w') {
+          const rec = { warp: w, slot: op.slot, stage: op.stage, start: st, end: null, line: op.line, label: op.label, phase: op.phase };
+          inFlight[w].push(rec);
+          writes.push(rec);
+        } else if (op.kind === 'st_w') {
+          writes.push({ warp: w, slot: op.slot, stage: op.stage, start: st, end: en, line: op.line, label: op.label, phase: op.phase });
+        } else if (op.kind === 'wait') {
+          while (inFlight[w].length > op.slot) { inFlight[w].shift().end = en; }
+        } else if (op.kind === 'r') {
+          reads.push({ warp: w, slot: op.slot, stage: op.stage, start: st, end: en, line: op.line, label: op.label, phase: op.phase });
+        }
+      });
+    });
+
+    const tmax = Math.max(t[0], t[1], 1);
+    [0, 1].forEach(w => inFlight[w].forEach(rec => { if (rec.end === null) rec.end = tmax; }));
+
+    // Formal cross-warp happens-before hazard detection on identical SMEM slots
+    const races = [];
+    writes.forEach(wr => {
+      reads.forEach(rd => {
+        if (wr.warp === rd.warp || wr.slot !== rd.slot) return;
+        if (wr.stage <= rd.stage) {
+          // RAW: consumer reads before producer's write/DMA retires
+          if (rd.start < wr.end - 0.05) {
+            const s = Math.max(rd.start, wr.start), e = Math.min(wr.end, rd.end);
+            races.push({
+              type: 'RAW', slot: wr.slot,
+              start: s, end: Math.max(e, s + 0.45),
+              wr, rd, lines: [wr.line, rd.line],
+              detail: `RAW on ${p.slots[wr.slot]}: Warp ${rd.warp ? 3 : 0} ${rd.label} (${rd.phase}, L${rd.line}) reads at c=${rd.start.toFixed(1)} before Warp ${wr.warp ? 3 : 0} ${wr.label} (L${wr.line}) retires at c=${wr.end.toFixed(1)}`
+            });
+          }
+        } else if (wr.start < rd.end - 0.05) {
+          // WAR: later write/epilogue clobbers slot before consumer finishes reading
+          const s = Math.max(wr.start, rd.start), e = rd.end;
+          races.push({
+            type: 'WAR', slot: wr.slot,
+            start: wr.end <= rd.start ? rd.start : s,
+            end: Math.max(e, s + 0.45),
+            wr, rd, lines: [wr.line, rd.line],
+            detail: `WAR on ${p.slots[wr.slot]}: Warp ${wr.warp ? 3 : 0} ${wr.label} (${wr.phase}, L${wr.line}) overwrites at c=${wr.start.toFixed(1)} while Warp ${rd.warp ? 3 : 0} ${rd.label} (${rd.phase}, L${rd.line}) reads until c=${rd.end.toFixed(1)}`
+          });
+        }
+      });
+    });
+
+    // Compute phase span brackets from Warp 0's execution
+    const phases = [];
+    events[0].forEach(ev => {
+      const prev = phases[phases.length - 1];
+      if (!prev || prev.name !== ev.phase) phases.push({ name: ev.phase, start: ev.start, end: ev.end });
+      else prev.end = Math.max(prev.end, ev.end);
+    });
+
+    return { events, bars, barWaits, writes, reads, races, phases, tmax };
+  }
+
+  function highlightSmemPtx(code, hlLines, hlKind) {
+    const hlSet = new Set(hlLines);
+    const re = /\.[a-zA-Z0-9_:]+|%[a-zA-Z0-9_.]+|\$[A-Za-z0-9_]+:?|\b0x[0-9a-fA-F]+\b|\b0[fd][0-9a-fA-F]+\b|\b\d+\b|\b[a-zA-Z_][a-zA-Z0-9_]*\b/g;
+    return code.split('\n').map((raw, idx) => {
+      const ln = idx + 1;
+      const h = tokenizeLine(raw, '//', re, tok => {
+        if (tok[0] === '.') return 'dir';
+        if (tok[0] === '%') return 'reg';
+        if (tok[0] === '$') return 'kw';
+        if (tok[0] >= '0' && tok[0] <= '9') return 'num';
+        return PTX_OPS.has(tok) ? 'op' : '';
+      });
+      const hlCls = hlSet.has(ln) ? (hlKind === 'good' ? ' hl-good' : hlKind === 'warn' ? ' hl-warn' : ' hl-bad') : '';
+      return `<span class="st-line${hlCls}" data-line="${ln}"><span class="st-ln">${ln}</span><span class="st-code-body">${h}</span></span>`;
+    }).join('');
+  }
+
+  function syncStPresets() {
+    $('#stPresets').innerHTML = '<span class="control-lbl">Scenario</span>' + ST_PRESETS.map((p, i) =>
+      `<button class="btn btn-sm ${i === activeStPreset ? 'active' : ''}" data-stp="${i}">${esc(p.name)}</button>`
+    ).join('');
+  }
+
+  function setStHighlight(lines) {
+    const set = new Set((lines || []).map(Number));
+    $$('#stPtxCode .st-line').forEach(el => el.classList.toggle('hi', set.has(+el.dataset.line)));
+    $$('#stSvg [data-lines]').forEach(el => {
+      const hit = el.dataset.lines.split(',').some(n => set.has(+n));
+      el.classList.toggle('hi', hit);
+    });
+  }
+
+  function renderSmemTrack() {
+    const p = ST_PRESETS[activeStPreset];
+    const skew = +$('#stSkew').value;
+    $('#stSkewVal').textContent = skew === 0 ? '0 cycles (lockstep)' : `+${skew} cycle${skew > 1 ? 's' : ''}`;
+    const sim = simSmemTrack(p, skew);
+
+    const nRaw = sim.races.filter(r => r.type === 'RAW').length;
+    const nWar = sim.races.filter(r => r.type === 'WAR').length;
+    const hasLatentBug = p.verdictKind !== 'pass';
+
+    let statusHtml;
+    if (sim.races.length > 0) {
+      const parts = [];
+      if (nRaw) parts.push(`${nRaw} RAW`);
+      if (nWar) parts.push(`${nWar} WAR`);
+      statusHtml = `<span class="badge b-reject">${parts.join(' + ')} RACE DETECTED</span>`;
+    } else if (hasLatentBug) {
+      statusHtml = `<span class="badge b-warn">0 AT SKEW=0 (LATENT BUG: DRAG SKEW &ge; 1)</span>`;
+    } else {
+      statusHtml = `<span class="badge b-pass">RACE-FREE AT ALL SKEWS</span>`;
+    }
+    $('#stStatus').innerHTML = statusHtml;
+
+    const ruleChips = p.rulesHit.length
+      ? p.rulesHit.map(([id, sev]) => `<button class="m-chip ${sev === 'warn' ? 'on-warn' : 'on-reject'}" data-jump="${id}" title="Jump to ${id} in Chapter 3">${id}</button>`).join(' ')
+      : '<span class="badge b-pass">PASS (0 findings)</span>';
+
+    $('#stSummary').innerHTML = `<span><strong>--stage-report:</strong> <code>${esc(p.stageSummary)}</code></span><span class="f-note">${ruleChips}</span>`;
+    $('#stHead').innerHTML = `<span><strong>${esc(p.kernel)}</strong> &middot; <code>.reqntid 128</code> (4 warps) &middot; <code>smem[${p.smemBytes}]</code> (${p.slots.length} slot${p.slots.length > 1 ? 's' : ''})</span><span><code>ptxas: ${esc(p.ptxas)}</code></span>`;
+
+    // Build SVG timeline
+    const W = 760, L = 114, R = 16, PW = W - L - R;
+    const nSlots = p.slots.length;
+    const slotBaseY = 128, slotRowH = 30;
+    const H = slotBaseY + nSlots * slotRowH + 22;
+    const scale = PW / (sim.tmax + 0.3);
+    const xOf = t => L + t * scale;
+
+    let svg = `<defs>
+      <pattern id="stHatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <line x1="0" y1="0" x2="0" y2="6" stroke="var(--reject)" stroke-width="2" stroke-opacity="0.55"/>
+      </pattern>
+      <pattern id="stWaitHatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+        <line x1="0" y1="0" x2="0" y2="5" stroke="var(--ink-muted)" stroke-width="1.2" stroke-opacity="0.35"/>
+      </pattern>
+    </defs>`;
+
+    // Phase header bands
+    sim.phases.forEach((ph, idx) => {
+      const x1 = xOf(ph.start), x2 = xOf(ph.end);
+      svg += `<rect x="${x1.toFixed(1)}" y="4" width="${Math.max(24, x2 - x1).toFixed(1)}" height="18" rx="3" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>`;
+      svg += `<text x="${((x1 + x2) / 2).toFixed(1)}" y="16" text-anchor="middle" font-size="10" font-weight="600" fill="var(--ink-muted)">${esc(ph.name)}</text>`;
+    });
+
+    // Warp lane labels & subtle row backdrops
+    const warpY = [28, 60];
+    const warpLbl = ['Warp 0 (fast)', `Warp 3 (+${skew}c)`];
+    warpY.forEach((y, w) => {
+      svg += `<rect x="${L}" y="${y}" width="${PW}" height="24" rx="3" fill="var(--bg-subtle)" fill-opacity="0.55"/>`;
+      svg += `<text x="${L - 8}" y="${y + 15.5}" text-anchor="end" font-size="10.5" font-weight="600" fill="${w === 0 ? 'var(--ink)' : 'var(--ink-muted)'}">${esc(warpLbl[w])}</text>`;
+    });
+
+    // Barrier wait-stall hatched bars (Warp 0 waiting for slow Warp 3 at bar.sync)
+    sim.barWaits.forEach(bw => {
+      const x = xOf(bw.start), w = Math.max(2, xOf(bw.end) - x), y = warpY[bw.warp] + 4;
+      const tip = `Warp ${bw.warp ? 3 : 0} stalls at bar.sync 0 (L${bw.line}) waiting for slower warps (${bw.start.toFixed(1)}..${bw.end.toFixed(1)}c)`;
+      svg += `<g class="st-ev" data-lines="${bw.line}" data-tip="${esc(tip)}"><rect x="${x.toFixed(1)}" y="${y}" width="${w.toFixed(1)}" height="16" rx="2" fill="url(#stWaitHatch)" stroke="var(--border-strong)" stroke-width="1" stroke-dasharray="2 2"/>${w > 38 ? `<text x="${(x + w / 2).toFixed(1)}" y="${y + 11}" text-anchor="middle" font-size="8.5" fill="var(--ink-muted)">wait bar</text>` : ''}</g>`;
+    });
+
+    // Warp event pills
+    const kindStyle = {
+      cp_w: { fill: 'var(--accent-soft)', stroke: 'var(--accent)', text: 'var(--accent)' },
+      st_w: { fill: 'var(--accent-soft)', stroke: 'var(--accent)', text: 'var(--accent)' },
+      r:    { fill: 'var(--pass-bg)',     stroke: 'var(--pass)',   text: 'var(--pass)' },
+      wait: { fill: 'var(--warn-bg)',     stroke: 'var(--warn)',   text: 'var(--warn)' },
+    };
+    sim.events.forEach((evList, w) => {
+      const y = warpY[w] + 2;
+      evList.forEach(ev => {
+        const x = xOf(ev.start), bw = Math.max(16, xOf(ev.end) - x);
+        const st = kindStyle[ev.kind];
+        const tip = `Warp ${w ? 3 : 0} | ${ev.phase} | ${ev.label} (L${ev.line}, c=${ev.start.toFixed(1)}..${ev.end.toFixed(1)}): ${ev.desc}`;
+        const fs = bw < 32 ? 8 : 9.2;
+        svg += `<g class="st-ev" data-lines="${ev.line}" data-tip="${esc(tip)}">
+          <rect x="${x.toFixed(1)}" y="${y}" width="${bw.toFixed(1)}" height="20" rx="3" fill="${st.fill}" stroke="${st.stroke}" stroke-width="1.2"/>
+          ${bw >= 18 ? `<text x="${(x + bw / 2).toFixed(1)}" y="${y + 13.2}" text-anchor="middle" font-size="${fs}" font-weight="600" fill="${st.text}">${esc(ev.label)}</text>` : ''}
+        </g>`;
+      });
+    });
+
+    // Divider between Warp timeline and SMEM Slot tracks
+    svg += `<line x1="8" y1="106" x2="${W - R}" y2="106" stroke="var(--border)" stroke-width="1"/>`;
+    svg += `<text x="${L}" y="120" font-size="9.5" font-weight="700" fill="var(--ink-muted)">SMEM SLOT LIFETIME (top = Write/DMA in-flight, bottom = Read, red hatch = Cross-Warp Race)</text>`;
+
+    // SMEM Slot tracks
+    p.slots.forEach((slotName, s) => {
+      const y = slotBaseY + s * slotRowH;
+      svg += `<rect x="${L}" y="${y}" width="${PW}" height="24" rx="3" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>`;
+      svg += `<text x="${L - 8}" y="${y + 15.5}" text-anchor="end" font-size="9.8" font-weight="600" fill="var(--ink)">${esc(slotName)}</text>`;
+      // Write spans (top half of slot row)
+      sim.writes.filter(wr => wr.slot === s).forEach(wr => {
+        const x = xOf(wr.start), bw = Math.max(4, xOf(wr.end) - x);
+        const tip = `${slotName} WRITE by Warp ${wr.warp ? 3 : 0}: ${wr.label} (L${wr.line}, active c=${wr.start.toFixed(1)}..${wr.end.toFixed(1)})`;
+        svg += `<g class="st-ev" data-lines="${wr.line}" data-tip="${esc(tip)}"><rect x="${x.toFixed(1)}" y="${y + 2}" width="${bw.toFixed(1)}" height="9" rx="2" fill="var(--accent)" fill-opacity="${wr.warp ? 0.35 : 0.65}" stroke="var(--accent)" stroke-width="0.8"/></g>`;
+      });
+      // Read spans (bottom half of slot row)
+      sim.reads.filter(rd => rd.slot === s).forEach(rd => {
+        const x = xOf(rd.start), bw = Math.max(4, xOf(rd.end) - x);
+        const tip = `${slotName} READ by Warp ${rd.warp ? 3 : 0}: ${rd.label} (L${rd.line}, active c=${rd.start.toFixed(1)}..${rd.end.toFixed(1)})`;
+        svg += `<g class="st-ev" data-lines="${rd.line}" data-tip="${esc(tip)}"><rect x="${x.toFixed(1)}" y="${y + 13}" width="${bw.toFixed(1)}" height="9" rx="2" fill="var(--pass)" fill-opacity="${rd.warp ? 0.45 : 0.72}" stroke="var(--pass)" stroke-width="0.8"/></g>`;
+      });
+      // Cross-warp race overlays on this slot
+      sim.races.filter(rc => rc.slot === s).forEach(rc => {
+        const x = xOf(rc.start), bw = Math.max(18, xOf(rc.end) - x);
+        svg += `<g class="st-race" data-lines="${rc.lines.join(',')}" data-tip="${esc(rc.detail)}">
+          <rect x="${x.toFixed(1)}" y="${y + 1}" width="${bw.toFixed(1)}" height="22" rx="3" fill="url(#stHatch)" stroke="var(--reject)" stroke-width="1.6"/>
+          <rect x="${(x + bw / 2 - 17).toFixed(1)}" y="${y + 5}" width="34" height="14" rx="2" fill="var(--reject)"/>
+          <text x="${(x + bw / 2).toFixed(1)}" y="${y + 15}" text-anchor="middle" font-size="9" font-weight="700" fill="#fff">${rc.type}!</text>
+        </g>`;
+      });
+    });
+
+    // Vertical CTA bar.sync walls spanning warps + SMEM tracks
+    sim.bars.forEach(b => {
+      const x = xOf(b.t);
+      const tip = `CTA barrier wall: bar.sync 0 (L${b.line}, c=${b.t.toFixed(1)}): ${b.desc}`;
+      svg += `<g class="st-ev" data-lines="${b.line}" data-tip="${esc(tip)}">
+        <line x1="${x.toFixed(1)}" y1="24" x2="${x.toFixed(1)}" y2="${H - 18}" stroke="var(--ink-muted)" stroke-width="1.6" stroke-dasharray="4 3"/>
+        <rect x="${(x - 24).toFixed(1)}" y="88" width="48" height="14" rx="3" fill="var(--bg)" stroke="var(--ink-muted)" stroke-width="1"/>
+        <text x="${x.toFixed(1)}" y="98" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--ink)">bar.sync</text>
+      </g>`;
+    });
+
+    // Bottom cycle axis
+    const step = sim.tmax > 20 ? 4 : 2;
+    for (let c = 0; c <= Math.ceil(sim.tmax); c += step) {
+      const x = xOf(c);
+      if (x > W - R + 2) break;
+      svg += `<text x="${x.toFixed(1)}" y="${H - 5}" text-anchor="middle" font-size="9" fill="var(--ink-muted)">c${c}</text>`;
+    }
+
+    const svgEl = $('#stSvg');
+    svgEl.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svgEl.innerHTML = svg;
+
+    // Render syntax-highlighted PTX with line numbers and scroll key line into view
+    $('#stPtxTitle').textContent = `${p.kernel}.ptx (sm_80, .reqntid 128, ${p.ptx.split('\n').length} lines)`;
+    $('#stPtxCode').innerHTML = highlightSmemPtx(p.ptx, p.hlLines, p.hlKind);
+    const firstHl = $('#stPtxCode .st-line[data-line="' + (p.hlLines[0] || 1) + '"]');
+    if (firstHl) {
+      const pre = $('#stPtxCode').parentElement;
+      pre.scrollTop = Math.max(0, firstHl.offsetTop - pre.offsetTop - 95);
+    }
+
+    // Render exact ptx-vet diagnostic output
+    const diagEl = $('#stDiag');
+    diagEl.className = p.verdictKind === 'pass' ? 'diag-box pass' : p.verdictKind === 'warn' ? 'diag-box warn' : 'diag-box';
+    diagEl.textContent = p.diag;
+
+    $('#stInspect').textContent = sim.races.length
+      ? sim.races[0].detail
+      : hasLatentBug
+        ? 'Warp 0 and Warp 3 are running in lockstep (skew=0). Drag Warp 3 skew >= 1 to expose the race.'
+        : 'All cross-warp SMEM handoffs and epilogue reuses are guarded by CTA bar.sync 0 walls (0 races at any skew).';
+  }
+
+  $('#stPresets').addEventListener('click', e => {
+    const b = e.target.closest('button[data-stp]');
+    if (!b) return;
+    activeStPreset = +b.dataset.stp;
+    syncStPresets();
+    renderSmemTrack();
+  });
+  $('#stSkew').addEventListener('input', renderSmemTrack);
+  $('#stSummary').addEventListener('click', e => {
+    const b = e.target.closest('[data-jump]');
+    if (b) jumpToRule(b.dataset.jump);
+  });
+  $('#stCopyBtn').addEventListener('click', e => {
+    copyText(ST_PRESETS[activeStPreset].ptx, e.currentTarget, 'Copy PTX');
+  });
+  $('#stSvg').addEventListener('mouseover', e => {
+    const g = e.target.closest('[data-lines]');
+    if (!g) return;
+    setStHighlight(g.dataset.lines.split(','));
+    if (g.dataset.tip) $('#stInspect').textContent = g.dataset.tip;
+  });
+  $('#stSvg').addEventListener('mouseleave', () => setStHighlight([]));
+  $('#stPtxCode').addEventListener('mouseover', e => {
+    const lnEl = e.target.closest('.st-line[data-line]');
+    if (!lnEl) return;
+    const ln = +lnEl.dataset.line;
+    setStHighlight([ln]);
+    const match = $(`#stSvg [data-lines="${ln}"]`) || $$(`#stSvg [data-lines]`).find(el => el.dataset.lines.split(',').includes(String(ln)));
+    if (match && match.dataset.tip) $('#stInspect').textContent = match.dataset.tip;
+  });
+  $('#stPtxCode').addEventListener('mouseleave', () => setStHighlight([]));
+
   /* ---------- Chapter 5: Custom TOML Rule Workbench ---------- */
   $('#wbArch').innerHTML = ARCHS.map(a =>
     `<option value="${a.id}" ${a.id === 'sm_90a' ? 'selected' : ''}>${a.id} (${a.name})</option>`
@@ -2981,6 +3630,8 @@ impl Rule for NoConsumerBankConflictRule {
   renderStudyCard();
   syncSimPresets();
   renderBankSim();
+  syncStPresets();
+  renderSmemTrack();
   loadWbPreset(0);
   renderCaseStudy();
 })();
