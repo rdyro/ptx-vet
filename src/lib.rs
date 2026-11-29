@@ -141,7 +141,7 @@ pub fn vet_ptx_with_rules(
 ) -> Result<VetReport, ParseError> {
   let module = parse_ptx_opts(src, true, opts.jobs)?;
   let arch = opts.arch_override.unwrap_or(module.arch);
-  let ctx = ArchContext { arch, dyn_smem_override: opts.dyn_smem_bytes };
+  let ctx = ArchContext { arch, ptx_version: module.version, dyn_smem_override: opts.dyn_smem_bytes };
 
   let active_rules: Vec<(&dyn Rule, Option<Severity>)> = rules
     .iter()

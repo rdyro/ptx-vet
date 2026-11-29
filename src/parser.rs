@@ -211,6 +211,7 @@ struct RawKernel<'a> {
   branch_targets: FastHashMap<(usize, &'a str), Vec<&'a str>>,
   reg_decls: RegDeclTable<'a>,
   entry_defined_regs: Vec<&'a str>,
+  local_param_names: Vec<&'a str>,
 }
 
 fn finalize_kernel<'a>(mut raw: RawKernel<'a>, want_liveness: bool) -> KernelIr<'a> {
@@ -287,6 +288,7 @@ fn finalize_kernel<'a>(mut raw: RawKernel<'a>, want_liveness: bool) -> KernelIr<
     reg_decls: raw.reg_decls,
     scoped_regs,
     entry_defined_regs: raw.entry_defined_regs,
+    local_param_names: raw.local_param_names,
     blocks,
     loops,
     rpo,
@@ -612,6 +614,7 @@ impl<'a, 't> Parser<'a, 't> {
     let mut regs = RegSummary::default();
     let mut reg_decls = RegDeclTable::default();
     let mut entry_defined_regs: Vec<&'a str> = Vec::new();
+    let mut local_param_names: Vec<&'a str> = Vec::new();
 
     if matches!(self.peek().map(|t| t.kind), Some(TokenKind::LParen)) {
       if !is_entry {
@@ -759,10 +762,18 @@ impl<'a, 't> Parser<'a, 't> {
         TokenKind::Ident(".file") => {
           self.skip_file_directive(tok.line);
         }
+        TokenKind::Ident(s) if directive_head(s) == Some("param") => {
+          saw_extern = false;
+          for (pname, _, _) in self.parse_mem_decl() {
+            if pname != "<anon>" {
+              local_param_names.push(pname);
+            }
+          }
+        }
         TokenKind::Ident(s)
           if matches!(
             directive_head(s),
-            Some("pragma" | "param" | "const" | "global" | "callprototype" | "calltargets" | "branchtargets")
+            Some("pragma" | "const" | "global" | "callprototype" | "calltargets" | "branchtargets")
           ) =>
         {
           saw_extern = false;
@@ -819,6 +830,7 @@ impl<'a, 't> Parser<'a, 't> {
       branch_targets,
       reg_decls,
       entry_defined_regs,
+      local_param_names,
     }))
   }
 

@@ -31,11 +31,11 @@ fn print_usage() {
        --only <r1,r2,...>        Run only specified rule IDs (comma-separated, repeatable)\n  \
        --ptxas                   Also run `ptxas -v` ground-truth pass (physical regs, real spills, SMEM, occupancy %)\n  \
        --dyn-smem <bytes>        Dynamic `.extern .shared` SMEM budget in bytes (overrides `// @dyn_smem` for occupancy & opt-in limit checks)\n  \
-       --reg-report              Print per-line live-register heatmap, peak hotspots, spill culprits, and occupancy cliff hints\n  \
+       --reg-report              Print per-line live-register heatmap, peak hotspots, spill culprits, and occupancy cliff hints (composable with --ptxas / --deny-warnings / other --*-report flags)\n  \
        --alloc-regs              Graph-color named/scoped virtual registers into minimal compact PTX register pools\n  \
-       --tc-report               Print symbolic Tensor Core ldmatrix/mma.sync/stmatrix fragment mapping report\n  \
-       --stage-report            Print static SMEM cp.async/barrier stage-liveness timeline and ring race checks\n  \
-       --warp-report             Print 32-lane SMEM bank-conflict and alignment simulation summary and exit\n  \
+       --tc-report               Print symbolic Tensor Core ldmatrix/mma.sync/stmatrix fragment mapping report (composable with --ptxas / --deny-warnings / other --*-report flags)\n  \
+       --stage-report            Print static SMEM cp.async/barrier stage-liveness timeline and ring race checks (composable with --ptxas / --deny-warnings / other --*-report flags)\n  \
+       --warp-report             Print 32-lane SMEM bank-conflict and alignment simulation summary (composable with --ptxas / --deny-warnings / other --*-report flags)\n  \
        --diff-layout <file.ptx>  Compare 32-lane MMA input & SMEM store layouts of <orig.ptx> against <file.ptx>\n  \
        --warp <id>               Warp ID to simulate for --warp-report, --tc-report, and --diff-layout (default: 0)\n  \
        -j, --jobs <N>            Worker threads when vetting multiple files (default: CPU count)\n  \
@@ -49,15 +49,28 @@ fn print_usage() {
 }
 
 #[derive(PartialEq, Eq)]
-enum Mode {
-  Vet,
+enum ExclusiveMode {
   ListRules,
-  RegReport,
   AllocRegs,
-  TcReport,
-  StageReport,
-  WarpReport,
   DiffLayout(String),
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct ReportFlags {
+  reg: bool,
+  tc: bool,
+  stage: bool,
+  warp: bool,
+}
+
+impl ReportFlags {
+  fn any(self) -> bool {
+    self.reg || self.tc || self.stage || self.warp
+  }
+
+  fn count(self) -> usize {
+    usize::from(self.reg) + usize::from(self.tc) + usize::from(self.stage) + usize::from(self.warp)
+  }
 }
 
 enum CliRuleOp {
@@ -67,7 +80,9 @@ enum CliRuleOp {
 }
 
 struct Cli {
-  mode: Mode,
+  exclusive: Option<ExclusiveMode>,
+  reports: ReportFlags,
+  run_vet: bool,
   opts: VetOptions,
   input_paths: Vec<String>,
   json_out: bool,
@@ -75,28 +90,6 @@ struct Cli {
   warp_id: u32,
   jobs: usize,
   no_color: bool,
-}
-
-trait KernelReport: Send {
-  fn to_json(&self) -> String;
-  fn format_pretty(&self) -> String;
-}
-
-impl KernelReport for RegPressureReport {
-  fn to_json(&self) -> String { RegPressureReport::to_json(self) }
-  fn format_pretty(&self) -> String { RegPressureReport::format_pretty(self) }
-}
-impl KernelReport for TcLayoutReport {
-  fn to_json(&self) -> String { TcLayoutReport::to_json(self) }
-  fn format_pretty(&self) -> String { TcLayoutReport::format_pretty(self) }
-}
-impl KernelReport for StageTimelineReport {
-  fn to_json(&self) -> String { StageTimelineReport::to_json(self) }
-  fn format_pretty(&self) -> String { StageTimelineReport::format_pretty(self) }
-}
-impl KernelReport for WarpAnalysis {
-  fn to_json(&self) -> String { WarpAnalysis::to_json(self) }
-  fn format_pretty(&self) -> String { WarpAnalysis::format_pretty(self) }
 }
 
 fn json_array<T>(items: &[T], fmt: impl Fn(&T) -> String) -> String {
@@ -169,7 +162,8 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
   let mut input_paths: Vec<String> = Vec::new();
   let mut json_out = false;
   let mut deny_warnings = false;
-  let mut mode: Option<Mode> = None;
+  let mut exclusive: Option<ExclusiveMode> = None;
+  let mut reports = ReportFlags::default();
   let mut warp_id: u32 = 0;
   let mut jobs: usize = resolve_jobs(0);
   let mut no_color = !io::stdout().is_terminal() || env::var_os("NO_COLOR").is_some();
@@ -178,11 +172,12 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
   let mut cli_rule_ops: Vec<CliRuleOp> = Vec::new();
   let mut saw_cli_only = false;
   let mut saw_cli_enable = false;
+  let mut saw_rules_file = false;
   let mut end_of_opts = false;
 
-  let set_mode = |slot: &mut Option<Mode>, next: Mode| -> Result<(), ExitCode> {
+  let set_exclusive = |slot: &mut Option<ExclusiveMode>, next: ExclusiveMode| -> Result<(), ExitCode> {
     if slot.is_some() {
-      eprintln!("error: --list-rules, --diff-layout, --warp-report, --reg-report, --alloc-regs, --tc-report, and --stage-report are mutually exclusive");
+      eprintln!("error: --list-rules, --diff-layout, and --alloc-regs are mutually exclusive");
       return Err(ExitCode::from(2));
     }
     *slot = Some(next);
@@ -208,7 +203,7 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
       }
       "--list-rules" => {
         reject_val(flag, inline_val)?;
-        set_mode(&mut mode, Mode::ListRules)?;
+        set_exclusive(&mut exclusive, ExclusiveMode::ListRules)?;
       }
       "--json" => {
         reject_val(flag, inline_val)?;
@@ -239,27 +234,27 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
       }
       "--reg-report" => {
         reject_val(flag, inline_val)?;
-        set_mode(&mut mode, Mode::RegReport)?;
+        reports.reg = true;
       }
       "--alloc-regs" => {
         reject_val(flag, inline_val)?;
-        set_mode(&mut mode, Mode::AllocRegs)?;
+        set_exclusive(&mut exclusive, ExclusiveMode::AllocRegs)?;
       }
       "--tc-report" => {
         reject_val(flag, inline_val)?;
-        set_mode(&mut mode, Mode::TcReport)?;
+        reports.tc = true;
       }
       "--stage-report" => {
         reject_val(flag, inline_val)?;
-        set_mode(&mut mode, Mode::StageReport)?;
+        reports.stage = true;
       }
       "--warp-report" => {
         reject_val(flag, inline_val)?;
-        set_mode(&mut mode, Mode::WarpReport)?;
+        reports.warp = true;
       }
       "--diff-layout" => {
         let path = take_value(args, &mut i, inline_val, "--diff-layout")?;
-        set_mode(&mut mode, Mode::DiffLayout(path.to_string()))?;
+        set_exclusive(&mut exclusive, ExclusiveMode::DiffLayout(path.to_string()))?;
       }
       "--warp" => {
         let val = take_value(args, &mut i, inline_val, "--warp")?;
@@ -300,6 +295,7 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
           ExitCode::from(2)
         })?;
         opts.apply_rule_file(loaded);
+        saw_rules_file = true;
       }
       "--allow" => {
         let val = take_value(args, &mut i, inline_val, "--allow")?;
@@ -358,45 +354,158 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
     return Err(ExitCode::from(2));
   }
 
-  let mode = mode.unwrap_or(Mode::Vet);
-  if mode != Mode::Vet && (opts.run_ptxas || deny_warnings) {
-    eprintln!("error: --ptxas and --deny-warnings are only valid in default vetting mode");
+  if exclusive.is_some() && reports.any() {
+    eprintln!("error: --list-rules, --diff-layout, and --alloc-regs cannot be combined with report flags");
     return Err(ExitCode::from(2));
   }
-  if opts.dyn_smem_bytes.is_some() && !matches!(mode, Mode::Vet | Mode::RegReport) {
-    eprintln!("error: --dyn-smem is only valid in default vetting mode or with --reg-report");
+  if exclusive.is_some() && (opts.run_ptxas || deny_warnings) {
+    eprintln!("error: --ptxas and --deny-warnings cannot be combined with --list-rules, --alloc-regs, or --diff-layout");
+    return Err(ExitCode::from(2));
+  }
+  let saw_vet_flag = opts.run_ptxas
+    || deny_warnings
+    || cli_profile.is_some()
+    || saw_cli_only
+    || saw_cli_enable
+    || saw_rules_file
+    || !opts.allow_rules.is_empty();
+  let run_vet = exclusive.is_none() && (!reports.any() || saw_vet_flag);
+  if opts.dyn_smem_bytes.is_some() && !run_vet && !reports.reg {
+    eprintln!("error: --dyn-smem is only valid in vetting mode or with --reg-report");
     return Err(ExitCode::from(2));
   }
 
-  Ok(Some(Cli { mode, opts, input_paths, json_out, deny_warnings, warp_id, jobs, no_color }))
+  Ok(Some(Cli { exclusive, reports, run_vet, opts, input_paths, json_out, deny_warnings, warp_id, jobs, no_color }))
 }
 
-fn run_kernel_report<R, F>(cli: &Cli, analyze: F) -> ExitCode
-where
-  R: KernelReport,
-  F: Fn(&KernelIr<'_>, Arch) -> R + Sync,
-{
-  let analyze_src = |src: &str, prefix: &str, file_jobs: usize| -> Result<(Vec<R>, usize), String> {
-    let module = parse_ptx_no_liveness_jobs(src, file_jobs).map_err(|e| format!("{prefix}{e}"))?;
-    if module.kernels.is_empty() && module.version.is_none() {
-      return Err(format!("{prefix}input contains no PTX directives or kernels"));
-    }
-    let arch = cli.opts.arch_override.unwrap_or(module.arch);
-    let selected: Vec<&KernelIr<'_>> = module
-      .kernels
-      .iter()
-      .filter(|k| k.is_entry || cli.opts.check_device_funcs)
-      .collect();
-    let total_insts: usize = selected.iter().map(|k| k.instructions.len()).sum();
-    let reps: Vec<R> = if file_jobs >= 2 && selected.len() >= 2 && total_insts >= 2_000 {
-      parallel_map(&selected, file_jobs, |&k| analyze(k, arch))
-    } else {
-      selected.into_iter().map(|k| analyze(k, arch)).collect()
-    };
-    let skipped = module.kernels.len().saturating_sub(reps.len());
-    Ok((reps, skipped))
-  };
+struct ReportBundle {
+  reg: Option<Vec<RegPressureReport>>,
+  tc: Option<Vec<TcLayoutReport>>,
+  stage: Option<Vec<StageTimelineReport>>,
+  warp: Option<Vec<WarpAnalysis>>,
+  skipped_funcs: usize,
+}
 
+impl ReportBundle {
+  fn format_pretty(&self, emit_skipped_note: bool) -> String {
+    let mut out = String::new();
+    let mut total_reports = 0usize;
+    if let Some(reps) = &self.reg {
+      total_reports += reps.len();
+      for r in reps {
+        out.push_str(&r.format_pretty());
+      }
+    }
+    if let Some(reps) = &self.tc {
+      total_reports += reps.len();
+      for r in reps {
+        out.push_str(&r.format_pretty());
+      }
+    }
+    if let Some(reps) = &self.stage {
+      total_reports += reps.len();
+      for r in reps {
+        out.push_str(&r.format_pretty());
+      }
+    }
+    if let Some(reps) = &self.warp {
+      total_reports += reps.len();
+      for r in reps {
+        out.push_str(&r.format_pretty());
+      }
+    }
+    if emit_skipped_note && total_reports == 0 && self.skipped_funcs > 0 {
+      out.push_str(&format!(
+        "note: 0 .entry kernels analyzed ({} .func body/bodies skipped; pass --check-funcs to inspect)\n",
+        self.skipped_funcs
+      ));
+    }
+    out
+  }
+
+  fn single_json(&self) -> String {
+    if let Some(reps) = &self.reg {
+      json_array(reps, RegPressureReport::to_json)
+    } else if let Some(reps) = &self.tc {
+      json_array(reps, TcLayoutReport::to_json)
+    } else if let Some(reps) = &self.stage {
+      json_array(reps, StageTimelineReport::to_json)
+    } else if let Some(reps) = &self.warp {
+      json_array(reps, WarpAnalysis::to_json)
+    } else {
+      unreachable!()
+    }
+  }
+
+  fn write_json_fields(&self, out: &mut String, mut need_comma: bool) {
+    let mut push_field = |key: &str, json_val: String| {
+      if need_comma {
+        out.push(',');
+      }
+      out.push('"');
+      out.push_str(key);
+      out.push_str("\":");
+      out.push_str(&json_val);
+      need_comma = true;
+    };
+    if let Some(reps) = &self.reg {
+      push_field("reg_report", json_array(reps, RegPressureReport::to_json));
+    }
+    if let Some(reps) = &self.tc {
+      push_field("tc_report", json_array(reps, TcLayoutReport::to_json));
+    }
+    if let Some(reps) = &self.stage {
+      push_field("stage_report", json_array(reps, StageTimelineReport::to_json));
+    }
+    if let Some(reps) = &self.warp {
+      push_field("warp_report", json_array(reps, WarpAnalysis::to_json));
+    }
+  }
+}
+
+fn map_kernels<R: Send, F: Fn(&KernelIr<'_>) -> R + Sync>(
+  selected: &[&KernelIr<'_>],
+  file_jobs: usize,
+  total_insts: usize,
+  f: F,
+) -> Vec<R> {
+  if file_jobs >= 2 && selected.len() >= 2 && total_insts >= 2_000 {
+    parallel_map(selected, file_jobs, |&k| f(k))
+  } else {
+    selected.iter().map(|&k| f(k)).collect()
+  }
+}
+
+fn analyze_report_bundle(src: &str, cli: &Cli, prefix: &str, file_jobs: usize) -> Result<ReportBundle, String> {
+  let module = parse_ptx_no_liveness_jobs(src, file_jobs).map_err(|e| format!("{prefix}{e}"))?;
+  if module.kernels.is_empty() && module.version.is_none() {
+    return Err(format!("{prefix}input contains no PTX directives or kernels"));
+  }
+  let arch = cli.opts.arch_override.unwrap_or(module.arch);
+  let selected: Vec<&KernelIr<'_>> = module
+    .kernels
+    .iter()
+    .filter(|k| k.is_entry || cli.opts.check_device_funcs)
+    .collect();
+  let total_insts: usize = selected.iter().map(|k| k.instructions.len()).sum();
+  let skipped_funcs = module.kernels.len().saturating_sub(selected.len());
+  let reg = cli.reports.reg.then(|| {
+    map_kernels(&selected, file_jobs, total_insts, |k| {
+      analyze_reg_pressure_with_dyn_smem(k, arch, cli.opts.dyn_smem_bytes)
+    })
+  });
+  let tc = cli.reports.tc.then(|| {
+    map_kernels(&selected, file_jobs, total_insts, |k| analyze_tc_fragments(k, cli.warp_id))
+  });
+  let stage = cli.reports.stage.then(|| map_kernels(&selected, file_jobs, total_insts, analyze_stage_timeline));
+  let warp = cli.reports.warp.then(|| {
+    map_kernels(&selected, file_jobs, total_insts, |k| analyze_warp_smem(k, cli.warp_id))
+  });
+  Ok(ReportBundle { reg, tc, stage, warp, skipped_funcs })
+}
+
+fn run_reports(cli: &Cli) -> ExitCode {
+  let single_report = cli.reports.count() == 1;
   if cli.input_paths.len() <= 1 {
     let src = match read_single_input(cli.input_paths.first().map(String::as_str)) {
       Ok(s) => s,
@@ -405,22 +514,24 @@ where
         return ExitCode::from(2);
       }
     };
-    let (reports, skipped) = match analyze_src(&src, "error: ", cli.jobs) {
-      Ok(v) => v,
+    let bundle = match analyze_report_bundle(&src, cli, "error: ", cli.jobs) {
+      Ok(b) => b,
       Err(msg) => {
         eprintln!("{msg}");
         return ExitCode::from(2);
       }
     };
     if cli.json_out {
-      println!("{}", json_array(&reports, KernelReport::to_json));
+      if single_report {
+        println!("{}", bundle.single_json());
+      } else {
+        let mut out = String::from("{");
+        bundle.write_json_fields(&mut out, false);
+        out.push('}');
+        println!("{out}");
+      }
     } else {
-      for r in &reports {
-        print!("{}", r.format_pretty());
-      }
-      if reports.is_empty() && skipped > 0 {
-        println!("note: 0 .entry kernels analyzed ({skipped} .func body/bodies skipped; pass --check-funcs to inspect)");
-      }
+      print!("{}", bundle.format_pretty(true));
     }
     return ExitCode::SUCCESS;
   }
@@ -428,8 +539,8 @@ where
   let per_file_jobs = (cli.jobs / cli.input_paths.len().max(1)).max(1);
   let results = parallel_map(&cli.input_paths, cli.jobs, |path| -> Result<_, String> {
     let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-    let (reps, skipped) = analyze_src(&src, &format!("error in '{path}': "), per_file_jobs)?;
-    Ok((path.clone(), reps, skipped))
+    let bundle = analyze_report_bundle(&src, cli, &format!("error in '{path}': "), per_file_jobs)?;
+    Ok((path.clone(), bundle))
   });
   let mut all_ok = Vec::with_capacity(results.len());
   let mut had_error = false;
@@ -446,23 +557,27 @@ where
     return ExitCode::from(2);
   }
   if cli.json_out {
-    println!(
-      "{}",
-      json_array(&all_ok, |(path, reps, _)| format!(
-        "{{\"file\":{},\"kernels\":{}}}",
-        json_escape(path),
-        json_array(reps, KernelReport::to_json)
-      ))
-    );
+    let mut out = String::from("[");
+    for (idx, (path, bundle)) in all_ok.iter().enumerate() {
+      if idx > 0 {
+        out.push(',');
+      }
+      out.push_str("{\"file\":");
+      ptx_vet::report::json_escape_into(&mut out, path);
+      if single_report {
+        out.push_str(",\"kernels\":");
+        out.push_str(&bundle.single_json());
+      } else {
+        bundle.write_json_fields(&mut out, true);
+      }
+      out.push('}');
+    }
+    out.push(']');
+    println!("{out}");
   } else {
-    for (path, reps, skipped) in &all_ok {
+    for (path, bundle) in &all_ok {
       println!("=== {path} ===");
-      for r in reps {
-        print!("{}", r.format_pretty());
-      }
-      if reps.is_empty() && *skipped > 0 {
-        println!("note: 0 .entry kernels analyzed ({skipped} .func body/bodies skipped; pass --check-funcs to inspect)");
-      }
+      print!("{}", bundle.format_pretty(true));
     }
   }
   ExitCode::SUCCESS
@@ -494,19 +609,59 @@ fn run_vet(cli: &Cli) -> ExitCode {
       eprintln!("error: input contains no PTX directives or kernels");
       return ExitCode::from(2);
     }
+    let bundle = if cli.reports.any() {
+      match analyze_report_bundle(&src, cli, "error: ", cli.jobs) {
+        Ok(b) => Some(b),
+        Err(msg) => {
+          eprintln!("{msg}");
+          return ExitCode::from(2);
+        }
+      }
+    } else {
+      None
+    };
     if cli.json_out {
-      println!("{}", report.to_json(cli.deny_warnings));
+      if let Some(bundle) = bundle {
+        let mut out = String::from("{\"vet\":");
+        report.write_json(&mut out, cli.deny_warnings);
+        bundle.write_json_fields(&mut out, true);
+        out.push('}');
+        println!("{out}");
+      } else {
+        println!("{}", report.to_json(cli.deny_warnings));
+      }
     } else {
       print!("{}", report.format_pretty(!cli.no_color, cli.deny_warnings));
+      if let Some(bundle) = bundle {
+        let extra = bundle.format_pretty(false);
+        if !extra.is_empty() {
+          println!();
+          print!("{extra}");
+        }
+      }
     }
     return if report.is_rejected(cli.deny_warnings) { ExitCode::from(1) } else { ExitCode::SUCCESS };
   }
 
+  type FileVetResult = Result<(String, VetReport, Option<ReportBundle>), String>;
   let mut file_opts = cli.opts.clone();
   file_opts.jobs = (cli.jobs / cli.input_paths.len().max(1)).max(1);
+  let vet_one = |path: &str| -> FileVetResult {
+    let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
+    let report = vet_ptx_with_rules(&src, &file_opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
+    if report.kernels.is_empty() && report.ptx_version.is_none() {
+      return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
+    }
+    let bundle = if cli.reports.any() {
+      Some(analyze_report_bundle(&src, cli, &format!("error in '{path}': "), file_opts.jobs)?)
+    } else {
+      None
+    };
+    Ok((path.to_string(), report, bundle))
+  };
   // Schedule largest files first when running multi-threaded to avoid tail-straggler imbalance,
   // then restore the original CLI path ordering for deterministic output.
-  let results: Vec<Result<(String, VetReport), String>> = if cli.jobs > 1 {
+  let results: Vec<FileVetResult> = if cli.jobs > 1 {
     let mut order: Vec<(usize, u64)> = cli
       .input_paths
       .iter()
@@ -514,36 +669,20 @@ fn run_vet(cli: &Cli) -> ExitCode {
       .map(|(idx, p)| (idx, fs::metadata(p).map_or(0, |m| m.len())))
       .collect();
     order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let sorted_res = parallel_map(&order, cli.jobs, |&(idx, _)| {
-      let path = &cli.input_paths[idx];
-      let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-      let report = vet_ptx_with_rules(&src, &file_opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
-      if report.kernels.is_empty() && report.ptx_version.is_none() {
-        return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
-      }
-      Ok((idx, path.clone(), report))
-    });
-    let mut ordered: Vec<Option<Result<(String, VetReport), String>>> =
-      (0..cli.input_paths.len()).map(|_| None).collect();
+    let sorted_res = parallel_map(&order, cli.jobs, |&(idx, _)| vet_one(&cli.input_paths[idx]).map(|r| (idx, r)));
+    let mut ordered: Vec<Option<FileVetResult>> = (0..cli.input_paths.len()).map(|_| None).collect();
     for (&(idx, _), res) in order.iter().zip(sorted_res) {
-      ordered[idx] = Some(res.map(|(_, path, rep)| (path, rep)));
+      ordered[idx] = Some(res.map(|(_, r)| r));
     }
     ordered.into_iter().map(Option::unwrap).collect()
   } else {
-    parallel_map(&cli.input_paths, 1, |path| {
-      let src = fs::read_to_string(path).map_err(|e| format!("error reading '{path}': {e}"))?;
-      let report = vet_ptx_with_rules(&src, &file_opts, &rules).map_err(|e| format!("error in '{path}': {e}"))?;
-      if report.kernels.is_empty() && report.ptx_version.is_none() {
-        return Err(format!("error in '{path}': input contains no PTX directives or kernels"));
-      }
-      Ok((path.clone(), report))
-    })
+    parallel_map(&cli.input_paths, 1, |path| vet_one(path))
   };
   let mut reports = Vec::with_capacity(results.len());
   let mut had_error = false;
   for res in results {
     match res {
-      Ok(pair) => reports.push(pair),
+      Ok(item) => reports.push(item),
       Err(msg) => {
         eprintln!("{msg}");
         had_error = true;
@@ -555,7 +694,7 @@ fn run_vet(cli: &Cli) -> ExitCode {
   }
 
   let (mut passed_files, mut rejected_files, mut total_rejects, mut total_warns) = (0, 0, 0, 0);
-  for (_, r) in &reports {
+  for (_, r, _) in &reports {
     total_rejects += r.reject_count();
     total_warns += r.warn_count();
     if r.is_rejected(cli.deny_warnings) {
@@ -568,25 +707,38 @@ fn run_vet(cli: &Cli) -> ExitCode {
   if cli.json_out {
     let mut out = String::with_capacity(reports.len() * 1024);
     out.push('[');
-    for (idx, (path, r)) in reports.iter().enumerate() {
+    for (idx, (path, r, bundle)) in reports.iter().enumerate() {
       if idx > 0 {
         out.push(',');
       }
       out.push_str("{\"file\":");
       ptx_vet::report::json_escape_into(&mut out, path);
-      out.push_str(",\"report\":");
-      r.write_json(&mut out, cli.deny_warnings);
+      if let Some(bundle) = bundle {
+        out.push_str(",\"vet\":");
+        r.write_json(&mut out, cli.deny_warnings);
+        bundle.write_json_fields(&mut out, true);
+      } else {
+        out.push_str(",\"report\":");
+        r.write_json(&mut out, cli.deny_warnings);
+      }
       out.push('}');
     }
     out.push(']');
     println!("{out}");
   } else {
-    for (idx, (path, r)) in reports.iter().enumerate() {
+    for (idx, (path, r, bundle)) in reports.iter().enumerate() {
       if idx > 0 {
         println!();
       }
       println!("=== {path} ===");
       print!("{}", r.format_pretty(!cli.no_color, cli.deny_warnings));
+      if let Some(bundle) = bundle {
+        let extra = bundle.format_pretty(false);
+        if !extra.is_empty() {
+          println!();
+          print!("{extra}");
+        }
+      }
     }
     println!(
       "\nSummary: {} file(s), {} passed, {} rejected ({} rejection(s), {} warning(s))",
@@ -628,7 +780,7 @@ fn main() -> ExitCode {
     return ExitCode::from(2);
   }
 
-  if cli.mode == Mode::ListRules {
+  if cli.exclusive == Some(ExclusiveMode::ListRules) {
     if cli.json_out {
       println!(
         "{}",
@@ -663,16 +815,11 @@ fn main() -> ExitCode {
     return ExitCode::from(2);
   }
 
-  match &cli.mode {
-    Mode::Vet => run_vet(&cli),
-    Mode::ListRules => unreachable!(),
-    Mode::RegReport => run_kernel_report(&cli, |k, arch| {
-      analyze_reg_pressure_with_dyn_smem(k, arch, cli.opts.dyn_smem_bytes)
-    }),
-    Mode::TcReport => run_kernel_report(&cli, |k, _| analyze_tc_fragments(k, cli.warp_id)),
-    Mode::StageReport => run_kernel_report(&cli, |k, _| analyze_stage_timeline(k)),
-    Mode::WarpReport => run_kernel_report(&cli, |k, _| analyze_warp_smem(k, cli.warp_id)),
-    Mode::AllocRegs => {
+  match &cli.exclusive {
+    None if cli.run_vet => run_vet(&cli),
+    None => run_reports(&cli),
+    Some(ExclusiveMode::ListRules) => unreachable!(),
+    Some(ExclusiveMode::AllocRegs) => {
       if cli.input_paths.len() > 1 {
         eprintln!("error: --alloc-regs expects a single input file or stdin '-'");
         return ExitCode::from(2);
@@ -702,7 +849,7 @@ fn main() -> ExitCode {
       }
       ExitCode::SUCCESS
     }
-    Mode::DiffLayout(edited_path) => {
+    Some(ExclusiveMode::DiffLayout(edited_path)) => {
       if cli.input_paths.len() > 1 {
         eprintln!("error: --diff-layout expects a single original input path");
         return ExitCode::from(2);

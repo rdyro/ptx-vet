@@ -1088,6 +1088,84 @@ where
   kernel.blocks.iter().any(|b| is_exit_block(kernel, b) && pending_out[b.id] != 0)
 }
 
+fn check_legacy_mma(
+  rule_id: &str,
+  expected: &str,
+  is_blackwell_plus: bool,
+  kernel: &KernelIr<'_>,
+  ctx: &ArchContext,
+) -> Vec<Finding> {
+  if !kernel.caps.has_mma || kernel.caps.has_wgmma || kernel.caps.has_tcgen05 {
+    return Vec::new();
+  }
+  // Exclude MMA types unsupported by wgmma/tcgen05 (f64, s4, u4, and b1 on Blackwell DC/Rubin).
+  let mmas: Vec<&Instruction<'_>> = kernel
+    .instructions
+    .iter()
+    .filter(|i| {
+      if i.opcode != "mma" {
+        return false;
+      }
+      let exempt = i.has_exact_mod("f64")
+        || i.has_exact_mod("s4")
+        || i.has_exact_mod("u4")
+        || (is_blackwell_plus && i.has_exact_mod("b1"));
+      !exempt
+    })
+    .collect();
+  if let Some(first) = mmas.first() {
+    return vec![Finding {
+      rule_id: rule_id.into(),
+      severity: Severity::Warn,
+      kernel: kernel.name.to_string(),
+      line: first.line,
+      loop_depth: first.loop_depth,
+      instruction: first.format_short(),
+      count: mmas.len(),
+      why_slow: format!(
+        "Kernel targeting {} ({}) uses Ampere-era synchronous warp mma.sync instead of async {}, leaving significant Tensor Core throughput and register bandwidth on the table.",
+        ctx.arch.label(),
+        ctx.arch.gen().as_str(),
+        expected
+      ),
+      mgpu_fix: format!("Switch the contraction to {} with swizzled SMEM/TMEM operands.", expected),
+    }];
+  }
+  Vec::new()
+}
+
+pub struct LegacyMmaOnBlackwellDcRule;
+
+impl Rule for LegacyMmaOnBlackwellDcRule {
+  fn id(&self) -> &str {
+    "legacy-mma-on-blackwell-dc"
+  }
+  fn summary(&self) -> &str {
+    "Flags warp-level mma.sync on Blackwell DC/Rubin (sm_100a+) where tcgen05/tcgen06 is faster"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Warn
+  }
+  fn tier(&self) -> RuleTier {
+    RuleTier::Ml
+  }
+  fn min_sm(&self) -> u32 {
+    100
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
+    if !ctx.arch.has_tcgen05() {
+      return Vec::new();
+    }
+    let expected = if ctx.arch.gen() == GpuGen::Rubin {
+      "tcgen05/tcgen06.mma (plgpu.tcgen05_mma)"
+    } else {
+      "tcgen05.mma (plgpu.tcgen05_mma)"
+    };
+    check_legacy_mma(self.id(), expected, true, kernel, ctx)
+  }
+}
+
 pub struct LegacyMmaOnHopperPlusRule;
 
 impl Rule for LegacyMmaOnHopperPlusRule {
@@ -1095,7 +1173,7 @@ impl Rule for LegacyMmaOnHopperPlusRule {
     "legacy-mma-on-hopper-plus"
   }
   fn summary(&self) -> &str {
-    "Opt-in (strict): flags warp-level mma.sync on Hopper/Blackwell-DC/Rubin where wgmma/tcgen05 is faster"
+    "Opt-in (strict): flags warp-level mma.sync on Hopper (sm_90a) where wgmma is faster"
   }
   fn default_severity(&self) -> Severity {
     Severity::Warn
@@ -1108,48 +1186,9 @@ impl Rule for LegacyMmaOnHopperPlusRule {
   }
 
   fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
-    let expected = match ctx.arch.gen() {
-      GpuGen::Hopper if ctx.arch.has_wgmma() => "wgmma.mma_async (plgpu.wgmma)",
-      GpuGen::BlackwellDc | GpuGen::Rubin if ctx.arch.has_tcgen05() => "tcgen05.mma (plgpu.tcgen05_mma)",
-      _ => return Vec::new(),
-    };
-    if !kernel.caps.has_mma || kernel.caps.has_wgmma || kernel.caps.has_tcgen05 {
+    if !ctx.arch.has_wgmma() {
       return Vec::new();
     }
-    // Exclude MMA types unsupported by wgmma/tcgen05 (f64, s4, u4, and b1 on Blackwell DC/Rubin).
-    let is_blackwell_plus = matches!(ctx.arch.gen(), GpuGen::BlackwellDc | GpuGen::Rubin);
-    let mmas: Vec<&Instruction<'_>> = kernel
-      .instructions
-      .iter()
-      .filter(|i| {
-        if i.opcode != "mma" {
-          return false;
-        }
-        let exempt = i.has_exact_mod("f64")
-          || i.has_exact_mod("s4")
-          || i.has_exact_mod("u4")
-          || (is_blackwell_plus && i.has_exact_mod("b1"));
-        !exempt
-      })
-      .collect();
-    if let Some(first) = mmas.first() {
-      return vec![Finding {
-        rule_id: self.id().into(),
-        severity: Severity::Warn,
-        kernel: kernel.name.to_string(),
-        line: first.line,
-        loop_depth: first.loop_depth,
-        instruction: first.format_short(),
-        count: mmas.len(),
-        why_slow: format!(
-          "Kernel targeting {} ({}) uses Ampere-era synchronous warp mma.sync instead of async {}, leaving significant Tensor Core throughput and register bandwidth on the table.",
-          ctx.arch.label(),
-          ctx.arch.gen().as_str(),
-          expected
-        ),
-        mgpu_fix: format!("Switch the contraction to {} with swizzled SMEM/TMEM operands.", expected),
-      }];
-    }
-    Vec::new()
+    check_legacy_mma(self.id(), "wgmma.mma_async (plgpu.wgmma)", false, kernel, ctx)
   }
 }

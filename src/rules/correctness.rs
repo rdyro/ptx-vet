@@ -3748,3 +3748,631 @@ impl Rule for LoopPtrRegClobberRule {
     Vec::new()
   }
 }
+
+/// Checks Blackwell 256-bit global vector loads/stores (`.v8.b32`/`.v4.b64`/`.v2.b128`):
+/// rejects `< sm_100` targets, PTX `< 8.8`, and provably `< 32`-byte aligned addresses/offsets/strides.
+pub struct Gmem256LegalityRule;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AlignTag {
+  /// Congruence-only (`x ≡ rem (mod mod_p)`), no CTA-uniformity or stride guarantee.
+  Plain,
+  /// Provably CTA-uniform (independent of thread/lane).
+  Uniform,
+  /// Provably varies across threads/lanes with step `s < 32` (`s` in `{1,2,4,8,16}`).
+  LaneStep(u8),
+  /// Provably steps across iterations of loop `hdr` with step `s < 32` (`s` in `{1,2,4,8,16}`).
+  LoopStep(u8, u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AlignVal {
+  Bottom,
+  /// `x ≡ rem (mod mod_p)` (`mod_p` in `{1,2,4,8,16,32}`, `rem < mod_p`), plus optional tag and
+  /// `has_ptr` (true iff alignment relies on the speculative 32B assumption on a `.param .u64`/`.b64`).
+  Val { mod_p: u8, rem: u8, tag: AlignTag, has_ptr: bool },
+}
+
+impl AlignVal {
+  const TOP: Self = Self::Val { mod_p: 1, rem: 0, tag: AlignTag::Plain, has_ptr: false };
+
+  #[inline]
+  const fn const_rem(rem: u8) -> Self {
+    Self::Val { mod_p: 32, rem: rem & 31, tag: AlignTag::Uniform, has_ptr: false }
+  }
+
+  #[inline]
+  const fn uniform_any() -> Self {
+    Self::Val { mod_p: 1, rem: 0, tag: AlignTag::Uniform, has_ptr: false }
+  }
+
+  #[inline]
+  const fn ptr_aligned() -> Self {
+    Self::Val { mod_p: 32, rem: 0, tag: AlignTag::Uniform, has_ptr: true }
+  }
+
+  #[inline]
+  const fn lane_unit() -> Self {
+    Self::Val { mod_p: 1, rem: 0, tag: AlignTag::LaneStep(1), has_ptr: false }
+  }
+
+  #[inline]
+  const fn strip_ptr(self) -> Self {
+    match self {
+      Self::Val { tag: AlignTag::Uniform, has_ptr: true, .. } => Self::uniform_any(),
+      Self::Val { has_ptr: true, .. } => Self::TOP,
+      v => v,
+    }
+  }
+
+  #[inline]
+  fn join_coset(s1: u8, r1: u8, s2: u8, r2: u8) -> (u8, u8) {
+    let s = 1u8 << ((s1 | s2 | r1.abs_diff(r2)).trailing_zeros().min(5));
+    (s, r1 & (s - 1))
+  }
+
+  fn join(self, other: Self, backedge_hdr: Option<u32>, reg_mod32_invariant: bool) -> Self {
+    use AlignTag::*;
+    match (self, other) {
+      (Self::Bottom, x) | (x, Self::Bottom) => x,
+      (
+        Self::Val { mod_p: p1, rem: r1, tag: t1, has_ptr: h1 },
+        Self::Val { mod_p: p2, rem: r2, tag: t2, has_ptr: h2 },
+      ) => {
+        let (mod_p, rem) = Self::join_coset(p1, r1, p2, r2);
+        let tag = if let Some(hdr) = backedge_hdr {
+          match (t1, t2) {
+            _ if p1 == 32 && p2 == 32 && r1 != r2 => LoopStep(mod_p, hdr),
+            (_, LoopStep(s, h)) if p1 == 32 && h == hdr => LoopStep(s.min(mod_p), hdr),
+            (LoopStep(s, h), _) if p2 == 32 && h == hdr => LoopStep(s.min(mod_p), hdr),
+            (LoopStep(s1, h1), LoopStep(s2, h2)) if h1 == h2 && (h1 == hdr || reg_mod32_invariant) => {
+              LoopStep(s1.min(s2), h1)
+            }
+            (LaneStep(s1), LaneStep(s2)) if reg_mod32_invariant => LaneStep(s1.min(s2)),
+            (Uniform, Uniform) if reg_mod32_invariant || (p1 == 32 && p2 == 32 && r1 == r2 && !h1 && !h2) => Uniform,
+            _ => Plain,
+          }
+        } else {
+          // Non-backedge merges (selp, predicated defs, forward CFG diamonds) may depend on lane/iter
+          // predicates, so only preserve sound congruence `(mod_p, rem)` with `Plain` tag.
+          Plain
+        };
+        Self::Val { mod_p, rem, tag, has_ptr: h1 || h2 }
+      }
+    }
+  }
+
+  fn neg(self) -> Self {
+    match self.strip_ptr() {
+      Self::Bottom => Self::Bottom,
+      Self::Val { mod_p, rem, tag, has_ptr } => {
+        Self::Val { mod_p, rem: (mod_p - rem) & (mod_p - 1), tag, has_ptr }
+      }
+    }
+  }
+
+  fn add(self, other: Self) -> Self {
+    use AlignTag::*;
+    let (
+      Self::Val { mod_p: p1, rem: r1, tag: t1, has_ptr: h1 },
+      Self::Val { mod_p: p2, rem: r2, tag: t2, has_ptr: h2 },
+    ) = (self, other)
+    else {
+      return Self::TOP;
+    };
+    if h1 && h2 {
+      return Self::Val {
+        mod_p: 1,
+        rem: 0,
+        tag: if t1 == Uniform && t2 == Uniform { Uniform } else { Plain },
+        has_ptr: false,
+      };
+    }
+    let mod_p = p1.min(p2);
+    let rem = (r1 + r2) & (mod_p - 1);
+    let tag = match (t1, t2) {
+      (Uniform, Uniform) => Uniform,
+      (LaneStep(s), Uniform) | (Uniform, LaneStep(s)) => LaneStep(s),
+      (LaneStep(s), Plain) if p2 == 32 && !h2 => LaneStep(s),
+      (Plain, LaneStep(s)) if p1 == 32 && !h1 => LaneStep(s),
+      (LoopStep(s, h), Uniform) if p2 == 32 => LoopStep(s, h),
+      (Uniform, LoopStep(s, h)) if p1 == 32 => LoopStep(s, h),
+      (LoopStep(s, h), Plain) if p2 == 32 && !h2 => LoopStep(s, h),
+      (Plain, LoopStep(s, h)) if p1 == 32 && !h1 => LoopStep(s, h),
+      _ => Plain,
+    };
+    Self::Val { mod_p, rem, tag, has_ptr: h1 || h2 }
+  }
+
+  fn sub(self, other: Self) -> Self {
+    self.add(other.neg())
+  }
+
+  fn mul(self, other: Self) -> Self {
+    use AlignTag::*;
+    let (
+      Self::Val { mod_p: p1, rem: r1, tag: t1, .. },
+      Self::Val { mod_p: p2, rem: r2, tag: t2, .. },
+    ) = (self.strip_ptr(), other.strip_ptr())
+    else {
+      return Self::TOP;
+    };
+    let g = (u16::from(p1) * u16::from(p2))
+      | (u16::from(p1) * u16::from(r2))
+      | (u16::from(p2) * u16::from(r1));
+    let mod_p = 1u8 << g.trailing_zeros().min(5);
+    let rem = ((u16::from(r1) * u16::from(r2)) as u8) & (mod_p - 1);
+    let tag = match (t1, t2) {
+      (Uniform, Uniform) => Uniform,
+      (LaneStep(s), _) if p2 == 32 => {
+        let prod = u16::from(s) * u16::from(r2);
+        if prod % 32 == 0 { Plain } else { LaneStep(1u8 << (prod as u8).trailing_zeros()) }
+      }
+      (_, LaneStep(s)) if p1 == 32 => {
+        let prod = u16::from(s) * u16::from(r1);
+        if prod % 32 == 0 { Plain } else { LaneStep(1u8 << (prod as u8).trailing_zeros()) }
+      }
+      (LoopStep(s, h), _) if p2 == 32 => {
+        let prod = u16::from(s) * u16::from(r2);
+        if prod % 32 == 0 { Plain } else { LoopStep(1u8 << (prod as u8).trailing_zeros(), h) }
+      }
+      (_, LoopStep(s, h)) if p1 == 32 => {
+        let prod = u16::from(s) * u16::from(r1);
+        if prod % 32 == 0 { Plain } else { LoopStep(1u8 << (prod as u8).trailing_zeros(), h) }
+      }
+      _ => Plain,
+    };
+    Self::Val { mod_p, rem, tag, has_ptr: false }
+  }
+
+  fn and_const(self, mask: i64) -> Self {
+    use AlignTag::*;
+    let m = (mask & 31) as u8;
+    if m == 0 {
+      return Self::const_rem(0);
+    }
+    let Self::Val { mod_p, rem, tag, .. } = self.strip_ptr() else {
+      return Self::TOP;
+    };
+    let (np, nr) = if (m & !(mod_p - 1)) == 0 {
+      (32, rem & m)
+    } else {
+      let np = mod_p.max(1u8 << m.trailing_zeros());
+      (np, (rem & m) & (np - 1))
+    };
+    let ntag = if tag == Uniform { Uniform } else { Plain };
+    Self::Val { mod_p: np, rem: nr, tag: ntag, has_ptr: false }
+  }
+}
+
+fn is_gmem_256_op(inst: &Instruction<'_>) -> bool {
+  matches!(inst.opcode, "ld" | "st") && inst.state_space == StateSpace::Global && inst.transfer_bits() >= 256
+}
+
+impl Rule for Gmem256LegalityRule {
+  fn id(&self) -> &str {
+    "gmem-256b-legality"
+  }
+  fn summary(&self) -> &str {
+    "Rejects 256-bit global ld/st (.v8/.v4.b64/.v2.b128) on < sm_100 or PTX < 8.8 and provably < 32B-aligned addresses"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, ctx: &ArchContext) -> Vec<Finding> {
+    let wide_ops: Vec<&Instruction<'_>> = kernel
+      .instructions
+      .iter()
+      .filter(|i| is_gmem_256_op(i))
+      .collect();
+    if wide_ops.is_empty() {
+      return Vec::new();
+    }
+
+    // 1. Arch & PTX version legality: 256-bit global loads/stores require sm_100+ and PTX 8.8+.
+    let bad_sm = ctx.arch.sm < 100;
+    let bad_ver = ctx.ptx_version.is_some_and(|v| v < (8, 8));
+    if bad_sm || bad_ver {
+      let first = wide_ops[0];
+      let reason = match (bad_sm, ctx.ptx_version.filter(|_| bad_ver)) {
+        (true, Some((maj, min))) => format!(
+          "target is {} (< sm_100) and PTX header is .version {}.{} (< 8.8)",
+          ctx.arch.label(),
+          maj,
+          min
+        ),
+        (true, None) => format!("target is {} (< sm_100)", ctx.arch.label()),
+        (false, Some((maj, min))) => format!("PTX header is .version {}.{} (< 8.8)", maj, min),
+        (false, None) => unreachable!(),
+      };
+      return vec![Finding::at_inst(
+        self.id(),
+        Severity::Reject,
+        kernel,
+        first,
+        wide_ops.len(),
+        format!(
+          "256-bit global vector memory op ({}) requires Blackwell (sm_100+) and PTX >= 8.8, but {reason}; ptxas rejects this instruction.",
+          first.raw_opcode
+        ),
+        "Target sm_100+/sm_120+ with `.version 8.8` (or newer) for 256-bit .v8/.v4.b64 global ops, or split into 128-bit .v4.b32 accesses on pre-Blackwell GPUs.",
+      )];
+    }
+
+    // 2. Static 32-byte alignment forward RPO dataflow over mod-32 cosets.
+    let sr = &kernel.scoped_regs;
+    let num_regs = sr.num_regs;
+    let nb = kernel.blocks.len();
+    let req_dims = kernel.directives.reqntid;
+    let bound_dims = kernel.directives.reqntid.or(kernel.directives.maxntid);
+
+    let eval_op = |op: &Operand<'_>, state: &[AlignVal], sc: usize| -> AlignVal {
+      if let Some(v) = op.as_i64() {
+        return AlignVal::const_rem(v.rem_euclid(32) as u8);
+      }
+      let Operand::Reg(r) = op else {
+        return AlignVal::TOP;
+      };
+      match *r {
+        "%laneid" => return AlignVal::lane_unit(),
+        "%tid.x" => {
+          return if bound_dims.is_some_and(|d| d[0] == 1) {
+            AlignVal::const_rem(0)
+          } else {
+            AlignVal::lane_unit()
+          };
+        }
+        "%tid.y" => {
+          return if bound_dims.is_some_and(|d| d[1] == 1) {
+            AlignVal::const_rem(0)
+          } else if req_dims.is_some_and(|d| d[1] > 1) {
+            AlignVal::lane_unit()
+          } else {
+            AlignVal::TOP
+          };
+        }
+        "%tid.z" => {
+          return if bound_dims.is_some_and(|d| d[2] == 1) {
+            AlignVal::const_rem(0)
+          } else if req_dims.is_some_and(|d| d[2] > 1) {
+            AlignVal::lane_unit()
+          } else {
+            AlignVal::TOP
+          };
+        }
+        "%ntid.x" => {
+          return req_dims.map_or(AlignVal::uniform_any(), |d| AlignVal::const_rem((d[0] % 32) as u8));
+        }
+        "%ntid.y" => {
+          return req_dims.map_or(AlignVal::uniform_any(), |d| AlignVal::const_rem((d[1] % 32) as u8));
+        }
+        "%ntid.z" => {
+          return req_dims.map_or(AlignVal::uniform_any(), |d| AlignVal::const_rem((d[2] % 32) as u8));
+        }
+        "%ctaid.x" | "%ctaid.y" | "%ctaid.z" | "%nctaid.x" | "%nctaid.y" | "%nctaid.z" | "%nwarpid"
+        | "%gridid" => return AlignVal::uniform_any(),
+        _ => {}
+      }
+      sr.lookup(r, sc).map_or(AlignVal::TOP, |id| match state[id] {
+        AlignVal::Bottom => AlignVal::TOP,
+        v => v,
+      })
+    };
+
+    fn mem_sym(raw: &str) -> &str {
+      raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim()
+        .split(['+', '-', ' ', '\t'])
+        .next()
+        .unwrap_or("")
+    }
+    let mut local_params: Vec<&str> = kernel.local_param_names.clone();
+    for inst in &kernel.instructions {
+      if inst.opcode == "st" && inst.state_space == StateSpace::Param {
+        if let Some(Operand::Mem(m)) = inst.operands.first() {
+          local_params.push(mem_sym(m.raw));
+        }
+      }
+    }
+
+    let step_inst = |idx: usize, state: &mut [AlignVal]| {
+      let defs = sr.inst_defs(idx);
+      if defs.is_empty() {
+        return;
+      }
+      let inst = &kernel.instructions[idx];
+      let sc = kernel.inst_scopes[idx];
+      let is_int_op = !inst.dtype.is_some_and(crate::ir::DataType::is_float);
+      let computed = if defs.len() == 1 && (defs[0] & 1) == 0 {
+        match inst.opcode {
+          "ld" if inst.state_space == StateSpace::Param => {
+            let is_entry_param = kernel.is_entry
+              && matches!(
+                inst.operands.get(1),
+                Some(Operand::Mem(m))
+                  if m.base.is_none()
+                    && m.extra_regs.is_none()
+                    && !local_params.contains(&mem_sym(m.raw))
+              );
+            if !is_entry_param {
+              AlignVal::TOP
+            } else if matches!(inst.dtype, Some(crate::ir::DataType::U64 | crate::ir::DataType::B64))
+              && inst.transfer_bits() == 64
+            {
+              AlignVal::ptr_aligned()
+            } else {
+              AlignVal::uniform_any()
+            }
+          }
+          "mov" if inst.operands.len() == 2 => eval_op(&inst.operands[1], state, sc),
+          "cvta" if inst.operands.len() >= 2 && inst.has_mod("global") => eval_op(&inst.operands[1], state, sc),
+          "cvt"
+            if inst.operands.len() >= 2
+              && is_int_op
+              && !inst.has_exact_mod("sat")
+              && inst.dtype.is_none_or(|d| d.bit_width() >= 8)
+              && !inst.modifiers().any(|m| crate::ir::DataType::parse(m).is_some_and(crate::ir::DataType::is_float)) =>
+          {
+            let v = eval_op(&inst.operands[1], state, sc);
+            if inst.dtype.is_some_and(|d| d.bit_width() < 64) { v.strip_ptr() } else { v }
+          }
+          "add" if is_int_op && !inst.has_exact_mod("sat") && inst.operands.len() >= 3 => {
+            eval_op(&inst.operands[1], state, sc).add(eval_op(&inst.operands[2], state, sc))
+          }
+          "sub" if is_int_op && !inst.has_exact_mod("sat") && inst.operands.len() >= 3 => {
+            eval_op(&inst.operands[1], state, sc).sub(eval_op(&inst.operands[2], state, sc))
+          }
+          "neg" if is_int_op && inst.operands.len() >= 2 => eval_op(&inst.operands[1], state, sc).neg(),
+          "mul" if is_int_op && !inst.has_exact_mod("hi") && inst.operands.len() >= 3 => {
+            eval_op(&inst.operands[1], state, sc).mul(eval_op(&inst.operands[2], state, sc))
+          }
+          "mad" if is_int_op && !inst.has_exact_mod("hi") && !inst.has_exact_mod("sat") && inst.operands.len() >= 4 => {
+            let prod = eval_op(&inst.operands[1], state, sc).mul(eval_op(&inst.operands[2], state, sc));
+            prod.add(eval_op(&inst.operands[3], state, sc))
+          }
+          "shl" if inst.operands.len() >= 3 => {
+            if let Some(sh) = inst.operands[2].as_i64().filter(|&k| k >= 0) {
+              let factor = if sh >= 5 { 0u8 } else { 1u8 << (sh as u8) };
+              eval_op(&inst.operands[1], state, sc).mul(AlignVal::const_rem(factor))
+            } else {
+              AlignVal::TOP
+            }
+          }
+          "and" if inst.operands.len() >= 3 => {
+            let a = eval_op(&inst.operands[1], state, sc);
+            let b = eval_op(&inst.operands[2], state, sc);
+            if let Some(m) = inst.operands[2].as_i64() {
+              a.and_const(m)
+            } else if let Some(m) = inst.operands[1].as_i64() {
+              b.and_const(m)
+            } else {
+              AlignVal::TOP
+            }
+          }
+          "or" | "xor" if inst.operands.len() >= 3 => {
+            let a = eval_op(&inst.operands[1], state, sc);
+            let b = eval_op(&inst.operands[2], state, sc);
+            match (a, b) {
+              (_, AlignVal::Val { mod_p: 32, rem: 0, has_ptr: false, .. }) => a,
+              (AlignVal::Val { mod_p: 32, rem: 0, has_ptr: false, .. }, _) => b,
+              (
+                AlignVal::Val { mod_p: 32, rem: r1, tag: t1, has_ptr: false },
+                AlignVal::Val { mod_p: 32, rem: r2, tag: t2, has_ptr: false },
+              ) => AlignVal::Val {
+                mod_p: 32,
+                rem: if inst.opcode == "or" { r1 | r2 } else { r1 ^ r2 } & 31,
+                tag: if t1 == AlignTag::Uniform && t2 == AlignTag::Uniform {
+                  AlignTag::Uniform
+                } else {
+                  AlignTag::Plain
+                },
+                has_ptr: false,
+              },
+              _ => AlignVal::TOP,
+            }
+          }
+          "selp" if inst.operands.len() >= 3 => {
+            eval_op(&inst.operands[1], state, sc).join(eval_op(&inst.operands[2], state, sc), None, false)
+          }
+          _ => AlignVal::TOP,
+        }
+      } else {
+        AlignVal::TOP
+      };
+      for &packed in defs {
+        let id = (packed >> 1) as usize;
+        state[id] = if inst.predicate.is_some() { state[id].join(computed, None, false) } else { computed };
+      }
+    };
+
+    let is_full_kernel = !kernel.is_entry
+      || !kernel.entry_defined_regs.is_empty()
+      || kernel.instructions.iter().any(|i| i.opcode == "ld" && i.state_space == StateSpace::Param);
+    let mut entry_seed = vec![AlignVal::Bottom; num_regs];
+    if !is_full_kernel {
+      for (id, &bits) in sr.id_decl_bits.iter().enumerate() {
+        entry_seed[id] = if bits == 64 { AlignVal::ptr_aligned() } else { AlignVal::uniform_any() };
+      }
+    }
+
+    let mut rpo_pos = vec![usize::MAX; nb];
+    for (pos, &bid) in kernel.rpo.iter().enumerate() {
+      rpo_pos[bid] = pos;
+    }
+
+    // Track per-loop registers whose value mod 32 may change inside the loop body, so lane/outer-loop
+    // stride tags only survive a backedge when the register is mod-32 invariant across that loop.
+    let mut loop_idx_by_hdr = vec![usize::MAX; nb];
+    let mut loop_mod32_mut = vec![false; kernel.loops.len() * num_regs];
+    for (li, lp) in kernel.loops.iter().enumerate() {
+      loop_idx_by_hdr[lp.header] = li;
+      let row = li * num_regs;
+      for &b in &lp.body {
+        for idx in kernel.blocks[b].inst_range.clone() {
+          let defs = sr.inst_defs(idx);
+          if defs.is_empty() {
+            continue;
+          }
+          let inst = &kernel.instructions[idx];
+          let sc = kernel.inst_scopes[idx];
+          for &packed in defs {
+            let id = (packed >> 1) as usize;
+            let is_mod32_noop = defs.len() == 1
+              && (packed & 1) == 0
+              && !inst.has_exact_mod("sat")
+              && !inst.dtype.is_some_and(crate::ir::DataType::is_float)
+              && match inst.opcode {
+                "mov" if inst.operands.len() == 2 => {
+                  matches!(inst.operands[1], Operand::Reg(r) if sr.lookup(r, sc) == Some(id))
+                }
+                "add" if inst.operands.len() >= 3 => {
+                  (matches!(inst.operands[1], Operand::Reg(r) if sr.lookup(r, sc) == Some(id))
+                    && inst.operands[2].as_i64().is_some_and(|v| v.rem_euclid(32) == 0))
+                    || (matches!(inst.operands[2], Operand::Reg(r) if sr.lookup(r, sc) == Some(id))
+                      && inst.operands[1].as_i64().is_some_and(|v| v.rem_euclid(32) == 0))
+                }
+                "sub" if inst.operands.len() >= 3 => {
+                  matches!(inst.operands[1], Operand::Reg(r) if sr.lookup(r, sc) == Some(id))
+                    && inst.operands[2].as_i64().is_some_and(|v| v.rem_euclid(32) == 0)
+                }
+                _ => false,
+              };
+            if !is_mod32_noop {
+              loop_mod32_mut[row + id] = true;
+            }
+          }
+        }
+      }
+    }
+
+    let merge_preds = |bid: usize, out_state: &[AlignVal], cur: &mut [AlignVal]| {
+      if bid == 0 {
+        cur.copy_from_slice(&entry_seed);
+      } else {
+        cur.fill(AlignVal::Bottom);
+      }
+      let bid_pos = rpo_pos[bid];
+      let li = loop_idx_by_hdr[bid];
+      // Join forward/non-body predecessors first, then loop-body backedges so loop-step detection is order-independent.
+      for pass_backedge in [false, true] {
+        let backedge_hdr = pass_backedge.then_some(bid as u32);
+        for &p in &kernel.blocks[bid].preds {
+          if rpo_pos[p] == usize::MAX {
+            continue;
+          }
+          let is_be = li != usize::MAX && rpo_pos[p] >= bid_pos && kernel.loops[li].body.contains(&p);
+          if is_be != pass_backedge {
+            continue;
+          }
+          let prow = p * num_regs;
+          for id in 0..num_regs {
+            let inv = pass_backedge && !loop_mod32_mut[li * num_regs + id];
+            cur[id] = cur[id].join(out_state[prow + id], backedge_hdr, inv);
+          }
+        }
+      }
+    };
+
+    let mut out_state = vec![AlignVal::Bottom; nb * num_regs];
+    let mut cur = vec![AlignVal::Bottom; num_regs];
+    let mut dirty = vec![true; nb];
+    let max_iters = nb.saturating_mul(4).max(32);
+    for _ in 0..max_iters {
+      let mut any_changed = false;
+      for &bid in &kernel.rpo {
+        if !dirty[bid] {
+          continue;
+        }
+        dirty[bid] = false;
+        merge_preds(bid, &out_state, &mut cur);
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          step_inst(idx, &mut cur);
+        }
+        let row = bid * num_regs;
+        if cur[..] != out_state[row..row + num_regs] {
+          out_state[row..row + num_regs].copy_from_slice(&cur);
+          any_changed = true;
+          for &s in &kernel.blocks[bid].succs {
+            dirty[s] = true;
+          }
+        }
+      }
+      if !any_changed {
+        break;
+      }
+    }
+
+    let mut first_bad: Option<(&Instruction<'_>, String)> = None;
+    let mut bad_count = 0usize;
+    for &bid in &kernel.rpo {
+      merge_preds(bid, &out_state, &mut cur);
+      for idx in kernel.blocks[bid].inst_range.clone() {
+        let inst = &kernel.instructions[idx];
+        let sc = kernel.inst_scopes[idx];
+        if is_gmem_256_op(inst) {
+          let mem_idx = usize::from(inst.opcode == "ld");
+          if let Some(Operand::Mem(m)) = inst.operands.get(mem_idx) {
+            let base_reg = match (m.base, m.extra_regs.as_deref()) {
+              (Some(b), None) => Some(b),
+              (None, Some([r])) => Some(*r),
+              _ => None,
+            };
+            let base_val = base_reg.map_or(AlignVal::TOP, |r| eval_op(&Operand::Reg(r), &cur, sc));
+            let imm_off = m.offset.unwrap_or(0);
+            let imm_rem = imm_off.rem_euclid(32) as u8;
+            let total = base_val.add(AlignVal::const_rem(imm_rem));
+            let diag: Option<String> = match total {
+              AlignVal::Val { mod_p: 32, rem, .. } if rem != 0 => Some(format!(
+                "256-bit global op ({}) requires 32-byte alignment, but address '{}' is provably offset by +{} (mod 32) bytes and will fault with misaligned address at runtime.",
+                inst.raw_opcode, m.raw, rem
+              )),
+              AlignVal::Val { mod_p, rem, .. } if rem != 0 => Some(format!(
+                "256-bit global op ({}) requires 32-byte alignment, but address '{}' is provably misaligned (+{} mod {}B) and can never be 32-byte aligned.",
+                inst.raw_opcode, m.raw, rem, mod_p
+              )),
+              AlignVal::Val { tag: AlignTag::LaneStep(s), .. } => Some(format!(
+                "256-bit global op ({}) requires 32-byte alignment, but address '{}' varies with a provably {}-byte stride/step (< 32B) across lanes or loop iterations and will fault with misaligned address.",
+                inst.raw_opcode, m.raw, s
+              )),
+              AlignVal::Val { tag: AlignTag::LoopStep(s, hdr), .. }
+                if kernel.loops.iter().any(|lp| lp.header == hdr as usize && lp.body.contains(&bid)) =>
+              {
+                Some(format!(
+                  "256-bit global op ({}) requires 32-byte alignment, but address '{}' varies with a provably {}-byte stride/step (< 32B) across lanes or loop iterations and will fault with misaligned address.",
+                  inst.raw_opcode, m.raw, s
+                ))
+              }
+              _ => None,
+            };
+            if let Some(why) = diag {
+              bad_count += 1;
+              if first_bad.is_none() {
+                first_bad = Some((inst, why));
+              }
+            }
+          }
+        }
+        step_inst(idx, &mut cur);
+      }
+    }
+    if let Some((inst, why)) = first_bad {
+      return vec![Finding::at_inst(
+        self.id(),
+        Severity::Reject,
+        kernel,
+        inst,
+        bad_count,
+        why,
+        "Ensure base pointer, immediate offsets, lane shifts (`shl ..., 5`), and loop pointer increments (`add.u64 ..., 32`) are multiples of 32 bytes for 256-bit global loads/stores.",
+      )];
+    }
+    Vec::new()
+  }
+}

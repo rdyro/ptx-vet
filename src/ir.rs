@@ -1394,6 +1394,7 @@ pub struct KernelIr<'a> {
   pub reg_decls: RegDeclTable<'a>,
   pub scoped_regs: ScopedRegIndex<'a>,
   pub entry_defined_regs: Vec<&'a str>,
+  pub local_param_names: Vec<&'a str>,
   pub blocks: Vec<BasicBlock<'a>>,
   pub loops: Vec<NaturalLoop>,
   pub rpo: Vec<usize>,

@@ -709,7 +709,43 @@ $L__k:
 
   let strict_rubin = VetOptions { profile: Profile::Strict, arch_override: Arch::parse("rubin"), ..Default::default() };
   let rubin_ids = rule_ids(mma_ptx, &strict_rubin);
-  assert!(rubin_ids.iter().any(|(id, _)| id == "legacy-mma-on-hopper-plus"));
+  assert!(rubin_ids.iter().any(|(id, sev)| id == "legacy-mma-on-blackwell-dc" && *sev == Severity::Warn));
+  assert!(!rubin_ids.iter().any(|(id, _)| id == "legacy-mma-on-hopper-plus"));
+
+  // Default profile warns on Blackwell DC / Rubin accelerated targets (sm_100a, b200, rubin),
+  // but NOT on Blackwell Consumer (sm_120a/rtx50) or non-accelerated sm_100 or Scientific profile.
+  for target in ["sm_100a", "b200", "rubin"] {
+    let opts = VetOptions { arch_override: Arch::parse(target), ..Default::default() };
+    let ids = rule_ids(mma_ptx, &opts);
+    assert!(
+      ids.iter().any(|(id, sev)| id == "legacy-mma-on-blackwell-dc" && *sev == Severity::Warn),
+      "expected legacy-mma-on-blackwell-dc WARN on {target}: {ids:?}"
+    );
+  }
+  for target in ["sm_120a", "rtx50", "sm_100"] {
+    let opts = VetOptions { arch_override: Arch::parse(target), ..Default::default() };
+    let ids = rule_ids(mma_ptx, &opts);
+    assert!(
+      !ids.iter().any(|(id, _)| id == "legacy-mma-on-blackwell-dc"),
+      "unexpected legacy-mma-on-blackwell-dc on {target}: {ids:?}"
+    );
+  }
+  let sci_b200 = VetOptions { profile: Profile::Scientific, arch_override: Arch::parse("sm_100a"), ..Default::default() };
+  assert!(!rule_ids(mma_ptx, &sci_b200).iter().any(|(id, _)| id == "legacy-mma-on-blackwell-dc"));
+
+  // FP64 DMMA and kernels already using tcgen05/tcgen06 must not trigger legacy-mma-on-blackwell-dc.
+  let fp64_mma_b200 = r#"
+.version 8.8
+.target sm_100a
+.address_size 64
+.visible .entry dmma_b200(.param .u64 p) .reqntid 128, 1, 1 {
+  .reg .f64 %fd<8>;
+  mma.sync.aligned.m8n8k4.row.col.f64.f64.f64.f64 {%fd0, %fd1}, {%fd2}, {%fd3}, {%fd0, %fd1};
+  ret;
+}
+"#;
+  let b200_default = VetOptions { arch_override: Arch::parse("sm_100a"), ..Default::default() };
+  assert!(!rule_ids(fp64_mma_b200, &b200_default).iter().any(|(id, _)| id == "legacy-mma-on-blackwell-dc"));
 }
 
 #[test]

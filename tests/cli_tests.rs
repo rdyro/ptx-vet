@@ -162,10 +162,114 @@ fn cli_flags_exit_codes_and_precedence() {
   assert_eq!(rc_alloc_empty, 2);
   let (rc_mutex, _, _) = run_cli(&["--warp-report", "--diff-layout", tmp_a.to_str().unwrap(), tmp_a.to_str().unwrap()], None);
   assert_eq!(rc_mutex, 2);
-  let (rc_ptxas_rep, _, _) = run_cli(&["--ptxas", "--warp-report", tmp_a.to_str().unwrap()], None);
-  assert_eq!(rc_ptxas_rep, 2);
+  let (rc_ptxas_alloc, _, _) = run_cli(&["--ptxas", "--alloc-regs", tmp_a.to_str().unwrap()], None);
+  assert_eq!(rc_ptxas_alloc, 2);
+  let (rc_deny_list, _, _) = run_cli(&["--deny-warnings", "--list-rules"], None);
+  assert_eq!(rc_deny_list, 2);
   let (rc_only_en, _, _) = run_cli(&["--only", "local-mem-spill", "--enable", "accidental-fp64", tmp_a.to_str().unwrap()], None);
   assert_eq!(rc_only_en, 2);
+
+  // Composable CLI modes: --deny-warnings / --ptxas combined with --*-report flags.
+  let (rc_comb_txt, out_comb_txt, err_comb_txt) =
+    run_cli(&["--no-color", "--deny-warnings", "--warp-report", "--stage-report", pass_file.to_str().unwrap()], None);
+  assert_eq!(rc_comb_txt, 0, "stderr={err_comb_txt}\nstdout={out_comb_txt}");
+  assert!(out_comb_txt.contains("PASS"), "stdout={out_comb_txt}");
+  assert!(out_comb_txt.contains("Warp sim ["), "stdout={out_comb_txt}");
+  assert!(out_comb_txt.contains("stage-report ["), "stdout={out_comb_txt}");
+
+  // Combined JSON must emit a single valid JSON object (not concatenated documents).
+  let (rc_comb_j, out_comb_j, err_comb_j) = run_cli(
+    &[
+      "--deny-warnings",
+      "--warp-report",
+      "--stage-report",
+      "--reg-report",
+      "--tc-report",
+      "--json",
+      pass_file.to_str().unwrap(),
+    ],
+    None,
+  );
+  assert_eq!(rc_comb_j, 0, "stderr={err_comb_j}\nstdout={out_comb_j}");
+  let trimmed = out_comb_j.trim();
+  assert!(trimmed.starts_with("{\"vet\":{") && trimmed.ends_with('}'), "stdout={out_comb_j}");
+  assert!(!trimmed.contains("}\n{"), "must not emit concatenated JSON docs: {out_comb_j}");
+  for key in ["\"reg_report\":[", "\"tc_report\":[", "\"stage_report\":[", "\"warp_report\":["] {
+    assert!(trimmed.contains(key), "missing {key} in combined JSON: {out_comb_j}");
+  }
+
+  // Combined --deny-warnings + --warp-report preserves vetting exit code 1 on warning-only kernel.
+  let (rc_comb_warn, out_comb_warn, _) =
+    run_cli(&["--no-color", "--deny-warnings", "--warp-report", warn_file.to_str().unwrap()], None);
+  assert_eq!(rc_comb_warn, 1, "stdout={out_comb_warn}");
+  assert!(out_comb_warn.contains("Warp sim ["), "stdout={out_comb_warn}");
+
+  // Standalone multi-report (--warp-report --stage-report) without --ptxas/--deny-warnings emits single JSON object.
+  let (rc_multi_rep, out_multi_rep, _) =
+    run_cli(&["--warp-report", "--stage-report", "--json", pass_file.to_str().unwrap()], None);
+  assert_eq!(rc_multi_rep, 0, "stdout={out_multi_rep}");
+  assert!(
+    out_multi_rep.trim().starts_with('{')
+      && out_multi_rep.contains("\"stage_report\":[")
+      && out_multi_rep.contains("\"warp_report\":["),
+    "stdout={out_multi_rep}"
+  );
+
+  // Config-only --rules file (no [[rule]] entries) combined with --warp-report still triggers vetting.
+  let tmp_rules = std::env::temp_dir().join(format!("ptx_vet_cfg_only_{}.toml", std::process::id()));
+  std::fs::write(&tmp_rules, "[config]\nprofile = \"strict\"\n").unwrap();
+  let (rc_rules_warp, out_rules_warp, err_rules_warp) = run_cli(
+    &["--no-color", "--rules", tmp_rules.to_str().unwrap(), "--warp-report", "--json", warn_file.to_str().unwrap()],
+    None,
+  );
+  let _ = std::fs::remove_file(&tmp_rules);
+  assert_eq!(rc_rules_warp, 0, "stderr={err_rules_warp}\nstdout={out_rules_warp}");
+  assert!(
+    out_rules_warp.trim().starts_with("{\"vet\":{") && out_rules_warp.contains("\"warp_report\":["),
+    "stdout={out_rules_warp}"
+  );
+
+  // Live --ptxas + --warp-report / --stage-report when ptxas is available on PATH or CUDA dir.
+  let has_ptxas = std::env::var_os("PTXAS").is_some_and(|p| std::path::Path::new(&p).is_file())
+    || std::path::Path::new("/usr/local/cuda/bin/ptxas").exists()
+    || Command::new("ptxas").arg("--version").output().is_ok_and(|o| o.status.success());
+  if has_ptxas {
+    let ptxas_ok = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ptxas_combo(.param .u64 out_p)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 buf[512];
+  .reg .b32 %r<4>;
+  .reg .b64 %rd<3>;
+  ld.param.u64 %rd0, [out_p];
+  mov.u32 %r0, %laneid;
+  shl.b32 %r1, %r0, 2;
+  mov.u32 %r2, buf;
+  add.u32 %r2, %r2, %r1;
+  st.shared.b32 [%r2], %r0;
+  bar.sync 0;
+  ld.shared.b32 %r3, [%r2];
+  st.global.u32 [%rd0], %r3;
+  ret;
+}
+"#;
+    let (rc_pw, out_pw, err_pw) = run_cli(&["--no-color", "--ptxas", "--warp-report", "--stage-report", "-"], Some(ptxas_ok));
+    assert_eq!(rc_pw, 0, "stderr={err_pw}\nstdout={out_pw}");
+    assert!(out_pw.contains("ptxas:"), "stdout={out_pw}");
+    assert!(out_pw.contains("Warp sim [ptxas_combo]"), "stdout={out_pw}");
+    assert!(out_pw.contains("stage-report [ptxas_combo]"), "stdout={out_pw}");
+
+    let (rc_pwj, out_pwj, err_pwj) = run_cli(&["--ptxas", "--warp-report", "--json", "-"], Some(ptxas_ok));
+    assert_eq!(rc_pwj, 0, "stderr={err_pwj}\nstdout={out_pwj}");
+    let tj = out_pwj.trim();
+    assert!(
+      tj.starts_with("{\"vet\":{") && tj.contains("\"ptxas\":{") && tj.contains("\"warp_report\":[") && tj.ends_with('}'),
+      "stdout={out_pwj}"
+    );
+  }
   let (rc_j4, _, _) = run_cli(&["-j4", "--no-color", pass_file.to_str().unwrap()], None);
   assert_eq!(rc_j4, 0);
   let (rc_diff_stdin, out_diff_stdin, _) = run_cli(&["--diff-layout", "-", tmp_a.to_str().unwrap()], Some(ptx_a));
