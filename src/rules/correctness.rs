@@ -579,14 +579,24 @@ fn uninit_finding(rule_id: &str, kernel: &KernelIr<'_>, inst: &Instruction<'_>, 
   )
 }
 
-fn compute_post_dominators(kernel: &KernelIr<'_>) -> (Vec<u64>, usize) {
+pub(crate) fn compute_post_dominators(kernel: &KernelIr<'_>) -> (Vec<u64>, usize) {
   let nb = kernel.blocks.len();
   let bwords = nb.div_ceil(64).max(1);
   let mut pdom = vec![!0u64; nb * bwords];
   let tail_mask = if nb.is_multiple_of(64) { !0u64 } else { (1u64 << (nb % 64)) - 1 };
+  let is_may_exit = |b: usize| {
+    let blk = &kernel.blocks[b];
+    blk.succs.is_empty()
+      || blk
+        .inst_range
+        .end
+        .checked_sub(1)
+        .filter(|&i| i >= blk.inst_range.start)
+        .is_some_and(|i| matches!(kernel.instructions[i].opcode, "ret" | "exit"))
+  };
   for b in 0..nb {
     pdom[b * bwords + bwords - 1] = tail_mask;
-    if kernel.blocks[b].succs.is_empty() {
+    if is_may_exit(b) {
       pdom[b * bwords..(b + 1) * bwords].fill(0);
       pdom[b * bwords + b / 64] = 1u64 << (b % 64);
     }
@@ -598,10 +608,10 @@ fn compute_post_dominators(kernel: &KernelIr<'_>) -> (Vec<u64>, usize) {
     pchanged = false;
     piters += 1;
     for &bid in kernel.rpo.iter().rev() {
-      let succs = &kernel.blocks[bid].succs;
-      if succs.is_empty() {
+      if is_may_exit(bid) {
         continue;
       }
+      let succs = &kernel.blocks[bid].succs;
       let s0 = succs[0] * bwords;
       acc.copy_from_slice(&pdom[s0..s0 + bwords]);
       for &s in &succs[1..] {
@@ -669,25 +679,27 @@ fn is_collective_sync_inst(inst: &Instruction<'_>) -> bool {
         || inst.has_mod("wait_group")))
 }
 
-fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding> {
-  if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
-    return Vec::new();
-  }
-  let has_pred_sync = kernel.instructions.iter().any(|i| i.predicate.is_some() && is_collective_sync_inst(i));
-  let has_any_sync = has_pred_sync || kernel.instructions.iter().any(is_collective_sync_inst);
-  let has_cond_bra = kernel.instructions.iter().any(|i| i.opcode == "bra" && i.predicate.is_some());
-  if !has_any_sync || (!has_pred_sync && !has_cond_bra) {
-    return Vec::new();
-  }
+pub(crate) struct LaneDivergenceInfo<'a> {
+  pub inst_pred_is_div: Vec<bool>,
+  pub inst_expect_tx_div: Vec<bool>,
+  pub div_branch_blocks: Vec<(usize, &'a str)>,
+}
 
+/// Computes per-instruction lane-divergent predicate flags, cooperative `expect_tx` divergent-count flags,
+/// and lane-divergent conditional branch blocks (shared between `DivergentSyncHazardRule` and
+/// `TmaTcgenSingleThreadIssueRule`).
+pub(crate) fn compute_lane_divergence<'a>(kernel: &KernelIr<'a>) -> LaneDivergenceInfo<'a> {
+  let n_inst = kernel.instructions.len();
+  let mut inst_pred_is_div = vec![false; n_inst];
+  let mut inst_expect_tx_div = vec![false; n_inst];
+  let mut div_branch_blocks: Vec<(usize, &'a str)> = Vec::new();
   let sr = &kernel.scoped_regs;
   let num_regs = sr.num_regs;
-  if num_regs == 0 {
-    return Vec::new();
+  if kernel.blocks.is_empty() || n_inst == 0 || num_regs == 0 {
+    return LaneDivergenceInfo { inst_pred_is_div, inst_expect_tx_div, div_branch_blocks };
   }
 
   // Reuse precomputed `scoped_regs` CSR (zero def/use rebuilds or HashMap lookups!).
-  let n_inst = kernel.instructions.len();
   let mut inst_flags = vec![0u8; n_inst];
   // Flag bits: 1=seeds_div, 2=seeds_tid_x, 4=makes_uniform, 8=shift_to_warp, 16=is_mov_copy, 32=has_pred
   let cta_dims = kernel.directives.reqntid.or(kernel.directives.maxntid).unwrap_or([128, 1, 1]);
@@ -878,8 +890,6 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
     }
   }
 
-  // 1. Check directly predicated collective syncs (`@%p_div bar.sync / ldmatrix.sync / ...`).
-  let mut div_branch_blocks: Vec<(usize, &str)> = Vec::new();
   for &bid in &kernel.rpo {
     cur_div.fill(0);
     cur_tid.fill(0);
@@ -898,7 +908,49 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
       let inst = &kernel.instructions[idx];
       let pid = sr.inst_pred_id[idx];
       let p_is_div = pid != u32::MAX && (cur_div[(pid as usize) / 64] & (1u64 << ((pid as usize) % 64))) != 0;
-      if p_is_div && is_collective_sync_inst(inst) {
+      inst_pred_is_div[idx] = p_is_div;
+      if inst.opcode == "mbarrier" && inst.has_mod("expect_tx") {
+        if let Some(Operand::Reg(r)) = inst.operands.last() {
+          if let Some(id) = sr.lookup(r, kernel.inst_scopes[idx]) {
+            inst_expect_tx_div[idx] = (cur_div[id / 64] & (1u64 << (id % 64))) != 0;
+          }
+        }
+      }
+      let is_div_branch = Some(idx) == last_idx
+        && p_is_div
+        && ((inst.opcode == "bra" && !inst.has_exact_mod("uni") && kernel.blocks[bid].succs.len() >= 2)
+          || (matches!(inst.opcode, "ret" | "exit") && !kernel.blocks[bid].succs.is_empty()));
+      if is_div_branch {
+        div_branch_blocks.push((bid, inst.predicate.as_ref().map_or("%p", |p| p.reg)));
+      }
+      step_inst_div(idx, &mut cur_div, &mut cur_tid, &mut cur_non_tid);
+    }
+  }
+  LaneDivergenceInfo { inst_pred_is_div, inst_expect_tx_div, div_branch_blocks }
+}
+
+fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding> {
+  if kernel.blocks.is_empty() || kernel.instructions.is_empty() {
+    return Vec::new();
+  }
+  let has_pred_sync = kernel.instructions.iter().any(|i| i.predicate.is_some() && is_collective_sync_inst(i));
+  let has_any_sync = has_pred_sync || kernel.instructions.iter().any(is_collective_sync_inst);
+  let has_cond_bra = kernel
+    .instructions
+    .iter()
+    .any(|i| matches!(i.opcode, "bra" | "ret" | "exit") && i.predicate.is_some());
+  if !has_any_sync || (!has_pred_sync && !has_cond_bra) {
+    return Vec::new();
+  }
+
+  let LaneDivergenceInfo { inst_pred_is_div, div_branch_blocks, .. } = compute_lane_divergence(kernel);
+  let nb = kernel.blocks.len();
+
+  // 1. Check directly predicated collective syncs (`@%p_div bar.sync / ldmatrix.sync / ...`).
+  for &bid in &kernel.rpo {
+    for idx in kernel.blocks[bid].inst_range.clone() {
+      let inst = &kernel.instructions[idx];
+      if inst_pred_is_div[idx] && is_collective_sync_inst(inst) {
         let preg = inst.predicate.as_ref().map_or("%p", |p| p.reg);
         return vec![Finding {
           rule_id: rule_id.into(),
@@ -915,15 +967,6 @@ fn check_divergent_sync<'a>(rule_id: &str, kernel: &KernelIr<'a>) -> Vec<Finding
           mgpu_fix: "Ensure all participating lanes execute .sync collectives uniformly (predicate only on warp/CTA-uniform conditions).".into(),
         }];
       }
-      if Some(idx) == last_idx
-        && inst.opcode == "bra"
-        && !inst.has_exact_mod("uni")
-        && p_is_div
-        && kernel.blocks[bid].succs.len() >= 2
-      {
-        div_branch_blocks.push((bid, inst.predicate.as_ref().map_or("%p", |p| p.reg)));
-      }
-      step_inst_div(idx, &mut cur_div, &mut cur_tid, &mut cur_non_tid);
     }
   }
 

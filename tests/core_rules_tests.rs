@@ -773,3 +773,436 @@ $L__k:
   let sci_opts = VetOptions { profile: Profile::Scientific, ..Default::default() };
   assert!(vet_ptx(sci_ptx, &sci_opts).unwrap().findings.is_empty());
 }
+
+#[test]
+fn tma_tcgen_single_thread_issue_and_expect_tx() {
+  // 1. Clean Hopper TMA with elect.sync + mbarrier.arrive.expect_tx -> PASS.
+  let clean_tma = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ok_tma(.param .u64 p_desc) .reqntid 128, 1, 1 {
+  .shared .align 128 .b8 buf[4096];
+  .shared .align 8 .b64 mbar;
+  .reg .pred %p<2>;
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [p_desc];
+  mov.u32 %r0, buf;
+  mov.u32 %r1, mbar;
+  mov.u32 %r2, 0;
+  elect.sync _|%p0, 0xffffffff;
+  @%p0 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r1], 4096;
+  @%p0 cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r0], [%rd0, {%r2, %r2}], [%r1];
+  ret;
+}
+"#;
+  assert!(!has_rule(clean_tma, "tma-tcgen-single-thread-issue"));
+
+  // 2. Missing mbarrier.arrive.expect_tx on TMA load -> REJECT.
+  let missing_expect_tx = clean_tma.replace("  @%p0 mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r1], 4096;\n", "");
+  assert!(has_rule(&missing_expect_tx, "tma-tcgen-single-thread-issue"));
+
+  // 3. Warp-uniform producer warpgroup (`tid.x < 128`) without `elect.sync` -> REJECT.
+  let wg_only_tma = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry wg_unguarded_tma(.param .u64 p_desc) .reqntid 256, 1, 1 {
+  .shared .align 128 .b8 buf[4096];
+  .shared .align 8 .b64 mbar;
+  .reg .pred %p<2>;
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [p_desc];
+  mov.u32 %r0, buf;
+  mov.u32 %r1, mbar;
+  mov.u32 %r2, %tid.x;
+  setp.lt.u32 %p0, %r2, 128;
+  @!%p0 bra L_consumer;
+  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r1], 4096;
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r0], [%rd0, {%r2, %r2}], [%r1];
+L_consumer:
+  ret;
+}
+"#;
+  assert!(has_rule(wg_only_tma, "tma-tcgen-single-thread-issue"));
+
+  // 4. Blackwell/Rubin tcgen05/tcgen06 inside `@!%p0 bra L_skip` elect.sync block -> PASS; after L_skip -> REJECT.
+  let clean_tcgen = r#"
+.version 9.3
+.target sm_130a
+.address_size 64
+.visible .entry ok_tcgen06(.param .u64 p_a, .param .u64 p_b) .reqntid 128, 1, 1 {
+  .shared .align 8 .b64 mbar;
+  .reg .pred %p<3>;
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<3>;
+  ld.param.u64 %rd0, [p_a];
+  ld.param.u64 %rd1, [p_b];
+  mov.u32 %r0, 0;
+  mov.u32 %r1, mbar;
+  mov.u32 %r2, 0;
+  setp.eq.u32 %p1, %r0, 0;
+  elect.sync _|%p0, 0xffffffff;
+  @!%p0 bra L_skip;
+  tcgen06.mma.cta_group::1.kind::f16 [%r0], %rd0, %rd1, %r2, %p1;
+  tcgen06.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];
+L_skip:
+L_w:
+  mbarrier.try_wait.parity.shared.b64 %p2, [%r1], %r0, %r2;
+  @!%p2 bra L_w;
+  ret;
+}
+"#;
+  assert!(!has_rule(clean_tcgen, "tma-tcgen-single-thread-issue"));
+
+  let unguarded_after_skip = clean_tcgen.replace(
+    "L_skip:",
+    "L_skip:\n  tcgen06.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r1];",
+  );
+  assert!(has_rule(&unguarded_after_skip, "tma-tcgen-single-thread-issue"));
+
+  // 5. Single-thread CTA (`.reqntid 1, 1, 1`) is already single-thread -> PASS.
+  let single_thread = clean_tcgen
+    .replace(".reqntid 128, 1, 1", ".reqntid 1, 1, 1")
+    .replace("  elect.sync _|%p0, 0xffffffff;\n  @!%p0 bra L_skip;\n", "");
+  assert!(!has_rule(&single_thread, "tma-tcgen-single-thread-issue"));
+
+  // 6. Cooperative `mbarrier.arrive.expect_tx` using `selp` (`leader ? 4096 : 0`) or literal `0` -> PASS.
+  let coop_expect_tx = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ok_coop_tx(.param .u64 p_desc) .reqntid 128, 1, 1 {
+  .shared .align 128 .b8 buf[4096];
+  .shared .align 8 .b64 mbar;
+  .reg .pred %p<2>;
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [p_desc];
+  mov.u32 %r0, buf;
+  mov.u32 %r1, mbar;
+  mov.u32 %r2, 0;
+  elect.sync _|%p0, 0xffffffff;
+  selp.b32 %r3, 4096, 0, %p0;
+  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r1], %r3;
+  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r1], 0;
+  @%p0 cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r0], [%rd0, {%r2, %r2}], [%r1];
+  ret;
+}
+"#;
+  assert!(!has_rule(coop_expect_tx, "tma-tcgen-single-thread-issue"));
+
+  // 7. R2 regressions: per-thread DSMEM `st.async` + uniform `mbarrier.arrive.expect_tx` -> PASS;
+  //    predicated early-return `elect.sync _|%p0, -1; @!%p0 ret;` guards TMA -> PASS (and catches bar.sync!).
+  let st_async_dsmem = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ok_st_async(.param .u64 p_in) .reqntid 128, 1, 1 {
+  .shared .align 16 .b8 buf[2048];
+  .shared .align 8 .b64 mbar;
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [p_in];
+  mov.u32 %r0, buf;
+  mov.u32 %r1, mbar;
+  ld.global.v4.b32 {%r4,%r5,%r6,%r7}, [%rd0];
+  mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [%r1], 16;
+  st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%r0], {%r4,%r5,%r6,%r7}, [%r1];
+  ret;
+}
+"#;
+  assert!(!has_rule(st_async_dsmem, "tma-tcgen-single-thread-issue"));
+
+  let pred_ret_guard = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ok_pred_ret(.param .u64 p_desc) .reqntid 128, 1, 1 {
+  .shared .align 128 .b8 buf[4096];
+  .shared .align 8 .b64 mbar;
+  .reg .pred %p<2>;
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [p_desc];
+  mov.u32 %r0, buf;
+  mov.u32 %r1, mbar;
+  mov.u32 %r2, 0;
+  elect.sync _|%p0, 0xffffffff;
+  @!%p0 ret;
+  mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r1], 4096;
+  cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%r0], [%rd0, {%r2, %r2}], [%r1];
+  ret;
+}
+"#;
+  assert!(!has_rule(pred_ret_guard, "tma-tcgen-single-thread-issue"));
+  let pred_ret_bar = pred_ret_guard.replace(
+    "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%r1], 4096;",
+    "bar.sync 0;",
+  );
+  assert!(has_rule(&pred_ret_bar, "divergent-sync-hazard"));
+}
+
+#[test]
+fn wgmma_and_tcgen_async_register_live_range_hazards() {
+  // 1. Reading wgmma accumulator before wgmma.wait_group drains it -> REJECT.
+  let wgmma_early_read = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry bad_wgmma_read(.param .u64 p_out) .reqntid 128, 1, 1 {
+  .reg .f32 %f<8>;
+  .reg .b64 %rd<4>;
+  ld.param.u64 %rd0, [p_out];
+  wgmma.fence.sync.aligned;
+  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, %rd1, %rd2, 1, 1, 1, 0, 0;
+  wgmma.commit_group.sync.aligned;
+  wgmma.wait_group.sync.aligned 1;
+  add.f32 %f4, %f0, %f1;
+  wgmma.wait_group.sync.aligned 0;
+  st.global.f32 [%rd0], %f4;
+  ret;
+}
+"#;
+  assert!(has_rule(wgmma_early_read, "wgmma-sync-hazard"));
+
+  // 2. Double-buffered 2-group wgmma: `wait_group 1` drains group A while group B stays in-flight -> PASS.
+  let wgmma_2buf_ok = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ok_wgmma_2buf(.param .u64 p_out) .reqntid 128, 1, 1 {
+  .reg .f32 %f<12>;
+  .reg .b64 %rd<4>;
+  ld.param.u64 %rd0, [p_out];
+  wgmma.fence.sync.aligned;
+  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, %rd1, %rd2, 1, 1, 1, 0, 0;
+  wgmma.commit_group.sync.aligned;
+  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, %rd1, %rd2, 1, 1, 1, 0, 0;
+  wgmma.commit_group.sync.aligned;
+  wgmma.wait_group.sync.aligned 1;
+  st.global.v4.f32 [%rd0], {%f0, %f1, %f2, %f3};
+  wgmma.wait_group.sync.aligned 0;
+  st.global.v4.f32 [%rd0+16], {%f4, %f5, %f6, %f7};
+  ret;
+}
+"#;
+  assert!(!has_rule(wgmma_2buf_ok, "wgmma-sync-hazard"));
+
+  // 3. Overwriting RS-mode wgmma operand-A register before wait_group -> REJECT.
+  let wgmma_rs_clobber = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry bad_wgmma_rs(.param .u64 p_out) .reqntid 128, 1, 1 {
+  .reg .b32 %a<4>;
+  .reg .f32 %f<4>;
+  .reg .b64 %rd<3>;
+  ld.param.u64 %rd0, [p_out];
+  wgmma.fence.sync.aligned;
+  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, {%a0, %a1, %a2, %a3}, %rd1, 1, 1, 1, 0;
+  wgmma.commit_group.sync.aligned;
+  mov.b32 %a0, 0;
+  wgmma.wait_group.sync.aligned 0;
+  st.global.v4.f32 [%rd0], {%f0, %f1, %f2, %f3};
+  ret;
+}
+"#;
+  assert!(has_rule(wgmma_rs_clobber, "wgmma-sync-hazard"));
+
+  // 4. Reading tcgen05.ld / tcgen06.ld destination BEFORE wait::ld -> REJECT (even with wait::ld later).
+  let tcgen_early_ld_read = r#"
+.version 9.3
+.target sm_130a
+.address_size 64
+.visible .entry bad_tcgen_ld_use(.param .u64 p_out) .reqntid 128, 1, 1 {
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [p_out];
+  mov.u32 %r0, 0;
+  tcgen06.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r0];
+  st.global.v4.b32 [%rd0], {%r4, %r5, %r6, %r7};
+  tcgen06.wait::ld.sync.aligned;
+  ret;
+}
+"#;
+  assert!(has_rule(tcgen_early_ld_read, "tcgen05-sync-hazard"));
+
+  // 5. Overwriting tcgen05.st source register BEFORE wait::st -> REJECT; bumping `[taddr]` -> PASS.
+  let tcgen_st_clobber = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry bad_tcgen_st_clobber(.param .u64 p) .reqntid 128, 1, 1 {
+  .reg .b32 %r<8>;
+  mov.u32 %r0, 0;
+  tcgen05.st.sync.aligned.32x32b.x4.b32 [%r0], {%r4, %r5, %r6, %r7};
+  mov.b32 %r4, 0;
+  tcgen05.wait::st.sync.aligned;
+  ret;
+}
+"#;
+  assert!(has_rule(tcgen_st_clobber, "tcgen05-sync-hazard"));
+  let tcgen_st_bump_addr = tcgen_st_clobber.replace("mov.b32 %r4, 0;", "add.u32 %r0, %r0, 4;");
+  assert!(!has_rule(&tcgen_st_bump_addr, "tcgen05-sync-hazard"));
+
+  // 6. R1 regressions: `wait_group 2` does not drain 2-group wgmma; cross-wgmma acc->RS-A race rejects;
+  //    `tcgen05.st` followed by clobbering `tcgen05.ld` rejects.
+  let wgmma_wg2_early = wgmma_2buf_ok.replace("wgmma.wait_group.sync.aligned 1;", "wgmma.wait_group.sync.aligned 2;");
+  assert!(has_rule(&wgmma_wg2_early, "wgmma-sync-hazard"));
+
+  let wgmma_cross_acc_rsa = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry bad_wgmma_cross(.param .u64 p_out) .reqntid 128, 1, 1 {
+  .reg .f32 %f<8>;
+  .reg .b64 %rd<4>;
+  ld.param.u64 %rd0, [p_out];
+  wgmma.fence.sync.aligned;
+  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f0, %f1, %f2, %f3}, %rd1, %rd2, 1, 1, 1, 0, 0;
+  wgmma.commit_group.sync.aligned;
+  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 {%f4, %f5, %f6, %f7}, {%f0, %f1, %f2, %f3}, %rd2, 1, 1, 1, 0;
+  wgmma.commit_group.sync.aligned;
+  wgmma.wait_group.sync.aligned 0;
+  st.global.v4.f32 [%rd0], {%f4, %f5, %f6, %f7};
+  ret;
+}
+"#;
+  assert!(has_rule(wgmma_cross_acc_rsa, "wgmma-sync-hazard"));
+
+  let tcgen_st_then_ld = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry bad_st_ld_clobber(.param .u64 p) .reqntid 128, 1, 1 {
+  .reg .b32 %r<8>;
+  mov.u32 %r0, 0;
+  tcgen05.st.sync.aligned.32x32b.x4.b32 [%r0], {%r4, %r5, %r6, %r7};
+  tcgen05.ld.sync.aligned.32x32b.x4.b32 {%r4, %r5, %r6, %r7}, [%r1];
+  tcgen05.wait::st.sync.aligned;
+  ret;
+}
+"#;
+  assert!(has_rule(tcgen_st_then_ld, "tcgen05-sync-hazard"));
+}
+
+#[test]
+fn tmem_and_reg_pool_lifecycle_checks() {
+  // 1. Clean TMEM alloc + dealloc -> PASS.
+  let clean_tmem = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry ok_tmem(.param .u64 p) .reqntid 128, 1, 1 {
+  .shared .align 4 .b32 tmem_addr;
+  .reg .b32 %r<4>;
+  ld.param.u64 %rd0, [p];
+  .reg .b64 %rd<1>;
+  mov.u32 %r0, tmem_addr;
+  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r0], 128;
+  ld.shared.u32 %r1, [%r0];
+  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r1, 128;
+  ret;
+}
+"#;
+  assert!(!has_rule(clean_tmem, "tmem-and-reg-pool-lifecycle"));
+
+  // 2. Non-power-of-2 column count (96) -> REJECT; mismatched dealloc (64 vs 128) -> REJECT.
+  assert!(has_rule(&clean_tmem.replace(", 128;", ", 96;"), "tmem-and-reg-pool-lifecycle"));
+  assert!(has_rule(
+    &clean_tmem.replace("dealloc.cta_group::1.sync.aligned.b32 %r1, 128;", "dealloc.cta_group::1.sync.aligned.b32 %r1, 64;"),
+    "tmem-and-reg-pool-lifecycle"
+  ));
+
+  // 3. Missing dealloc on early-return path -> REJECT.
+  let leaked_tmem = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry leak_tmem(.param .u32 flag) .reqntid 128, 1, 1 {
+  .shared .align 4 .b32 tmem_addr;
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  ld.param.u32 %r2, [flag];
+  mov.u32 %r0, tmem_addr;
+  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r0], 128;
+  setp.eq.u32 %p0, %r2, 0;
+  @%p0 bra L_early;
+  ld.shared.u32 %r1, [%r0];
+  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r1, 128;
+L_early:
+  ret;
+}
+"#;
+  assert!(has_rule(leaked_tmem, "tmem-and-reg-pool-lifecycle"));
+
+  // 4. setmaxnreg CTA register pool & warpgroup checks.
+  let ok_setreg_3wg = r#"
+.version 8.5
+.target sm_90a
+.address_size 64
+.visible .entry ok_ws(.param .u64 p) .reqntid 384, 1, 1 {
+  .reg .pred %p<2>;
+  .reg .b32 %r<2>;
+  mov.u32 %r0, %tid.x;
+  setp.lt.u32 %p0, %r0, 128;
+  @%p0 bra L_prod;
+  setmaxnreg.inc.sync.aligned.u32 240;
+  bra L_done;
+L_prod:
+  setmaxnreg.dec.sync.aligned.u32 40;
+L_done:
+  ret;
+}
+"#;
+  assert!(!has_rule(ok_setreg_3wg, "tmem-and-reg-pool-lifecycle"));
+
+  // 128*240 + 256*160 = 71,680 > 65,536 -> REJECT deadlock.
+  assert!(has_rule(&ok_setreg_3wg.replace("dec.sync.aligned.u32 40;", "dec.sync.aligned.u32 160;"), "tmem-and-reg-pool-lifecycle"));
+  // No dec donor at all on 384 threads with inc 240 (92,160 > 65,536) -> REJECT.
+  assert!(has_rule(&ok_setreg_3wg.replace("  setmaxnreg.dec.sync.aligned.u32 40;\n", ""), "tmem-and-reg-pool-lifecycle"));
+  // Non-multiple-of-128 threads (64) with setmaxnreg -> REJECT.
+  assert!(has_rule(&ok_setreg_3wg.replace(".reqntid 384, 1, 1", ".reqntid 64, 1, 1"), "tmem-and-reg-pool-lifecycle"));
+
+  // 5. R1 soundness regressions: multi-warp `if (warp == 0)` TMEM alloc/dealloc -> PASS;
+  //    `.maxntid 512` (upper bound, not exact) -> PASS; `inc 168 / dec 176` on 384 threads -> PASS.
+  let multiwarp_tmem = r#"
+.version 9.1
+.target sm_100a
+.address_size 64
+.visible .entry ok_mw_tmem(.param .u64 p) .reqntid 256, 1, 1 {
+  .shared .align 4 .b32 tmem_addr;
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  mov.u32 %r2, %tid.x;
+  shr.u32 %r2, %r2, 5;
+  setp.eq.u32 %p0, %r2, 0;
+  mov.u32 %r0, tmem_addr;
+  @!%p0 bra L_after_alloc;
+  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r0], 128;
+L_after_alloc:
+  bar.sync 0;
+  @!%p0 bra L_exit;
+  ld.shared.u32 %r1, [%r0];
+  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r1, 128;
+L_exit:
+  ret;
+}
+"#;
+  assert!(!has_rule(multiwarp_tmem, "tmem-and-reg-pool-lifecycle"));
+  assert!(!has_rule(
+    &ok_setreg_3wg
+      .replace(".reqntid 384, 1, 1", ".maxntid 512, 1, 1")
+      .replace("dec.sync.aligned.u32 40;", "dec.sync.aligned.u32 104;"),
+    "tmem-and-reg-pool-lifecycle"
+  ));
+  assert!(!has_rule(
+    &ok_setreg_3wg
+      .replace("inc.sync.aligned.u32 240;", "inc.sync.aligned.u32 168;")
+      .replace("dec.sync.aligned.u32 40;", "dec.sync.aligned.u32 176;"),
+    "tmem-and-reg-pool-lifecycle"
+  ));
+}

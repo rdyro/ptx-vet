@@ -774,6 +774,155 @@ impl Rule for WgmmaSyncHazardRule {
       return out;
     }
 
+    // CFG forward dataflow check 3: in-flight wgmma accumulator / RS operand-A / sparse metadata hazards.
+    // Lattice per register: 0=ready, 1..=15=committed (depth = 16 - s), 16=uncommitted.
+    // Monotone join is `max`; `wait_group N` clears committed `s` iff `(16 - s) > N` (never uncommitted 16).
+    let sr = &kernel.scoped_regs;
+    let num_regs = sr.num_regs;
+    let nb = kernel.blocks.len();
+    if num_regs > 0 && nb > 0 {
+      let step_wgmma_regs = |idx: usize, acc: &mut [u8], rs_a: &mut [u8]| {
+        let inst = &kernel.instructions[idx];
+        if inst.opcode != "wgmma" {
+          return;
+        }
+        if inst.has_mod("mma_async") {
+          for &packed in sr.inst_defs(idx) {
+            acc[(packed >> 1) as usize] = 16;
+          }
+          let sc = kernel.inst_scopes[idx];
+          if let Some(Operand::Vec(regs)) = inst.operands.get(1) {
+            for &r in regs.iter() {
+              if let Some(id) = sr.lookup(r, sc) {
+                rs_a[id] = 16;
+              }
+            }
+          }
+          // Sparse `wgmma.mma_async.sp` reads metadata operand `e` at operand 3 asynchronously.
+          if inst.has_exact_mod("sp") {
+            if let Some(op_e) = inst.operands.get(3) {
+              op_e.for_each_reg(|r| {
+                if let Some(id) = sr.lookup(r, sc) {
+                  rs_a[id] = 16;
+                }
+              });
+            }
+          }
+        } else if inst.has_mod("commit_group") {
+          for s in acc.iter_mut().chain(rs_a.iter_mut()) {
+            *s = match *s {
+              16 => 15,
+              2..=15 => *s - 1,
+              1 => 1,
+              _ => 0,
+            };
+          }
+        } else if inst.has_mod("wait_group") {
+          let keep = inst.operands.first().and_then(Operand::as_i64).unwrap_or(0).max(0);
+          for s in acc.iter_mut().chain(rs_a.iter_mut()) {
+            if (1..=15).contains(s) && i64::from(16 - *s) > keep {
+              *s = 0;
+            }
+          }
+        }
+      };
+
+      let mut acc_out = vec![0u8; nb * num_regs];
+      let mut rsa_out = vec![0u8; nb * num_regs];
+      let mut cur_acc = vec![0u8; num_regs];
+      let mut cur_rsa = vec![0u8; num_regs];
+      let mut dirty = vec![true; nb];
+      let max_iters = nb.saturating_mul(4).max(32);
+      for _ in 0..max_iters {
+        let mut any_changed = false;
+        for &bid in &kernel.rpo {
+          if !dirty[bid] {
+            continue;
+          }
+          dirty[bid] = false;
+          cur_acc.fill(0);
+          cur_rsa.fill(0);
+          for &p in &kernel.blocks[bid].preds {
+            let prow = p * num_regs;
+            for id in 0..num_regs {
+              cur_acc[id] = cur_acc[id].max(acc_out[prow + id]);
+              cur_rsa[id] = cur_rsa[id].max(rsa_out[prow + id]);
+            }
+          }
+          for idx in kernel.blocks[bid].inst_range.clone() {
+            step_wgmma_regs(idx, &mut cur_acc, &mut cur_rsa);
+          }
+          let row = bid * num_regs;
+          if cur_acc[..] != acc_out[row..row + num_regs] || cur_rsa[..] != rsa_out[row..row + num_regs] {
+            acc_out[row..row + num_regs].copy_from_slice(&cur_acc);
+            rsa_out[row..row + num_regs].copy_from_slice(&cur_rsa);
+            any_changed = true;
+            for &s in &kernel.blocks[bid].succs {
+              dirty[s] = true;
+            }
+          }
+        }
+        if !any_changed {
+          break;
+        }
+      }
+
+      for &bid in &kernel.rpo {
+        cur_acc.fill(0);
+        cur_rsa.fill(0);
+        for &p in &kernel.blocks[bid].preds {
+          let prow = p * num_regs;
+          for id in 0..num_regs {
+            cur_acc[id] = cur_acc[id].max(acc_out[prow + id]);
+            cur_rsa[id] = cur_rsa[id].max(rsa_out[prow + id]);
+          }
+        }
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          let inst = &kernel.instructions[idx];
+          let (acc_hit, rsa_clobber) = if inst.opcode != "wgmma" {
+            let ah = sr.inst_uses(idx).iter().any(|&u| cur_acc[u as usize] != 0)
+              || sr.inst_defs(idx).iter().any(|&d| cur_acc[(d >> 1) as usize] != 0);
+            let rc = sr.inst_defs(idx).iter().any(|&d| cur_rsa[(d >> 1) as usize] != 0);
+            (ah, rc)
+          } else if inst.has_mod("mma_async") {
+            // Same-accumulator `d -> d` accumulation is valid, but reading an in-flight acc in operands 1+
+            // (e.g. RS operand A / metadata) or writing an in-flight RS-A/metadata reg as `d` is illegal.
+            let sc = kernel.inst_scopes[idx];
+            let mut ah = false;
+            for op in inst.operands.iter().skip(1) {
+              op.for_each_reg(|r| {
+                if sr.lookup(r, sc).is_some_and(|id| cur_acc[id] != 0) {
+                  ah = true;
+                }
+              });
+            }
+            let rc = sr.inst_defs(idx).iter().any(|&d| cur_rsa[(d >> 1) as usize] != 0);
+            (ah, rc)
+          } else {
+            (false, false)
+          };
+          if acc_hit || rsa_clobber {
+            let detail = if acc_hit {
+              "Instruction reads or writes a wgmma.mma_async accumulator register while the async warpgroup MMA is still in-flight (not yet drained by wgmma.wait_group), causing silent data corruption."
+            } else {
+              "Instruction overwrites an RS-mode wgmma.mma_async operand-A or sparse metadata register while the async warpgroup MMA is still reading it (not yet drained by wgmma.wait_group), causing silent data corruption."
+            };
+            out.push(Finding::at_inst(
+              self.id(),
+              Severity::Reject,
+              kernel,
+              inst,
+              1,
+              detail,
+              "Wait for the in-flight warpgroup MMA group (`wgmma.wait_group.sync.aligned 0` or matching pipeline depth) before reading/writing accumulator or overwriting RS operand-A/metadata registers.",
+            ));
+            return out;
+          }
+          step_wgmma_regs(idx, &mut cur_acc, &mut cur_rsa);
+        }
+      }
+    }
+
     for lp in &kernel.loops {
       let mut lp_mmas = 0usize;
       let mut lp_fences = 0usize;
@@ -977,13 +1126,284 @@ impl Rule for Tcgen05SyncHazardRule {
         }];
       }
     }
+
+    // 4. CFG register live-range hazards for async `tcgen05.ld` dsts and `tcgen05.st` data srcs.
+    // Monotone 3-bit state per reg: bit 0 = raw unwaited ld, bit 1 = RMW ld->st (cleared by wait::st), bit 2 = unwaited st src.
+    let sr = &kernel.scoped_regs;
+    let num_regs = sr.num_regs;
+    let nb = kernel.blocks.len();
+    if (!tmem_lds.is_empty() || !tmem_sts.is_empty()) && num_regs > 0 && nb > 0 {
+      let step_tmem_regs = |idx: usize, st: &mut [u8]| {
+        let inst = &kernel.instructions[idx];
+        if !matches!(inst.opcode, "tcgen05" | "tcgen06") {
+          return;
+        }
+        if inst.has_mod("ld") {
+          for &packed in sr.inst_defs(idx) {
+            st[(packed >> 1) as usize] |= 1;
+          }
+        } else if inst.has_mod("st") {
+          // Only mark data payload operands (non-Mem operands 1+), never the `[taddr]` operand 0.
+          let sc = kernel.inst_scopes[idx];
+          for op in inst.operands.iter().skip(1) {
+            if !matches!(op, Operand::Mem(_)) {
+              op.for_each_reg(|r| {
+                if let Some(id) = sr.lookup(r, sc) {
+                  let s = st[id];
+                  st[id] = if (s & 1) != 0 { (s & !1) | 2 | 4 } else { s | 4 };
+                }
+              });
+            }
+          }
+        } else if inst.has_exact_mod("wait::ld") {
+          for s in st.iter_mut() {
+            *s &= !3;
+          }
+        } else if inst.has_exact_mod("wait::st") {
+          for s in st.iter_mut() {
+            *s &= !6;
+          }
+        }
+      };
+
+      let mut state_out = vec![0u8; nb * num_regs];
+      let mut cur = vec![0u8; num_regs];
+      let mut dirty = vec![true; nb];
+      let max_iters = nb.saturating_mul(4).max(32);
+      for _ in 0..max_iters {
+        let mut any_changed = false;
+        for &bid in &kernel.rpo {
+          if !dirty[bid] {
+            continue;
+          }
+          dirty[bid] = false;
+          cur.fill(0);
+          for &p in &kernel.blocks[bid].preds {
+            let prow = p * num_regs;
+            for id in 0..num_regs {
+              cur[id] |= state_out[prow + id];
+            }
+          }
+          for idx in kernel.blocks[bid].inst_range.clone() {
+            step_tmem_regs(idx, &mut cur);
+          }
+          let row = bid * num_regs;
+          if cur[..] != state_out[row..row + num_regs] {
+            state_out[row..row + num_regs].copy_from_slice(&cur);
+            any_changed = true;
+            for &s in &kernel.blocks[bid].succs {
+              dirty[s] = true;
+            }
+          }
+        }
+        if !any_changed {
+          break;
+        }
+      }
+
+      for &bid in &kernel.rpo {
+        cur.fill(0);
+        for &p in &kernel.blocks[bid].preds {
+          let prow = p * num_regs;
+          for id in 0..num_regs {
+            cur[id] |= state_out[prow + id];
+          }
+        }
+        for idx in kernel.blocks[bid].inst_range.clone() {
+          let inst = &kernel.instructions[idx];
+          let is_tmem_st = matches!(inst.opcode, "tcgen05" | "tcgen06") && inst.has_mod("st");
+          let ld_hit = if is_tmem_st {
+            // Valid in-place RMW (`tcgen05.ld` -> `tcgen05.st` -> `wait::st`) reads payload operands 1+,
+            // but `[taddr]` (operand 0) and any predicate still cannot read an unawaited `tcgen05.ld`.
+            let sc = kernel.inst_scopes[idx];
+            let mut hit = sr.inst_pred_id[idx] != u32::MAX && (cur[sr.inst_pred_id[idx] as usize] & 3) != 0;
+            if let Some(op0) = inst.operands.first() {
+              op0.for_each_reg(|r| {
+                if sr.lookup(r, sc).is_some_and(|id| (cur[id] & 3) != 0) {
+                  hit = true;
+                }
+              });
+            }
+            hit
+          } else {
+            sr.inst_uses(idx).iter().any(|&u| (cur[u as usize] & 3) != 0)
+              || sr.inst_defs(idx).iter().any(|&d| (cur[(d >> 1) as usize] & 3) != 0)
+          };
+          let st_clobber = sr.inst_defs(idx).iter().any(|&d| (cur[(d >> 1) as usize] & 4) != 0);
+          if ld_hit || st_clobber {
+            let (why, fix) = if ld_hit {
+              (
+                "Instruction accesses a tcgen05.ld / tcgen06.ld destination register before tcgen05.wait::ld completes, racing with asynchronous TMEM load writeback.",
+                "Insert `tcgen05.wait::ld.sync.aligned` (plgpu.wait_load_tmem()) before reading or overwriting TMEM-loaded registers.",
+              )
+            } else {
+              (
+                "Instruction overwrites a tcgen05.st / tcgen06.st source register before tcgen05.wait::st completes, racing with asynchronous TMEM store reads.",
+                "Insert `tcgen05.wait::st.sync.aligned` before overwriting registers passed to async TMEM stores.",
+              )
+            };
+            return vec![Finding::at_inst(self.id(), Severity::Reject, kernel, inst, 1, why, fix)];
+          }
+          step_tmem_regs(idx, &mut cur);
+        }
+      }
+    }
     Vec::new()
+  }
+}
+
+/// Rejects Hopper/Blackwell/Rubin single-thread async ops (`cp.async.bulk*`, `tcgen05`/`tcgen06`
+/// `.mma`/`.cp`/`.commit`/`.shift`, `mbarrier.arrive.expect_tx`) issued without `elect.sync` or
+/// single-lane guarding, and flags TMA mbarrier loads missing `mbarrier.*expect_tx`.
+pub struct TmaTcgenSingleThreadIssueRule;
+
+fn is_single_thread_async_op(inst: &Instruction<'_>) -> bool {
+  (inst.is_tma() && !inst.has_mod("commit_group") && !inst.has_mod("wait_group") && !inst.has_mod("prefetch"))
+    || (matches!(inst.opcode, "tcgen05" | "tcgen06")
+      && (inst.has_mod("mma") || inst.has_mod("cp") || inst.has_mod("commit") || inst.has_mod("shift")))
+    || (inst.opcode == "mbarrier" && inst.has_mod("expect_tx"))
+}
+
+impl Rule for TmaTcgenSingleThreadIssueRule {
+  fn id(&self) -> &str {
+    "tma-tcgen-single-thread-issue"
+  }
+  fn summary(&self) -> &str {
+    "Rejects TMA, tcgen05/tcgen06 mma/cp/commit/shift, or mbarrier.expect_tx issued without elect.sync/lane guard or missing expect_tx"
+  }
+  fn default_severity(&self) -> Severity {
+    Severity::Reject
+  }
+  fn min_sm(&self) -> u32 {
+    90
+  }
+  fn is_memory_or_pipeline(&self) -> bool {
+    true
+  }
+
+  fn check(&self, kernel: &KernelIr<'_>, _ctx: &ArchContext) -> Vec<Finding> {
+    if !kernel.is_entry || kernel.blocks.is_empty() || kernel.instructions.is_empty() {
+      return Vec::new();
+    }
+    // Gate on full compiled entry kernels (`ld.param`) so minimal synthetic PTX snippets do not false-fail.
+    let has_ld_param = kernel.instructions.iter().any(|i| i.opcode == "ld" && i.state_space == StateSpace::Param);
+    if !has_ld_param {
+      return Vec::new();
+    }
+    let has_target = kernel.instructions.iter().any(is_single_thread_async_op);
+    if !has_target {
+      return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    // 1. TMA / bulk copies using `mbarrier::complete_tx::bytes` require `mbarrier.*expect_tx`.
+    let tma_mbar_loads: Vec<&Instruction<'_>> = kernel
+      .instructions
+      .iter()
+      .filter(|i| i.is_tma() && i.has_mod("mbarrier::complete_tx::bytes"))
+      .collect();
+    if let Some(&first_tma) = tma_mbar_loads.first() {
+      let has_expect_tx = kernel
+        .instructions
+        .iter()
+        .any(|i| i.opcode == "mbarrier" && i.has_mod("expect_tx"));
+      if !has_expect_tx {
+        out.push(Finding::at_inst(
+          self.id(),
+          Severity::Reject,
+          kernel,
+          first_tma,
+          tma_mbar_loads.len(),
+          "TMA bulk copy uses `.mbarrier::complete_tx::bytes` but the kernel has no `mbarrier.arrive.expect_tx` / `mbarrier.expect_tx`; mbarrier waits will either hang or return before data arrives.",
+          "Arm the destination mbarrier with `mbarrier.arrive.expect_tx` (from the single elected leader thread) matching the TMA transfer byte count.",
+        ));
+      }
+    }
+
+    // 2. Every single-thread async op must be lane-guarded (direct divergent pred or divergent branch,
+    //    or cooperative `mbarrier.*expect_tx` passing 0 or a lane-divergent tx_count via `selp`).
+    if kernel.directives.threads_per_cta() == Some(1) {
+      return out;
+    }
+    let div = crate::rules::correctness::compute_lane_divergence(kernel);
+    let nb = kernel.blocks.len();
+    if nb > 512 && !div.div_branch_blocks.is_empty() {
+      return out;
+    }
+    let mut lane_guarded = vec![false; nb];
+    if !div.div_branch_blocks.is_empty() {
+      let (pdom, bwords) = crate::rules::correctness::compute_post_dominators(kernel);
+      let mut visited_gen = vec![0u32; nb];
+      let mut cur_gen = 0u32;
+      let mut stack = Vec::new();
+      for &(b, _) in &div.div_branch_blocks {
+        let brow = b * bwords;
+        cur_gen += 1;
+        stack.clear();
+        for &s in &kernel.blocks[b].succs {
+          if s != b && (pdom[brow + s / 64] & (1u64 << (s % 64))) == 0 && visited_gen[s] != cur_gen {
+            visited_gen[s] = cur_gen;
+            stack.push(s);
+          }
+        }
+        while let Some(c) = stack.pop() {
+          lane_guarded[c] = true;
+          for &ns in &kernel.blocks[c].succs {
+            if ns != b && (pdom[brow + ns / 64] & (1u64 << (ns % 64))) == 0 && visited_gen[ns] != cur_gen {
+              visited_gen[ns] = cur_gen;
+              stack.push(ns);
+            }
+          }
+        }
+      }
+    }
+
+    let has_per_thread_async_tx = kernel
+      .instructions
+      .iter()
+      .any(|i| matches!(i.opcode, "st" | "red") && i.has_mod("async") && i.has_mod("mbarrier::complete_tx::bytes"));
+    let mut first_bad: Option<&Instruction<'_>> = None;
+    let mut bad_count = 0usize;
+    for &bid in &kernel.rpo {
+      if lane_guarded[bid] {
+        continue;
+      }
+      for idx in kernel.blocks[bid].inst_range.clone() {
+        let inst = &kernel.instructions[idx];
+        let coop_expect_tx = inst.opcode == "mbarrier"
+          && inst.has_mod("expect_tx")
+          && (has_per_thread_async_tx
+            || div.inst_expect_tx_div[idx]
+            || inst.operands.last().and_then(Operand::as_i64) == Some(0));
+        if is_single_thread_async_op(inst) && !div.inst_pred_is_div[idx] && !coop_expect_tx {
+          bad_count += 1;
+          if first_bad.is_none() {
+            first_bad = Some(inst);
+          }
+        }
+      }
+    }
+    if let Some(inst) = first_bad {
+      out.push(Finding::at_inst(
+        self.id(),
+        Severity::Reject,
+        kernel,
+        inst,
+        bad_count,
+        format!(
+          "Single-thread async op '{}' is issued without `elect.sync` or single-lane guarding, causing all 32 warp lanes to submit 32x duplicate TMA/tcgen/expect_tx transactions (hanging mbarriers or corrupting accumulation).",
+          inst.raw_opcode
+        ),
+        "Guard TMA, tcgen05/tcgen06 mma/cp/commit/shift, and mbarrier.arrive.expect_tx with `elect.sync _|%p, -1; @%p ...` (or a single-lane branch / cooperative 0-vs-bytes selp).",
+      ));
+    }
+    out
   }
 }
 
 /// Backward CFG reachability: true if every `gen_fn` instruction can reach some `target_fn`
 /// instruction (either later in the same block or in a reachable successor block).
-fn every_gen_can_reach<'a, G, T>(kernel: &KernelIr<'a>, gen_fn: G, target_fn: T) -> bool
+pub(crate) fn every_gen_can_reach<'a, G, T>(kernel: &KernelIr<'a>, gen_fn: G, target_fn: T) -> bool
 where
   G: Fn(&Instruction<'a>) -> bool,
   T: Fn(&Instruction<'a>) -> bool,
@@ -1114,7 +1534,7 @@ fn tmem_ld_release_status(kernel: &KernelIr<'_>) -> (bool, bool) {
 
 /// Forward CFG reachability: true if some `gen_fn` instruction can reach a normal kernel exit block
 /// without passing through a `kill_fn` instruction along that path.
-fn reaches_exit_without<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K) -> bool
+pub(crate) fn reaches_exit_without<'a, G, K>(kernel: &KernelIr<'a>, gen_fn: G, kill_fn: K) -> bool
 where
   G: Fn(&Instruction<'a>) -> bool,
   K: Fn(&Instruction<'a>) -> bool,

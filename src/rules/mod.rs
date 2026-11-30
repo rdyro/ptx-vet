@@ -182,9 +182,11 @@ pub fn default_rules() -> Vec<Box<dyn Rule>> {
     Box::new(memory::SerializingAtomicsRule),
     Box::new(tensor_core::WgmmaSyncHazardRule),
     Box::new(tensor_core::Tcgen05SyncHazardRule),
+    Box::new(tensor_core::TmaTcgenSingleThreadIssueRule),
     Box::new(tensor_core::LegacyMmaOnBlackwellDcRule),
     Box::new(memory::GenericAddrSpaceRule),
     Box::new(occupancy::RegisterPressureCliffRule),
+    Box::new(occupancy::TmemAndRegPoolLifecycleRule),
     Box::new(occupancy::SmemOptinOverflowRule),
     Box::new(occupancy::MissingLaunchBoundsRule),
     // Static PTX correctness & 32-lane warp SMEM layout/bank-conflict rules:
