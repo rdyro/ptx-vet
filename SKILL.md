@@ -37,7 +37,9 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
    ptx-vet --warp-report --warp 0 kernel.ptx
    ptx-vet --tc-report --warp 0 kernel.ptx
    ptx-vet --stage-report kernel.ptx
+   ptx-vet --ptxas --reg-report --warp-report kernel.ptx  # composable single-pass run
    ```
+   - Report flags (`--reg-report`, `--warp-report`, `--tc-report`, `--stage-report`) compose with `--ptxas`, `--deny-warnings`, `--rules`, and with each other in one pass.
    - `--warp-report` inspects every `ld.shared`, `st.shared`, `ldmatrix`, and `stmatrix` in the warp, reporting exact wavefront counts (`1-way` = conflict-free, `8-way` = 8x SMEM stall) and misaligned lanes (use `--warp 4` for warp-specialized consumer warpgroups).
    - `--tc-report` checks `ldmatrix` -> `mma.sync` -> `stmatrix` fragment provenance, `.trans` consistency, and duplicate 8x8 SMEM subtiles (silent wrong-math bugs with no hardware trap).
    - `--stage-report` verifies `cp.async` prologue depth, `wait_group N` steady-state in-flight counts (catching iteration-2 no-op waits), and `bar.sync` / WAR barriers.
@@ -55,7 +57,7 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
    ```
    - Shells out to `ptxas -v -O3 -arch=<target>` (respects `PTXAS` env var).
    - Prints exact `ptxas: <N>r, <S>B/<L>B spill, <M>B[+<D>B dyn|+dyn] smem, <C> CTA(s)/SM (<O>% occ)` in the kernel header; pass `--dyn-smem <bytes>` or annotate kernels with `// @dyn_smem <bytes>` to fold `.extern .shared` allocations into SMEM occupancy and enforce `smem-optin-overflow`.
-   - Rejects with `ptxas-physical-spill` if `spill_stores > 0 || spill_loads > 0` (catches `ptxas` CSE register spills that virtual PTX liveness alone cannot see).
+   - Rejects with `ptxas-physical-spill` if `spill_stores > 0 || spill_loads > 0` (catches `ptxas` CSE register spills that virtual PTX liveness alone cannot see) and emits `ptxas-assemble-error` on `ptxas` assembly failure while preserving all static findings.
    - Use `--allow ptxas-physical-spill` only when intentionally inspecting stats while debugging a spilling kernel.
 
 6. **Real GPU correctness oracle + microbenchmark**:
@@ -64,10 +66,10 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
 
 ## 2. Choosing Profiles and Flags
 
-- `--profile default` (default): `core` + `ml` rules for ML / Tensor Core / Mosaic GPU kernels.
-- `--profile memory`: memory, pipeline, spill, and occupancy checks for bandwidth-bound elementwise/norm/reduction kernels.
-- `--profile scientific`: `core` rules only (allows intentional FP64, exact IEEE `div.rn`/`sqrt.rn`, and scalar FMA solvers while still rejecting spills, bank conflicts, int div/rem, and sync hazards).
-- `--profile strict`: adds Hopper+/Blackwell architecture enforcement (`legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`).
+- `--profile default` (default): `core` + `ml` rules for ML / Tensor Core / Mosaic GPU kernels (includes `legacy-mma-on-blackwell-dc` on `sm_100a+`).
+- `--profile memory`: memory, pipeline, spill, TMEM/reg-pool, and occupancy checks for bandwidth-bound elementwise/norm/reduction kernels.
+- `--profile scientific`: `core` rules only (allows intentional FP64, exact IEEE `div.rn`/`sqrt.rn`, scalar FMA solvers, and `mma.sync` on Blackwell DC while still rejecting spills, bank conflicts, int div/rem, and sync hazards).
+- `--profile strict`: adds Hopper+ opt-in architecture enforcement (`legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`).
 - `--arch <target>`: override SM target (`a100`, `sm_80`, `ada`, `h100`, `sm_90a`, `b200`, `sm_100a`, `b300`, `sm_103a`, `rtx50`, `sm_120a`, `vr200`, `sm_107a`, `rubin`, `sm_130a`).
 - `--dyn-smem <bytes>`: specify runtime dynamic `.extern .shared` allocation per CTA (overrides `// @dyn_smem <bytes>`) for `smem-optin-overflow`, `--ptxas`, and `--reg-report`.
 - `--allow <ids>`, `--enable <ids>`, `--only <ids>`: fine-grained rule control.
@@ -79,13 +81,15 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
 When `ptx-vet` rejects a kernel, fix the root cause in this priority order:
 
 1. **Correctness & Safety (never suppress)**:
-   - `ptx-syntax-invalid`: `.extern .shared` inside `.entry`/`.func` or immediate operands on packed `.f16x2`/`.bf16x2` instructions.
+   - `ptx-syntax-invalid` / `ptxas-assemble-error`: `.extern .shared` inside `.entry`/`.func`, immediate operands on packed `.f16x2`/`.bf16x2` instructions, or `ptxas` assembly failures.
    - `reg-def-use-safety`: undeclared or uninitialized register read on some CFG path.
+   - `gmem-256b-legality`: 256-bit global `ld`/`st` (`.v8`/`.v4.b64`/`.v2.b128`) on `< sm_100` or PTX `< 8.8`, or provably `< 32B`-aligned pointer.
    - `divergent-sync-hazard`: `bar.sync` / `barrier.sync` / `bar.warp.sync` reachable under lane-divergent branch (`%tid` / `%laneid`).
    - `named-barrier-invalid`: static or dynamic named barrier ID outside `0..=15`, partial-CTA aliasing barrier `0`, or invalid arrival thread count.
-   - `tma-store-ordering-hazard`: missing `fence.proxy.async.shared::cta` before `cp.async.bulk.tensor` SMEM->GMEM.
+   - `tma-store-ordering-hazard` / `tma-tcgen-single-thread-issue`: missing `fence.proxy.async.shared::cta` before TMA SMEM->GMEM store, unguarded single-thread TMA/`tcgen05`/`tcgen06`/`mbarrier.expect_tx`, or TMA `complete_tx::bytes` missing `expect_tx`.
    - `smem-static-oob` / `smem-optin-overflow`: constant SMEM access past `.shared` bounds or static + dynamic SMEM exceeding target SM opt-in limit.
-   - `wgmma-sync-hazard` / `tcgen05-sync-hazard`: missing `fence` / `commit_group` / `wait_group` / `mbarrier` sync around async MMA.
+   - `wgmma-sync-hazard` / `tcgen05-sync-hazard`: missing `fence` / `commit_group` / `wait_group` / `mbarrier` / `wait::ld` / `wait::st` sync or in-flight async MMA register live-range hazards.
+   - `tmem-and-reg-pool-lifecycle`: TMEM `alloc`/`dealloc` leaks or non-power-of-2 column counts (`32..=512`), or `setmaxnreg` warpgroup/64K CTA register-pool deadlocks.
 
 2. **Physical Spills & Register Cliffs (`local-mem-spill`, `register-pressure-cliff`, `ptxas-physical-spill`)**:
    - Check `--ptxas` first to see exact physical registers vs `.maxnreg` and spill bytes.

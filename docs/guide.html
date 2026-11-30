@@ -849,12 +849,12 @@ details.aside > div { margin-top: 0.55rem; font-size: 0.92rem; }
       <a class="book-title" href="#intro">PTX Verification in Practice</a>
       <button class="btn btn-sm sidebar-close" id="closeMenuBtn" aria-label="Close chapters">Close</button>
     </div>
-    <p class="book-sub">A concise guide to <code>ptx-vet</code>, its 41 rules, and analysis tools</p>
+    <p class="book-sub">A concise guide to <code>ptx-vet</code>, its 46 rules, and analysis tools</p>
     <ul class="toc-list">
       <li><a class="toc-link active" href="#intro"><span class="toc-num">0.</span>Preface</a></li>
       <li><a class="toc-link" href="#architecture"><span class="toc-num">1.</span>How ptx-vet Works</a></li>
       <li><a class="toc-link" href="#profiles"><span class="toc-num">2.</span>Profiles &amp; Architectures</a></li>
-      <li><a class="toc-link" href="#rules"><span class="toc-num">3.</span>The 41 Built-In Rules</a></li>
+      <li><a class="toc-link" href="#rules"><span class="toc-num">3.</span>The 46 Built-In Rules</a></li>
       <li><a class="toc-link" href="#warp-sim"><span class="toc-num">4.</span>SMEM Bank &amp; Stage Lab</a></li>
       <li><a class="toc-link" href="#custom-rules"><span class="toc-num">5.</span>Adding New Rules</a></li>
       <li><a class="toc-link" href="#case-study"><span class="toc-num">6.</span>Case Study: 6.32x GEMM</a></li>
@@ -878,7 +878,7 @@ details.aside > div { margin-top: 0.55rem; font-size: 0.92rem; }
         </p>
 
         <div class="meta-strip" aria-label="Tool summary">
-          <div class="meta-cell"><div class="meta-val">40 + 1 rules</div><div class="meta-lbl">Static IR + <span class="term" data-term="ptxas"><code>--ptxas</code></span></div></div>
+          <div class="meta-cell"><div class="meta-val">44 + 2 rules</div><div class="meta-lbl">Static IR + <span class="term" data-term="ptxas"><code>--ptxas</code></span></div></div>
           <div class="meta-cell"><div class="meta-val">sm_75..130a</div><div class="meta-lbl">Turing through Rubin</div></div>
           <div class="meta-cell"><div class="meta-val">6 CLI modes</div><div class="meta-lbl">Warp, reg, TC, stage, alloc, diff</div></div>
           <div class="meta-cell"><div class="meta-val">0 crates</div><div class="meta-lbl">Zero-recompile TOML rules</div></div>
@@ -923,14 +923,15 @@ details.aside > div { margin-top: 0.55rem; font-size: 0.92rem; }
           <summary>The inner loop &amp; analysis modes (CLI and JSON)</summary>
           <div>
             <p style="margin-bottom:0.5rem">Run static checks first, inspect live registers, <span class="term" data-term="fragment">TC fragments</span>, and <span class="term" data-term="stage-ring">async stage rings</span>, compact virtual regs via <span class="term" data-term="graph-coloring">graph coloring</span>, prove 32-<span class="term" data-term="lane">lane</span> layout equivalence across edits (accepts <code>-</code> stdin), and confirm zero physical <span class="term" data-term="spill">spills</span> with <span class="term" data-term="ptxas"><code>ptxas</code></span>:</p>
-            <pre><code>ptx-vet kernel.ptx                                     # 1. 40 sub-ms static rules (exit 0/1/2)
-ptx-vet --reg-report --dyn-smem 98304 kernel.ptx       # 2. Live-reg heatmap, spill culprits &amp; SMEM/reg cliffs
-ptx-vet --alloc-regs kernel.ptx | ptx-vet --ptxas -    # 3. Graph-color named regs &amp; verify via ptxas
-ptx-vet --tc-report --warp 0 kernel.ptx                # 4. Symbolic ldmatrix/mma/stmatrix map
-ptx-vet --stage-report kernel.ptx                      # 5. SMEM cp.async/barrier stage-ring timeline
-ptx-vet --warp-report --warp 0 kernel.ptx              # 6. Exact 32-lane SMEM bank ways
-ptx-vet --diff-layout edited.ptx --warp 0 orig.ptx     # 7. Byte-level layout proof (or `-` stdin)
-ptx-vet -j 8 --ptxas --dyn-smem 98304 --json *.ptx     # 8. Parallel sweep + dyn SMEM + ptxas JSON
+            <pre><code>ptx-vet kernel.ptx                                     # 1. 44 sub-ms static rules (exit 0/1/2)
+ptx-vet --ptxas --reg-report --warp-report kernel.ptx  # 2. Composable vet + ptxas + reg/warp reports in 1 pass
+ptx-vet --reg-report --dyn-smem 98304 kernel.ptx       # 3. Live-reg heatmap, spill culprits &amp; SMEM/reg cliffs
+ptx-vet --alloc-regs kernel.ptx | ptx-vet --ptxas -    # 4. Graph-color named regs &amp; verify via ptxas
+ptx-vet --tc-report --warp 0 kernel.ptx                # 5. Symbolic ldmatrix/mma/stmatrix map
+ptx-vet --stage-report kernel.ptx                      # 6. SMEM cp.async/barrier stage-ring timeline
+ptx-vet --warp-report --warp 0 kernel.ptx              # 7. Exact 32-lane SMEM bank ways
+ptx-vet --diff-layout edited.ptx --warp 0 orig.ptx     # 8. Byte-level layout proof (or `-` stdin)
+ptx-vet -j 8 --ptxas --dyn-smem 98304 --json *.ptx     # 9. Parallel sweep + dyn SMEM + ptxas JSON
 nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile scientific --ptxas solver.ptx</code></pre>
           </div>
         </details>
@@ -964,9 +965,9 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
         </div>
       </section>
 
-      <!-- 3. THE 41 BUILT-IN RULES -->
+      <!-- 3. THE 46 BUILT-IN RULES -->
       <section id="rules">
-        <h2><span class="ch-num">3.</span>The 41 Built-In Rules</h2>
+        <h2><span class="ch-num">3.</span>The 46 Built-In Rules</h2>
         <p>
           Each rule targets a concrete stall or race across <span class="term" data-term="ldmatrix">ldmatrix</span>,
           <span class="term" data-term="tma">TMA</span>, <span class="term" data-term="wgmma">WGMMA</span>,
@@ -976,7 +977,7 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
         </p>
 
         <div class="rule-toolbar">
-          <input class="input-search" id="ruleSearch" type="search" placeholder="Filter all 41 rules by ID, opcode, or concept (e.g. wgmma, spill, barrier, smem, ftz, syntax, tcgen05)...">
+          <input class="input-search" id="ruleSearch" type="search" placeholder="Filter all 46 rules by ID, opcode, or concept (e.g. wgmma, spill, barrier, smem, v8, tmem, tcgen05)...">
           <div class="filter-row">
             <div class="filter-groups">
               <div class="tab-group" id="catFilter"></div>
@@ -1193,7 +1194,7 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
       </section>
 
       <footer class="colophon">
-        <span>PTX Verification in Practice &middot; Companion guide to <code>ptx-vet</code> (40 static IR rules + <code>--ptxas</code>)</span>
+        <span>PTX Verification in Practice &middot; Companion guide to <code>ptx-vet</code> (44 static IR rules + <code>--ptxas</code>)</span>
         <span>Hover or click any dotted term for a hardware footnote</span>
       </footer>
 
@@ -1506,12 +1507,12 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
     { name: '4. Warp & TC Sim', title: '4. 32-Lane Warp, TC Fragment & Stage Sim', file: 'src/warp_sim/, src/tc_layout.rs, src/stage_timeline.rs',
       out: 'Backward-sliced, 3-valued branch-narrowed 32-{lane|lane} SMEM evaluator (`--warp-report`, 2-thread `--diff-layout`), Tensor Core {fragment|fragment} provenance (`--tc-report`), and {stage-ring|async stage-ring} timelines (`--stage-report`).',
       why: 'Tracks separate `may`/`must` lane execution masks across branches and `elect.sync` to prove exact SMEM {wavefront|bank wavefronts}, layout equivalence, `.trans`/subtile integrity, and `cp.async` ring safety.' },
-    { name: '5. Rules', title: '5. 40 Static + Declarative TOML Rules', file: 'src/rules/, reg_alloc, tc_layout, stage_timeline',
+    { name: '5. Rules', title: '5. 44 Static + Declarative TOML Rules', file: 'src/rules/, reg_alloc, tc_layout, stage_timeline',
       out: 'Deterministic findings sorted by severity, kernel, line, and rule ID. Zero-recompile `[[rule]]` TOML rules run on the exact same `KernelIr`.',
       why: 'Separates universal bugs (`core`), ML defaults (`ml`), and Hopper+/Blackwell opinionated architecture rules (`strict`).' },
     { name: '6. ptxas -v', title: '6. Optional ptxas -v Ground Truth', file: 'src/ptxas.rs',
       out: 'Physical registers, real {spill|spill} store/load bytes, static + dynamic SMEM (`--dyn-smem` / `// @dyn_smem`), active {cta|CTAs}/SM, and 4-{smsp|SMSP} hardware-accurate SM {occupancy|occupancy %}, overlapped in parallel with static vetting.',
-      why: 'Catches backend {ptxas|ptxas} CSE register spills and dynamic SMEM occupancy drops that virtual PTX liveness alone cannot see, rejecting non-zero spills via `ptxas-physical-spill`.' },
+      why: 'Catches backend {ptxas|ptxas} CSE register spills (`ptxas-physical-spill`) and assembly failures (`ptxas-assemble-error`) while preserving all static diagnostics.' },
   ];
   let activePipe = 0;
   function renderPipe() {
@@ -1538,9 +1539,9 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
     $('#pipeFlow .pipe-node.active')?.focus();
   });
 
-  /* ---------- Complete 41-Rule Ground Truth Catalog ---------- */
+  /* ---------- Complete 46-Rule Ground Truth Catalog ---------- */
   const RULES = [
-    /* Correctness & Warp Layout (12) */
+    /* Correctness & Warp Layout (13) */
     { id: 'ptx-syntax-invalid', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
       summary: 'Rejects ptxas-fatal PTX syntax mistakes (.extern .shared inside .entry/.func, immediates on packed .f16x2/.bf16x2 ops)',
       why: 'Placing `.extern .shared` inside a kernel body or passing immediate numeric constants to packed `.f16x2`/`.bf16x2` ops always aborts {ptxas|ptxas} with a syntax or argument-mismatch error.',
@@ -1684,6 +1685,18 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
       mgpuGood: `# Good: attach TilingTransform + SwizzleTransform(128)\ntr = (plgpu.TilingTransform((8, 64)), plgpu.SwizzleTransform(128))\na_smem = plgpu.SMEM((2, 64, 64), jnp.float16, transforms=tr)`,
       tritonBad: `# Bad: non-power-of-2 inner dim prevents swizzled SMEM\na = tl.load(a_ptr + rows[:, None] * 66 + cols[None, :])`,
       tritonGood: `# Good: power-of-2 tile stride enables Triton XOR swizzle\na = tl.load(a_ptr + rows[:, None] * 64 + cols[None, :])\nacc = tl.dot(a, b, acc)` },
+
+    { id: 'gmem-256b-legality', cat: 'correctness', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
+      summary: 'Rejects 256-bit global ld/st (.v8/.v4.b64/.v2.b128) on < sm_100 or PTX < 8.8 and provably < 32B-aligned addresses',
+      why: '256-bit (32-byte) global loads and stores require Blackwell (`sm_100+`) with PTX `>= 8.8` and strict 32-byte pointer alignment; violating the target/version fails {ptxas|ptxas}, and `< 32B` alignment traps with misaligned address faults on silicon.',
+      proof: 'Checks every `.v8`, `.v4.*64`, or `.v2.b128` global `ld`/`st` against target SM (`>= 100`) and `.version` (`>= 8.8`), then runs an orthogonal modular-alignment {cfg|CFG} lattice `(mod_p, rem, AlignTag, has_ptr)` across 64-bit `.entry` params, pointer arithmetic, `%tid`/`%laneid` strides, and loop induction steps to reject provably `< 32B`-aligned addresses.',
+      badLines: [2, 3], diag: 'REJECT [gmem-256b-legality] L3: 256-bit ld.global.v8.b32 address is provably misaligned (offset mod 32 = 16).',
+      badPtx: `.version 8.8  .target sm_100a\nadd.u64 %rd1, %rd0, 16; // 16B offset -> misaligned for 32B!\nld.global.v8.b32 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd1];`,
+      goodLines: [2, 3], goodPtx: `.version 8.8  .target sm_100a\nadd.u64 %rd1, %rd0, 32; // 32B-aligned offset on sm_100a+ PTX 8.8+\nld.global.L1::no_allocate.v8.b32 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd1];`,
+      mgpuBad: `# Bad: 256-bit inline load on sm_90a or at a 16B-aligned pointer\nllvm.inline_asm(..., "ld.global.v8.b32 {...}, [$0+16];")`,
+      mgpuGood: `# Good: gate .v8 on sm_100+ / PTX 8.8+ with 32B-aligned base + stride\nllvm.inline_asm(..., "ld.global.L1::no_allocate.v8.b32 {...}, [$0+32];")`,
+      tritonBad: `# Bad: inline PTX .v8 load at 16B stride traps with misaligned fault\ntl.inline_asm_elementwise("ld.global.v8.b32 {...}, [$0+16];", ...)`,
+      tritonGood: `# Good: enforce 32B alignment (tl.multiple_of(ptr, 8) for f32) on sm_100+\nptr = tl.multiple_of(ptr, 8)  # 32-byte aligned on Blackwell` },
 
     /* Memory & Staging (8) */
     { id: 'local-mem-spill', cat: 'memory', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
@@ -1831,7 +1844,7 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
       tritonBad: `# Triton balances cp.async FIFO depth automatically; hand-edited\n# PTX rings with off-by-one wait_group N trigger this race.`,
       tritonGood: `# Good: verify steady-state ring depth with --stage-report\n# ptx-vet --stage-report kernel.ptx` },
 
-    /* Tensor Cores (6) */
+    /* Tensor Cores (8) */
     { id: 'tc-fragment-mismatch', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 0, memPipe: false,
       summary: 'Verifies ldmatrix/mma.sync/stmatrix fragment provenance, .trans consistency, and distinct subtile mapping',
       why: 'Copy-pasted {fragment|fragment} registers, mixed `.trans` polarity in one `mma.sync` operand, or duplicate 8x8 {ldmatrix|ldmatrix/stmatrix} subtiles silently corrupt GEMM outputs with zero runtime traps.',
@@ -1871,7 +1884,7 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
     { id: 'f32-fma-loop-missed-tc', cat: 'tensor', sev: 'reject', tier: 'ml', minSm: 0, memPipe: false,
       summary: 'Rejects dense inner-loop floating-point FMA accumulation that missed Tensor Cores',
       why: 'Running matrix-like high-reuse FMA loops on CUDA cores forfeits 8x-32x Tensor Core throughput.',
-      proof: 'Counts reg-reg FP FMAs vs loaded lanes (recognizing BF16/FP16 and INT4 nibble unpack via `prmt` + `lop3`/`shr 4`); requires `>1` FMA/load reuse so 1D RMSNorm, INT4 weight-only GEMV, and bs=1 FlashDecoding never false-trigger. Disabled in `--profile scientific`.',
+      proof: 'Counts accumulating reg-reg FP FMAs (excluding non-accumulating dequant FMAs) vs loaded lanes (recognizing BF16/FP16 and INT4 nibble unpack via `prmt` or dataflow-tied `ld.global -> shr 4 / lop3 -> FP`); requires `>1` FMA/load reuse so 1D RMSNorm, INT4 weight-only GEMV, and bs=1 FlashDecoding never false-trigger. Disabled in `--profile scientific`.',
       badLines: [2, 3], diag: 'REJECT [f32-fma-loop-missed-tc] L2: Inner loop executes 16 accumulating FMA lanes with zero Tensor Core ops.',
       badPtx: `$L_k:\n  fma.rn.f32 %f0, %f8, %f9, %f0;   // x16 matrix-like FMAs\n  fma.rn.f32 %f1, %f8, %f10, %f1;  // >2 FMAs per loaded elem\n  @%p0 bra $L_k;`,
       goodLines: [2, 3], goodPtx: `$L_k:\n  mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32\n    {%f0,%f1,%f2,%f3},{%r0,%r1,%r2,%r3},{%r4,%r5},{%f0,%f1,%f2,%f3};\n  @%p0 bra $L_k;`,
@@ -1882,8 +1895,8 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
 
     { id: 'wgmma-sync-hazard', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 90, memPipe: false,
       summary: 'Detects missing/unordered wgmma fence/commit/wait or back-to-back over-fenced wgmma.fence per MMA',
-      why: 'Missing `wgmma.fence` or trailing `commit_group` + `wait_group 0` causes async register races; fencing every {wgmma|WGMMA} blocks group pipelining.',
-      proof: '{cfg|CFG} reachability verifies fence before every `wgmma.mma_async`, forward bitmask dataflow verifies commit + `wait_group 0` before exit, and loop ratio warns on `>=3` over-fenced MMAs.',
+      why: 'Missing `wgmma.fence` or trailing `commit_group` + `wait_group 0`, or reading/overwriting in-flight accumulator, RS operand-A, or sparse `.sp` metadata registers before `wait_group` retires them, causes silent async register corruption; fencing every {wgmma|WGMMA} blocks group pipelining.',
+      proof: '{cfg|CFG} reachability verifies fence before every `wgmma.mma_async` and commit + `wait_group 0` before exit; a 16-depth `u8` CFG dataflow lattice tracks in-flight accumulator, RS operand-A, sparse `.sp` metadata `e`, and cross-`wgmma` hazards across `commit_group`/`wait_group N`; loop ratio warns on `>=3` over-fenced MMAs.',
       badLines: [2, 5], diag: 'REJECT [wgmma-sync-hazard] L2: wgmma.mma_async missing preceding wgmma.fence and trailing wait_group 0.',
       badPtx: `$L_k:\n  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16\n    {%f0,%f1,%f2,%f3}, %rd0, %rd1, 1,1,1,0,0;\n  @%p0 bra $L_k;\n  ret; // undrained wgmma!`,
       goodLines: [2, 5, 6, 8], goodPtx: `$L_k:\n  wgmma.fence.sync.aligned;\n  wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16\n    {%f0,%f1,%f2,%f3}, %rd0, %rd1, 1,1,1,0,0;\n  wgmma.commit_group.sync.aligned;\n  wgmma.wait_group.sync.aligned 1;\n  @%p0 bra $L_k;\n  wgmma.wait_group.sync.aligned 0;`,
@@ -1894,8 +1907,8 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
 
     { id: 'tcgen05-sync-hazard', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 100, memPipe: false,
       summary: 'Detects Blackwell/Rubin tcgen05/tcgen06 MMA kernels missing commit/mbarrier or wait::ld synchronization',
-      why: 'Async {tcgen05|UMMA} writes {tmem|TMEM}; reading TMEM before `tcgen05.commit` + {mbarrier|mbarrier} wait or releasing TMEM before `wait::ld`/`wait::st` races with hardware.',
-      proof: 'Backward {cfg|CFG} reachability checks MMA -> commit + `mbarrier` wait; forward may-dataflow verifies `tcgen05.ld` -> `wait::ld` and `tcgen05.st` -> `wait::st`.',
+      why: 'Async {tcgen05|UMMA} writes {tmem|TMEM}; reading TMEM before `tcgen05.commit` + {mbarrier|mbarrier} wait, releasing TMEM before `wait::ld`/`wait::st`, or touching `tcgen05.ld` dst / `tcgen05.st` payload registers before their wait retires races with hardware.',
+      proof: 'Backward {cfg|CFG} reachability checks MMA -> commit + `mbarrier` wait; forward may-dataflow verifies `tcgen05.ld` -> `wait::ld` and `tcgen05.st` -> `wait::st`, plus a monotone 3-bit `(raw_ld, rmw_ld, st)` register live-range pass that catches unwaited `.ld`/`.st` register hazards while allowing RMW `ld -> st -> wait::st`.',
       badLines: [4], diag: 'REJECT [tcgen05-sync-hazard] L4: tcgen05.ld lacks tcgen05.wait::ld before TMEM release or exit.',
       badPtx: `tcgen05.mma.cta_group::1.kind::f16 [%r2], %rd2, %rd3, %r3, %p2;\ntcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];\nmbarrier.try_wait.parity.shared.b64 %p1, [%r10], %r11;\ntcgen05.ld.sync.aligned.32x32b.x4.b32 {%r16,%r17,%r18,%r19}, [%r2]; // no wait::ld!`,
       goodLines: [5], goodPtx: `tcgen05.mma.cta_group::1.kind::f16 [%r2], %rd2, %rd3, %r3, %p2;\ntcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r10];\nmbarrier.try_wait.parity.shared.b64 %p1, [%r10], %r11;\ntcgen05.ld.sync.aligned.32x32b.x4.b32 {%r16,%r17,%r18,%r19}, [%r2];\ntcgen05.wait::ld.sync.aligned;`,
@@ -1903,6 +1916,30 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
       mgpuGood: `# Good: call wait_load_tmem() before releasing TMEM\nplgpu.tcgen05_mma(acc_tmem, a_s, b_s, bar)\nplgpu.barrier_wait(bar)\nacc = plgpu.async_load_tmem(acc_tmem)\nplgpu.wait_load_tmem()`,
       tritonBad: `# Bad (Gluon / Blackwell TMEM): reading TMEM before wait\nacc = tmem_acc.load()  # missing mbarrier_wait(mma_bar)`,
       tritonGood: `# Good (Triton/Gluon sm_100a): wait mbarrier then TMEM load\ntcgen05_mma(a, b, tmem_acc, mbar=bar)\nmbarrier_wait(bar); acc = tmem_acc.load()` },
+
+    { id: 'tma-tcgen-single-thread-issue', cat: 'tensor', sev: 'reject', tier: 'core', minSm: 90, memPipe: true,
+      summary: 'Rejects TMA, tcgen05/tcgen06 mma/cp/commit/shift, or mbarrier.expect_tx issued without elect.sync/lane guard or missing expect_tx',
+      why: 'Issuing {tma|TMA}, {tcgen05|tcgen05/tcgen06} `.mma`/`.cp`/`.commit`/`.shift`, or `mbarrier.expect_tx` from all 32 warp lanes fires 32x duplicate hardware operations (corrupting {mbarrier|mbarrier} tx counts or stalling the async queue); omitting `mbarrier.*expect_tx` on TMA `complete_tx::bytes` loads deadlocks `mbarrier.try_wait`.',
+      proof: 'Verifies compiled entry kernels guard single-thread async ops via `elect.sync` or lane/tid predicates/branches (exempting cooperative `selp` 0-byte `expect_tx`, per-thread `st.async`/`red.async`, and 1-thread CTAs) and pair TMA `mbarrier::complete_tx::bytes` with `mbarrier.*expect_tx`.',
+      badLines: [3, 4], diag: 'REJECT [tma-tcgen-single-thread-issue] L3: TMA issued without elect.sync/lane guard and kernel omits mbarrier.expect_tx.',
+      badPtx: `ld.param.u64 %rd0, [tmap];\n// All 32 warp lanes issue TMA without elect.sync or expect_tx!\ncp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes\n  [%r_s], [%rd0, {%r0,%r1}], [%r_bar];`,
+      goodLines: [2, 3, 4, 5], goodPtx: `ld.param.u64 %rd0, [tmap];\nelect.sync _|%p0, 0xffffffff;\n@%p0 mbarrier.arrive.expect_tx.shared.b64 _, [%r_bar], 8192;\n@%p0 cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes\n  [%r_s], [%rd0, {%r0,%r1}], [%r_bar];`,
+      mgpuBad: `# Bad: raw inline PTX TMA / tcgen05.mma executed by every lane\nllvm.inline_asm(..., "cp.async.bulk.tensor.2d... [$0], [$1, ...], [$2];")`,
+      mgpuGood: `# Good: plgpu.copy_gmem_to_smem / tcgen05_mma emit elect.sync + expect_tx\nplgpu.copy_gmem_to_smem(a_gmem, a_smem, bar)`,
+      tritonBad: `# Bad: raw PTX TMA / tcgen05 inline_asm without elect.sync guard\n# (or TMA load missing mbarrier.arrive.expect_tx)`,
+      tritonGood: `# Good: descriptor loads and Gluon tcgen05_mma guard issue to 1 lane\na = tl._experimental_descriptor_load(a_desc, [m, k], [BM, BK], tl.bfloat16)` },
+
+    { id: 'legacy-mma-on-blackwell-dc', cat: 'tensor', sev: 'warn', tier: 'ml', minSm: 100, memPipe: false,
+      summary: 'Flags warp-level mma.sync on Blackwell DC/Rubin (sm_100a+) where tcgen05/tcgen06 is faster',
+      why: 'On Blackwell datacenter ({arch-acc|`sm_100a`}/`sm_103a`) and Rubin (`sm_107a`/`sm_130a`), Ampere-era warp `mma.sync` forfeits async {tcgen05|tcgen05/tcgen06} throughput and dedicated {tmem|TMEM} accumulators.',
+      proof: 'ML tier (active in default profile, disabled in `--profile scientific`). Warns on Blackwell DC/Rubin accelerated targets when `mma.sync` is used without `wgmma`/`tcgen05` (exempts `f64`/`s4`/`u4`/`b1` and consumer `sm_120a`).',
+      badLines: [3], diag: 'WARN [legacy-mma-on-blackwell-dc] L3: sm_100a kernel uses Ampere mma.sync instead of tcgen05.mma.',
+      badPtx: `.target sm_100a\n// inside loop on B200 / Rubin:\nmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {...};`,
+      goodLines: [2, 3], goodPtx: `.target sm_100a\ntcgen05.mma.cta_group::1.kind::f16 [%r_tmem], %rd_a, %rd_b, %r_idesc, %p_acc;\ntcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%r_bar];`,
+      mgpuBad: `# Bad on B200/Rubin: Ampere warp-level plgpu.mma\nacc = plgpu.mma(acc, a_s[...], b_s[...])`,
+      mgpuGood: `# Good on B200/Rubin: async tcgen05_mma into TMEM\nplgpu.tcgen05_mma(acc_tmem, a_s, b_s, bar)`,
+      tritonBad: `# Bad on B200: tiny BM=16 falls back to legacy mma.sync\ntriton.Config({'BM': 16, 'BN': 64}, num_warps=2)`,
+      tritonGood: `# Good on B200: BM>=128 lowers to Blackwell tcgen05.mma\ntriton.Config({'BM': 128, 'BN': 128}, num_warps=4)` },
 
     /* Compute & ALU (4) */
     { id: 'accidental-fp64', cat: 'compute', sev: 'reject', tier: 'ml', minSm: 0, memPipe: false,
@@ -1953,7 +1990,19 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
       tritonBad: `# Bad: inline PTX rsqrt.approx.ftz.f32 on runtime-eps RMSNorm\ninv = tl.inline_asm_elementwise("rsqrt.approx.ftz.f32 $0, $1;", "=f,f", [var])`,
       tritonGood: `# Good: drop .ftz or clamp var with a positive normal constant floor\ninv = tl.math.rsqrt(tl.maximum(mean_sq + eps, 1e-6))` },
 
-    /* Occupancy, Strict & ptxas (7) */
+    /* Occupancy, Strict & ptxas (9) */
+    { id: 'tmem-and-reg-pool-lifecycle', cat: 'occupancy', sev: 'reject', tier: 'core', minSm: 90, memPipe: true,
+      summary: 'Rejects TMEM alloc/dealloc leaks or invalid column counts (sm_100+) and setmaxnreg warpgroup/64K pool deadlocks (sm_90+)',
+      why: 'Leaking {tmem|TMEM} (`tcgen05.alloc` without matching `dealloc`), passing column counts that are not a power of 2 in `32..=512`, or requesting {setmaxnreg|`setmaxnreg.inc`} exceeding the SM 64K register pool (or on `< 128`-thread CTAs) hangs or fails on silicon.',
+      proof: 'Verifies `tcgen05`/`tcgen06` `.alloc`/`.dealloc` column bounds (`32..=512`, power-of-2), alloc/dealloc column matching, and {cfg|CFG} exit reachability; validates `setmaxnreg` warpgroup alignment and CTA 64K register-pool solvency using `.reqntid` and clamped `eff_dec`.',
+      badLines: [2, 3, 4], diag: 'REJECT [tmem-and-reg-pool-lifecycle] L2: TMEM alloc 96 cols invalid (need power-of-2 in 32..=512), leaked at exit, and setmaxnreg exceeds 64K pool.',
+      badPtx: `.visible .entry b200_gemm() .reqntid 384, 1, 1 {\n  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_tmem], 96; // not power-of-2!\n  @%p_cons setmaxnreg.inc.sync.aligned.u32 256; // 384*256 = 98,304 > 64K pool!\n  ret; // leaked TMEM (no tcgen05.dealloc)!\n}`,
+      goodLines: [2, 3, 4, 5], goodPtx: `.visible .entry b200_gemm() .reqntid 384, 1, 1 {\n  tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_tmem], 128;\n  @%p_prod setmaxnreg.dec.sync.aligned.u32 40;  // 128*40 + 256*232 = 64,512 <= 64K\n  @%p_cons setmaxnreg.inc.sync.aligned.u32 232;\n  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_addr, 128;\n  ret;\n}`,
+      mgpuBad: `# Bad: requesting 256 regs/thread without donating enough producer regs\nplgpu.set_max_registers(256, action="increase") # deadlocks 64K pool`,
+      mgpuGood: `# Good: balance producer dec + consumer inc within 65,536 regs/CTA\nplgpu.set_max_registers(40, action="decrease")   # producer warpgroup\nplgpu.set_max_registers(232, action="increase")  # consumer warpgroup`,
+      tritonBad: `# Bad: raw PTX tcgen05.alloc without matching tcgen05.dealloc\n# or setmaxnreg.inc budget exceeding 65,536 CTA registers`,
+      tritonGood: `# Good: pair every tcgen05.alloc with tcgen05.dealloc (32..=512 pow2)\n# and balance setmaxnreg.dec + setmaxnreg.inc <= 65,536 regs/CTA` },
+
     { id: 'smem-optin-overflow', cat: 'occupancy', sev: 'reject', tier: 'core', minSm: 0, memPipe: true,
       summary: "Rejects CTA static + dynamic SMEM exceeding the target SM's opt-in per-block shared-memory limit",
       why: 'Exceeding `MAX_SHARED_MEMORY_PER_BLOCK_OPTIN` (e.g. `101,376 B` on `sm_120a`/`sm_89` after the 1 KB driver reservation, or `232,448 B` on `sm_90a`/`sm_100a`) causes guaranteed kernel launch failure (`CUDA_ERROR_INVALID_VALUE`).',
@@ -1991,14 +2040,14 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
       tritonGood: `# Good: Triton emits .reqntid from num_warps * 32\nmy_kernel[grid](x, y, num_warps=4)` },
 
     { id: 'legacy-mma-on-hopper-plus', cat: 'occupancy', sev: 'warn', tier: 'strict', minSm: 90, memPipe: false,
-      summary: 'Opt-in (strict): flags warp-level mma.sync on Hopper/Blackwell-DC/Rubin where wgmma/tcgen05 is faster',
-      why: 'On {arch-acc|`sm_90a`} (H100) and `sm_100a+` (B200/Rubin), synchronous warp `mma.sync` leaves major Tensor Core throughput unused vs async {wgmma|wgmma}/{tcgen05|tcgen05}.',
-      proof: 'Strict tier. Fires on Hopper/Blackwell-DC/Rubin accelerated targets when `mma.sync` is used without `wgmma`/`tcgen05` (exempts `f64`/`s4`/`u4`/`b1` and `sm_120a` consumer).',
+      summary: 'Opt-in (strict): flags warp-level mma.sync on Hopper (sm_90a) where wgmma is faster',
+      why: 'On Hopper ({arch-acc|`sm_90a`}), synchronous warp `mma.sync` leaves major Tensor Core throughput unused vs async {wgmma|wgmma}. (Blackwell DC/Rubin is covered by default via `legacy-mma-on-blackwell-dc`.)',
+      proof: 'Strict tier. Fires on Hopper (`sm_90a`) when `mma.sync` is used without `wgmma` (exempts `f64`/`s4`/`u4`).',
       badLines: [3], diag: 'WARN [legacy-mma-on-hopper-plus] L3: sm_90a kernel uses Ampere mma.sync instead of wgmma.',
       badPtx: `.target sm_90a\n// inside loop:\nmma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {...};`,
       goodLines: [2, 3], goodPtx: `.target sm_90a\nwgmma.fence.sync.aligned;\nwgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {...};`,
-      mgpuBad: `# Bad on H100/B200: Ampere warp-level plgpu.mma\nacc = plgpu.mma(acc, a_s[...], b_s[...])`,
-      mgpuGood: `# Good: plgpu.wgmma (H100) or plgpu.tcgen05_mma (B200)\nplgpu.wgmma(acc_ref, a_smem, b_smem)`,
+      mgpuBad: `# Bad on H100: Ampere warp-level plgpu.mma\nacc = plgpu.mma(acc, a_s[...], b_s[...])`,
+      mgpuGood: `# Good on H100: async warpgroup plgpu.wgmma\nplgpu.wgmma(acc_ref, a_smem, b_smem)`,
       tritonBad: `# Bad on H100: BM=16 forces legacy mma.sync lowering\ntriton.Config({'BM': 16, 'BN': 64}, num_warps=2)`,
       tritonGood: `# Good on H100: BM>=64 + num_warps=4/8 lowers to WGMMA\ntriton.Config({'BM': 128, 'BN': 128}, num_warps=8)` },
 
@@ -2037,25 +2086,37 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
       mgpuGood: `# Good: gate CI/benchmarks on zero physical spill bytes (with dyn_smem)\nrep = vet_ptx(ptx_str, arch="sm_120a", ptxas=True, dyn_smem=98304)\nassert rep["kernels"][0]["ptxas"]["spill_stores"] == 0`,
       tritonBad: `# Bad: chasing maxnreg=64 on a 128x128 GEMM tile\nkernel[grid](..., maxnreg=64)  # triggers 756B ptxas spills`,
       tritonGood: `# Good: inspect compiled .ptx with ptx-vet --ptxas\nkernel[grid](..., maxnreg=128) # 0B/0B spill` },
+
+    { id: 'ptxas-assemble-error', cat: 'occupancy', sev: 'reject', tier: 'strict', minSm: 0, memPipe: false,
+      summary: 'Opt-in `ptxas` pass rejecting PTX that fails real NVIDIA assembler validation while preserving static findings (--ptxas)',
+      why: 'When `--ptxas` hits an NVIDIA {ptxas|ptxas} assembly failure (invalid opcode, unsupported PTX version, or illegal operand constraint), aborting early would hide all static diagnostics. Emitting a structured finding preserves every static finding alongside the exact `ptxas` error.',
+      proof: 'Runs `ptxas -v -O3 -arch=<target>` (via `--ptxas`); on non-zero exit, records `ptxas-assemble-error` (exit code 1) with the first error line while retaining all static findings and composable reports (`--reg-report`, `--warp-report`).',
+      badLines: [1, 2], diag: 'REJECT [ptxas-assemble-error] L2: ptxas failed (exit 255): Feature .v8 requires PTX ISA .version 8.8 or later.',
+      badPtx: `.version 8.7  .target sm_100a\nld.global.v8.b32 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd0];\n// ptxas rejects .v8 on PTX 8.7, while ptx-vet still reports static rules!`,
+      goodLines: [1, 2], goodPtx: `.version 8.8  .target sm_100a\nld.global.L1::no_allocate.v8.b32 {%r0,%r1,%r2,%r3,%r4,%r5,%r6,%r7}, [%rd0];\n// ptxas assembles cleanly with 0B/0B spills`,
+      mgpuBad: `# Bad: emitting .v8 under .version 8.7 or illegal inline PTX syntax\nrep = vet_ptx(ptx_str, arch="sm_100a", ptxas=True) # ptxas-assemble-error`,
+      mgpuGood: `# Good: bump .version 8.8 + fix syntax; verify clean assembly with --ptxas\nrep = vet_ptx(ptx_str, arch="sm_100a", ptxas=True)`,
+      tritonBad: `# Bad: raw inline_asm PTX syntax typo fails ptxas assembly\ntl.inline_asm_elementwise("bad.op $0, $1;", "=r,r", [x])`,
+      tritonGood: `# Good: validate inline PTX with ptx-vet --ptxas before GPU launch\n# ptx-vet --ptxas --reg-report kernel.ptx` },
   ];
   const BUILTIN_IDS = new Set(RULES.map(r => r.id));
 
   /* ---------- Chapter 2: Profile & Arch Matrix ---------- */
   const PROFILES = [
-    { id: 'default', label: 'default (core + ml)', desc: 'Mosaic GPU & ML default. Catches universal perf/safety bugs plus accidental FP64, exact IEEE FP32, FTZ norm rsqrt, and missed Tensor Cores.' },
-    { id: 'scientific', label: 'scientific (core)', desc: 'Allows intentional FP64, exact IEEE div/sqrt, FTZ norm rsqrt, and scalar FMA solvers while enforcing spills, bank conflicts, sync hazards, and int div/rem.' },
-    { id: 'memory', label: 'memory (mem/pipe)', desc: 'Memory, pipeline, spill, bank-conflict, and occupancy rules only for bandwidth-bound elementwise and reduction kernels.' },
-    { id: 'strict', label: 'strict (all + opt-in)', desc: 'Enables opt-in Hopper+/Blackwell architecture rules (legacy mma.sync, missing TMA, missing warp specialization) plus --ptxas when requested.' },
+    { id: 'default', label: 'default (core + ml)', desc: 'Mosaic GPU & ML default. Catches universal perf/safety bugs plus accidental FP64, exact IEEE FP32, FTZ norm rsqrt, missed Tensor Cores, and legacy mma.sync on Blackwell DC/Rubin.' },
+    { id: 'scientific', label: 'scientific (core)', desc: 'Allows intentional FP64, exact IEEE div/sqrt, FTZ norm rsqrt, scalar FMA solvers, and legacy mma.sync on Blackwell DC/Rubin while enforcing spills, bank conflicts, sync hazards, and int div/rem.' },
+    { id: 'memory', label: 'memory (mem/pipe)', desc: 'Memory, pipeline, spill, bank-conflict, TMEM/reg-pool, and occupancy rules only for bandwidth-bound elementwise and reduction kernels.' },
+    { id: 'strict', label: 'strict (all + opt-in)', desc: 'Enables opt-in Hopper+/Blackwell architecture rules (legacy mma.sync on Hopper, missing TMA, missing warp specialization) plus --ptxas (spills + assemble errors) when requested.' },
   ];
   const ARCHS = [
     { id: 'sm_75', name: 'Turing', sm: 75, acc: false, gen: 'turing', label: 'Turing', smem: '64 KB', caps: '`mma.sync`, {ldmatrix|ldmatrix}' },
     { id: 'sm_80', name: 'A100', sm: 80, acc: false, gen: 'ampere', label: 'Ampere', smem: '164 KB', caps: '{cp.async|cp.async}, `mma.sync`, {ldmatrix|ldmatrix}' },
     { id: 'sm_89', name: 'Ada', sm: 89, acc: false, gen: 'ada', label: 'Ada Lovelace', smem: '100 KB', caps: '{cp.async|cp.async}, FP8 `mma.sync`' },
     { id: 'sm_90a', name: 'H100', sm: 90, acc: true, gen: 'hopper', label: 'Hopper', smem: '228 KB', caps: '{tma|TMA}, {wgmma|WGMMA}, {ldmatrix|stmatrix}, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
-    { id: 'sm_100a', name: 'B200', sm: 100, acc: true, gen: 'blackwell-dc', label: 'Blackwell DC', smem: '228 KB', caps: '{tma|TMA}, {tcgen05|tcgen05} + {tmem|TMEM}, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
-    { id: 'sm_107a', name: 'VR200', sm: 107, acc: true, gen: 'rubin', label: 'Vera Rubin', smem: '327 KB', caps: '{tma|TMA}, {tcgen05|tcgen05/06} + {tmem|TMEM}, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
+    { id: 'sm_100a', name: 'B200', sm: 100, acc: true, gen: 'blackwell-dc', label: 'Blackwell DC', smem: '228 KB', caps: '{tma|TMA}, {tcgen05|tcgen05} + {tmem|TMEM}, `.v8` 256-bit (32B) loads, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
+    { id: 'sm_107a', name: 'VR200', sm: 107, acc: true, gen: 'rubin', label: 'Vera Rubin', smem: '327 KB', caps: '{tma|TMA}, {tcgen05|tcgen05/06} + {tmem|TMEM}, `.v8` 256-bit (32B) loads, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
     { id: 'sm_120a', name: 'RTX 50', sm: 120, acc: true, gen: 'blackwell-consumer', label: 'Blackwell Consumer', smem: '100 KB', caps: '{tma|TMA}, {ldmatrix|stmatrix}, `.v8` 256-bit (32B) loads, {setmaxnreg|setmaxnreg}, `mma.sync`' },
-    { id: 'sm_130a', name: 'Rubin', sm: 130, acc: true, gen: 'rubin', label: 'Rubin', smem: '327 KB', caps: '{tma|TMA}, {tcgen05|tcgen06} + {tmem|TMEM}, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
+    { id: 'sm_130a', name: 'Rubin', sm: 130, acc: true, gen: 'rubin', label: 'Rubin', smem: '327 KB', caps: '{tma|TMA}, {tcgen05|tcgen06} + {tmem|TMEM}, `.v8` 256-bit (32B) loads, {setmaxnreg|setmaxnreg}, {cluster|cluster}' },
   ];
 
   let selProfile = 'default';
@@ -2063,12 +2124,13 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
 
   function ruleActiveFor(rule, prof, archObj) {
     if (archObj.sm < rule.minSm) return false;
-    // Matches LegacyMmaOnHopperPlusRule (src/rules/tensor_core.rs) & Arch caps (src/ir.rs)
+    // Matches src/rules/tensor_core.rs & Arch caps (src/ir.rs)
     if (rule.id === 'wgmma-sync-hazard' && !(archObj.sm === 90 && archObj.acc)) return false;
-    if (rule.id === 'legacy-mma-on-hopper-plus' && !(['hopper', 'blackwell-dc', 'rubin'].includes(archObj.gen) && archObj.acc)) return false;
+    if (rule.id === 'legacy-mma-on-hopper-plus' && !(archObj.gen === 'hopper' && archObj.acc)) return false;
+    if (rule.id === 'legacy-mma-on-blackwell-dc' && !(['blackwell-dc', 'rubin'].includes(archObj.gen) && archObj.acc)) return false;
     if (rule.id === 'tcgen05-sync-hazard' && !(['blackwell-dc', 'rubin'].includes(archObj.gen) && archObj.acc)) return false;
     if (rule.id === 'missing-warp-specialization' && !archObj.acc) return false;
-    if (rule.id === 'ptxas-physical-spill') return prof === 'strict';
+    if (rule.id === 'ptxas-physical-spill' || rule.id === 'ptxas-assemble-error') return prof === 'strict';
     if (prof === 'default') return rule.tier === 'core' || rule.tier === 'ml';
     if (prof === 'scientific') return rule.tier === 'core';
     if (prof === 'memory') return rule.tier === 'core' && rule.memPipe;
@@ -2127,15 +2189,15 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
   });
   $('#copyCliBtn').addEventListener('click', () => copyText($('#cliPreview').textContent, $('#copyCliBtn'), 'Copy'));
 
-  /* ---------- Chapter 3: Interactive 41-Rule Explorer ---------- */
+  /* ---------- Chapter 3: Interactive 46-Rule Explorer ---------- */
   const CATS = [
-    ['all', 'All (41)'],
-    ['correctness', 'Safety (12)'],
+    ['all', 'All (46)'],
+    ['correctness', 'Safety (13)'],
     ['memory', 'Memory (8)'],
     ['pipeline', 'Pipeline (4)'],
-    ['tensor', 'Tensor (6)'],
+    ['tensor', 'Tensor (8)'],
     ['compute', 'Compute (4)'],
-    ['occupancy', 'Occ/Strict (7)'],
+    ['occupancy', 'Occ/Strict (9)'],
   ];
   const TIERS = [['all', 'Any tier'], ['core', 'core'], ['ml', 'ml'], ['strict', 'strict']];
   let catFilter = 'all';

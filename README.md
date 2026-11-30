@@ -2,7 +2,7 @@
 
 Lightning-fast NVIDIA PTX correctness & performance spot-check for agentic workflows.
 
-Zero-dependency static verifier for raw [PTX](https://docs.nvidia.com/cuda/parallel-thread-execution/), NVCC PTX, [ThunderKittens](https://github.com/HazyResearch/ThunderKittens), and [Mosaic GPU (Pallas)](https://docs.jax.dev/en/latest/pallas/gpu/index.html) kernels targeting NVIDIA Turing (`sm_75`) through Blackwell (`sm_100a`/`sm_103a`/`sm_120a`) and Rubin (`sm_107a`/`sm_130a`). Builds a typed IR (CFG, dominators, natural loops, scoped register liveness) with 40 static rules, 32-lane warp SMEM simulation, symbolic Tensor Core fragment tracking, `cp.async`/barrier stage tracking, and an opt-in `ptxas -v` pass.
+Zero-dependency static verifier for raw [PTX](https://docs.nvidia.com/cuda/parallel-thread-execution/), NVCC PTX, [ThunderKittens](https://github.com/HazyResearch/ThunderKittens), and [Mosaic GPU (Pallas)](https://docs.jax.dev/en/latest/pallas/gpu/index.html) kernels targeting NVIDIA Turing (`sm_75`) through Blackwell (`sm_100a`/`sm_103a`/`sm_120a`) and Rubin (`sm_107a`/`sm_130a`). Builds a typed IR (CFG, dominators, natural loops, scoped register liveness) with 44 static rules, 32-lane warp SMEM simulation, symbolic Tensor Core fragment tracking, `cp.async`/barrier stage tracking, and an opt-in `ptxas -v` pass.
 
 ## Interactive Guide
 
@@ -11,7 +11,7 @@ Zero-dependency static verifier for raw [PTX](https://docs.nvidia.com/cuda/paral
 A self-contained, single-file interactive handbook auto-attached as a rolling GitHub Release asset by `.github/workflows/guide-release.yml`:
 
 - **Architecture & Profiles**: IR pipeline, CFG/loop/liveness passes, verification profiles, and SM target matrix.
-- **Interactive Rule Explorer**: searchable, filterable reference for all 41 built-in rules (40 static + `ptxas-physical-spill`).
+- **Interactive Rule Explorer**: searchable, filterable reference for all 46 built-in rules (44 static + 2 `--ptxas`).
 - **32-Lane SMEM Bank Lab**: live bank-conflict and swizzle visualizer across all 32 warp lanes.
 - **Live Custom-Rule Workbench**: interactive declarative TOML rule builder and compiled Rust rule walkthrough.
 - **End-to-End Case Study**: step-by-step PTX verification walkthrough using `ptx-vet` diagnostics.
@@ -36,8 +36,9 @@ ptx-vet -j4 --ptxas --dyn-smem 98304 kernels/*.ptx
 # Scientific profile (core rules only)
 ptx-vet --profile scientific --ptxas solver.ptx
 
-# Diagnostic and authoring modes
+# Diagnostic and authoring modes (report flags compose with --ptxas, --deny-warnings, and each other)
 ptx-vet --reg-report --dyn-smem 98304 kernel.ptx     # per-line live-reg heatmap, spill culprits & SMEM/reg cliffs
+ptx-vet --ptxas --reg-report --warp-report kernel.ptx # single-pass vet + ptxas + reg & 32-lane warp reports
 ptx-vet --alloc-regs kernel.ptx | ptx-vet --ptxas -  # graph-color named/scoped regs into compact pools
 ptx-vet --tc-report --warp 0 kernel.ptx              # ldmatrix / mma.sync / stmatrix fragment map
 ptx-vet --stage-report kernel.ptx                    # cp.async / barrier stage-liveness timeline
@@ -62,7 +63,7 @@ Raw PTX 8.8 kernels written for single-device `sm_120a` [Gemma 4](https://github
 ptx-vet -j4 --ptxas kernels/*.ptx
 ```
 
-Vets files across 4 workers and appends `ptxas -v` stats (`registers`, `spill_stores`/`spill_loads`, static `+dyn` SMEM, `active_ctas_per_sm`, SM occupancy %). Pass `--dyn-smem <bytes>` (or annotate kernels with `// @dyn_smem <bytes>`) to fold dynamic `.extern .shared` allocations into occupancy and enforce `smem-optin-overflow`. Any non-zero physical spill triggers `ptxas-physical-spill`.
+Vets files across 4 workers and appends `ptxas -v` stats (`registers`, `spill_stores`/`spill_loads`, static `+dyn` SMEM, `active_ctas_per_sm`, SM occupancy %). Pass `--dyn-smem <bytes>` (or annotate kernels with `// @dyn_smem <bytes>`) to fold dynamic `.extern .shared` allocations into occupancy and enforce `smem-optin-overflow`. Any non-zero physical spill triggers `ptxas-physical-spill`, and any `ptxas` assembly error emits `ptxas-assemble-error` while preserving all static findings.
 
 **2. Register pressure, spill culprits, and CTA/SM boundaries**
 
@@ -105,10 +106,10 @@ Prints prologue in-flight depth, per-iteration commit/wait counts, barrier count
 
 **6. Core safety checks**
 
-- `ptx-syntax-invalid` and `reg-def-use-safety`: pre-`ptxas` syntax errors (`.extern .shared` inside `.entry`/`.func`, immediates on packed `.f16x2`/`.bf16x2` ops), undeclared or out-of-range registers, special-register shadowing (`%pm0..%pm7`), vector arity/width mismatches, uninitialized reads.
+- `ptx-syntax-invalid`, `reg-def-use-safety`, and `gmem-256b-legality`: pre-`ptxas` syntax errors (`.extern .shared` inside `.entry`/`.func`, immediates on packed `.f16x2`/`.bf16x2` ops), undeclared or out-of-range registers, special-register shadowing (`%pm0..%pm7`), vector arity/width mismatches, uninitialized reads, and Blackwell 256-bit (`.v8`/`.v4.b64`/`.v2.b128`) target/version/32B-alignment legality.
 - `smem-static-oob`, `smem-optin-overflow`, and `unguarded-gmem-tail-oob`: constant-offset SMEM overruns, static + dynamic SMEM exceeding the SM opt-in per-block ceiling, and unguarded global accesses along a CTA axis bounds-checked elsewhere.
 - `u32-gmem-offset-overflow`: 32-bit `mul.lo`/`mad.lo` + `shl.b32` byte-offset arithmetic widened to 64-bit pointers.
-- `divergent-sync-hazard`, `named-barrier-invalid`, `smem-loop-barrier-hazard`, and `loop-ptr-reg-clobber`: collectives under lane-divergent predicates/branches, invalid static or dynamic named barrier IDs (`!(0..=15)` or partial-CTA aliasing barrier `0`) or thread counts (`<=0`, non-warp-multiple, or `> CTA`), cross-iteration SMEM WAR races, and clobbered loop-live-in pointer registers.
+- `divergent-sync-hazard`, `named-barrier-invalid`, `smem-loop-barrier-hazard`, `loop-ptr-reg-clobber`, `tma-tcgen-single-thread-issue`, and `tmem-and-reg-pool-lifecycle`: collectives under lane-divergent predicates/branches, invalid static or dynamic named barrier IDs (`!(0..=15)` or partial-CTA aliasing barrier `0`) or thread counts (`<=0`, non-warp-multiple, or `> CTA`), cross-iteration SMEM WAR races, clobbered loop-live-in pointer registers, unguarded single-thread TMA/`tcgen05`/`tcgen06`/`mbarrier.expect_tx` issue, and TMEM alloc/dealloc leaks or `setmaxnreg` 64K CTA register-pool deadlocks.
 
 ---
 
@@ -133,7 +134,7 @@ ptx-vet --profile scientific --ptxas --json admm_fused.ptx
 ptx-vet --warp-report --json admm_fused.ptx
 ```
 
-`--profile scientific` runs `core` rules only, suppressing the four `ml` rules (`accidental-fp64`, `unapprox-fp32-in-loop`, `ftz-norm-rsqrt`, `f32-fma-loop-missed-tc`).
+`--profile scientific` runs `core` rules only, suppressing the five `ml` rules (`accidental-fp64`, `unapprox-fp32-in-loop`, `ftz-norm-rsqrt`, `f32-fma-loop-missed-tc`, `legacy-mma-on-blackwell-dc`).
 
 **3. Audit findings across 48 TurboMPC entries**
 
@@ -200,15 +201,15 @@ Recurring failure modes encountered while authoring raw PTX kernels (FlashAttent
 - **Watch hidden local/generic aperture costs in CUDA/NVCC PTX**: dynamically indexed small local arrays (e.g., `uint32_t addr[2]`) lower to `.local` (`LDL`/`STL`) even at low register pressure (replace with `selp` or unrolling), and generic `ld`/`st` without explicit `.global`/`.shared` often survives into SASS (`LD.E`/`ST.E`). Add `.L1::no_allocate` / `.cs` / `.cg` on streaming wide loads (`v4`/`v8`) and `.approx.ftz.f32` on ML inner-loop transcendentals.
 - **Pair static verification with a non-uniform GPU oracle**: `ptx-vet` catches structural, layout, pipeline, and safety bugs in milliseconds, but always validate against an FP32 GPU reference on non-tile-multiple shapes (e.g., prime `M, N, K` or sequence lengths) to catch algorithmic sign, scale, or masking errors.
 
-## Built-In Rules (40 Static + Opt-In `--ptxas`)
+## Built-In Rules (44 Static + 2 Opt-In `--ptxas`)
 
 Run `ptx-vet --list-rules` for exact severity, tier, and minimum SM per rule.
 
-- **Correctness and layout safety (`core`)**: `ptx-syntax-invalid`, `reg-def-use-safety`, `divergent-sync-hazard`, `tma-store-ordering-hazard`, `smem-static-oob`, `smem-loop-barrier-hazard`, `unguarded-gmem-tail-oob`, `u32-gmem-offset-overflow`, `named-barrier-invalid`, `loop-ptr-reg-clobber`, `scoped-reg-collision`, `tc-fragment-mismatch`, `smem-stage-race`, `smem-bank-conflict-sim`.
-- **Memory, pipeline, compute, and occupancy (`core`)**: `local-mem-spill`, `scalar-smem-for-mma`, `narrow-smem-store`, `narrow-gmem-in-loop`, `manual-gmem-to-smem-staging`, `cp-async-l1-pollution`, `streaming-gmem-l1-policy`, `unpipelined-async-wait`, `unpipelined-tma-loop`, `hot-loop-layout-relayout`, `int-divrem-in-loop`, `excessive-bar-sync`, `serializing-atomics-in-loop`, `wgmma-sync-hazard`, `tcgen05-sync-hazard`, `generic-addr-space-in-loop`, `smem-optin-overflow`, `register-pressure-cliff`, `missing-launch-bounds`.
-- **ML-specific (`ml`, disabled under `--profile scientific`)**: `accidental-fp64`, `f32-fma-loop-missed-tc`, `unapprox-fp32-in-loop`, `ftz-norm-rsqrt`.
+- **Correctness and layout safety (`core`)**: `ptx-syntax-invalid`, `reg-def-use-safety`, `gmem-256b-legality`, `divergent-sync-hazard`, `tma-store-ordering-hazard`, `smem-static-oob`, `smem-loop-barrier-hazard`, `unguarded-gmem-tail-oob`, `u32-gmem-offset-overflow`, `named-barrier-invalid`, `loop-ptr-reg-clobber`, `scoped-reg-collision`, `tc-fragment-mismatch`, `smem-stage-race`, `smem-bank-conflict-sim`.
+- **Memory, pipeline, compute, and occupancy (`core`)**: `local-mem-spill`, `scalar-smem-for-mma`, `narrow-smem-store`, `narrow-gmem-in-loop`, `manual-gmem-to-smem-staging`, `cp-async-l1-pollution`, `streaming-gmem-l1-policy`, `unpipelined-async-wait`, `unpipelined-tma-loop`, `hot-loop-layout-relayout`, `int-divrem-in-loop`, `excessive-bar-sync`, `serializing-atomics-in-loop`, `wgmma-sync-hazard`, `tcgen05-sync-hazard`, `tma-tcgen-single-thread-issue`, `generic-addr-space-in-loop`, `tmem-and-reg-pool-lifecycle`, `smem-optin-overflow`, `register-pressure-cliff`, `missing-launch-bounds`.
+- **ML-specific (`ml`, disabled under `--profile scientific`)**: `accidental-fp64`, `f32-fma-loop-missed-tc`, `unapprox-fp32-in-loop`, `ftz-norm-rsqrt`, `legacy-mma-on-blackwell-dc`.
 - **Opt-in (`strict`)**: `legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`.
-- **Assembler pass (`--ptxas`, any profile)**: `ptxas-physical-spill`.
+- **Assembler pass (`--ptxas`, any profile)**: `ptxas-physical-spill`, `ptxas-assemble-error`.
 
 ## Python Bridge
 
