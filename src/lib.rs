@@ -57,6 +57,7 @@ impl VetOptions {
   pub fn validate_custom_rules(&self) -> Result<(), String> {
     let mut builtins: BTreeSet<String> = default_rules().into_iter().map(|r| r.id().to_string()).collect();
     builtins.insert("ptxas-physical-spill".into());
+    builtins.insert("ptxas-assemble-error".into());
     let mut seen = BTreeSet::new();
     for c in &self.custom_rules {
       if builtins.contains(&c.id) {
@@ -171,13 +172,19 @@ pub fn vet_ptx_with_rules(
   let checked_kernels = checked.len();
   let total_insts: usize = checked.iter().map(|k| k.instructions.len()).sum();
 
-  let ptxas_selected = !opts.allow_rules.contains("ptxas-physical-spill")
+  let ptxas_spill_active = !opts.allow_rules.contains("ptxas-physical-spill")
     && if !opts.only_rules.is_empty() {
       opts.only_rules.contains("ptxas-physical-spill")
     } else {
-      opts.enable_rules.contains("ptxas-physical-spill")
+      opts.run_ptxas || opts.enable_rules.contains("ptxas-physical-spill")
     };
-  let want_ptxas = (opts.run_ptxas || ptxas_selected) && !module.kernels.is_empty();
+  let ptxas_asm_active = !opts.allow_rules.contains("ptxas-assemble-error")
+    && if !opts.only_rules.is_empty() {
+      opts.only_rules.contains("ptxas-assemble-error")
+    } else {
+      opts.run_ptxas || opts.enable_rules.contains("ptxas-assemble-error") || ptxas_spill_active
+    };
+  let want_ptxas = (opts.run_ptxas || ptxas_spill_active || ptxas_asm_active) && !module.kernels.is_empty();
 
   let run_kernel_rules = |kernel: &crate::ir::KernelIr<'_>| -> Vec<Finding> {
     let mut k_findings = Vec::new();
@@ -204,95 +211,133 @@ pub fn vet_ptx_with_rules(
     per_k.into_iter().flatten().collect()
   };
 
-  let (mut findings, ptxas_res): (Vec<Finding>, Option<Result<Vec<ptxas::PtxasKernelStats>, String>>) =
-    if want_ptxas {
-      let kernel_threads: Vec<(String, u32)> = module
-        .kernels
-        .iter()
-        .map(|k| (k.name.to_string(), k.directives.threads_per_cta().unwrap_or(256)))
-        .collect();
-      let ptxas_src: std::borrow::Cow<'_, str> = if let Some(ov) = opts.arch_override {
-        let need_ver = min_ptx_version_for_arch(ov);
-        let ver_too_old = module.version.is_some_and(|v| v < need_ver);
-        if ov != module.arch || ver_too_old {
-          std::borrow::Cow::Owned(rewrite_ptx_target_for_ptxas(src, ov, module.version))
-        } else {
-          std::borrow::Cow::Borrowed(src)
-        }
+  let (mut findings, ptxas_res): (
+    Vec<Finding>,
+    Option<Result<Vec<ptxas::PtxasKernelStats>, ptxas::PtxasError>>,
+  ) = if want_ptxas {
+    let kernel_threads: Vec<(String, u32)> = module
+      .kernels
+      .iter()
+      .map(|k| (k.name.to_string(), k.directives.threads_per_cta().unwrap_or(256)))
+      .collect();
+    let ptxas_src: std::borrow::Cow<'_, str> = if let Some(ov) = opts.arch_override {
+      let need_ver = min_ptx_version_for_arch(ov);
+      let ver_too_old = module.version.is_some_and(|v| v < need_ver);
+      if ov != module.arch || ver_too_old {
+        std::borrow::Cow::Owned(rewrite_ptx_target_for_ptxas(src, ov, module.version))
       } else {
         std::borrow::Cow::Borrowed(src)
-      };
-      if max_threads >= 2 {
-        std::thread::scope(|s| {
-          let ptxas_handle = s.spawn(|| ptxas::run_ptxas_check(&ptxas_src, arch, &kernel_threads));
-          let static_findings = run_static();
-          let res = ptxas_handle.join().unwrap();
-          (static_findings, Some(res))
-        })
-      } else {
-        let static_findings = run_static();
-        let res = ptxas::run_ptxas_check(&ptxas_src, arch, &kernel_threads);
-        (static_findings, Some(res))
       }
     } else {
-      (run_static(), None)
+      std::borrow::Cow::Borrowed(src)
     };
+    if max_threads >= 2 {
+      std::thread::scope(|s| {
+        let ptxas_handle = s.spawn(|| ptxas::run_ptxas_check_detailed(&ptxas_src, arch, &kernel_threads));
+        let static_findings = run_static();
+        let res = ptxas_handle.join().unwrap();
+        (static_findings, Some(res))
+      })
+    } else {
+      let static_findings = run_static();
+      let res = ptxas::run_ptxas_check_detailed(&ptxas_src, arch, &kernel_threads);
+      (static_findings, Some(res))
+    }
+  } else {
+    (run_static(), None)
+  };
 
-  let ptxas_stats = if let Some(res) = ptxas_res {
-    let mut stats = res.map_err(|message| ParseError { line: 0, message })?;
-    for st in &mut stats {
-      st.has_dynamic_smem = module.has_extern_shared;
-      if let Some(k) = module.kernels.iter().find(|k| k.name == st.name) {
-        let eff_dyn = ctx.effective_dyn_smem(k);
-        if eff_dyn > 0 {
-          let threads = k.directives.threads_per_cta().unwrap_or(256);
-          st.apply_dyn_smem(arch, threads, eff_dyn);
+  let ptxas_stats = match ptxas_res {
+    Some(Ok(mut stats)) => {
+      for st in &mut stats {
+        st.has_dynamic_smem = module.has_extern_shared;
+        if let Some(k) = module.kernels.iter().find(|k| k.name == st.name) {
+          let eff_dyn = ctx.effective_dyn_smem(k);
+          if eff_dyn > 0 {
+            let threads = k.directives.threads_per_cta().unwrap_or(256);
+            st.apply_dyn_smem(arch, threads, eff_dyn);
+          }
         }
       }
+      if ptxas_spill_active {
+        for st in &stats {
+          if st.spill_stores > 0 || st.spill_loads > 0 {
+            let line = module
+              .kernels
+              .iter()
+              .find(|k| k.name == st.name)
+              .map_or(1, |k| k.line);
+            let sev = opts
+              .severity_overrides
+              .get("ptxas-physical-spill")
+              .copied()
+              .unwrap_or(Severity::Reject);
+            findings.push(Finding {
+              rule_id: "ptxas-physical-spill".into(),
+              severity: sev,
+              kernel: st.name.clone(),
+              line,
+              loop_depth: 0,
+              instruction: format!(
+                "ptxas -v -arch={} ({} regs, {}B spill stores, {}B spill loads, {} CTA/SM, {}% occ)",
+                arch.label(),
+                st.registers,
+                st.spill_stores,
+                st.spill_loads,
+                st.active_ctas_per_sm,
+                st.occupancy_pct
+              ),
+              count: 1,
+              why_slow: format!(
+                "`ptxas` emitted real local-memory register spills ({}B stores, {}B loads) at {} physical registers ({} CTA/SM, {}% SM occupancy), turning register traffic into L1/L2 local memory traffic.",
+                st.spill_stores, st.spill_loads, st.registers, st.active_ctas_per_sm, st.occupancy_pct
+              ),
+              mgpu_fix: "Reduce live values across unrolled loads/accumulators, raise or remove `.maxnreg`, split live ranges, or reduce tile size so `ptxas -v` reports 0B spill stores and 0B spill loads.".into(),
+            });
+          }
+        }
+      }
+      Some(stats)
     }
-    let ptxas_rule_enabled = !opts.allow_rules.contains("ptxas-physical-spill")
-      && (opts.only_rules.is_empty() || opts.only_rules.contains("ptxas-physical-spill"));
-    if ptxas_rule_enabled {
-      for st in &stats {
-        if st.spill_stores > 0 || st.spill_loads > 0 {
-          let line = module
+    Some(Err(ptxas::PtxasError::Invoke(message))) => return Err(ParseError { line: 0, message }),
+    Some(Err(ptxas::PtxasError::AssembleFailed { arch: arch_lbl, line, detail })) => {
+      if ptxas_asm_active {
+        let (kernel_name, finding_line) = if line > 0 {
+          let kname = module
             .kernels
             .iter()
-            .find(|k| k.name == st.name)
-            .map_or(1, |k| k.line);
-          let sev = opts
-            .severity_overrides
-            .get("ptxas-physical-spill")
-            .copied()
-            .unwrap_or(Severity::Reject);
-          findings.push(Finding {
-            rule_id: "ptxas-physical-spill".into(),
-            severity: sev,
-            kernel: st.name.clone(),
-            line,
-            loop_depth: 0,
-            instruction: format!(
-              "ptxas -v -arch={} ({} regs, {}B spill stores, {}B spill loads, {} CTA/SM, {}% occ)",
-              arch.label(),
-              st.registers,
-              st.spill_stores,
-              st.spill_loads,
-              st.active_ctas_per_sm,
-              st.occupancy_pct
-            ),
-            count: 1,
-            why_slow: format!(
-              "`ptxas` emitted real local-memory register spills ({}B stores, {}B loads) at {} physical registers ({} CTA/SM, {}% SM occupancy), turning register traffic into L1/L2 local memory traffic.",
-              st.spill_stores, st.spill_loads, st.registers, st.active_ctas_per_sm, st.occupancy_pct
-            ),
-            mgpu_fix: "Reduce live values across unrolled loads/accumulators, raise or remove `.maxnreg`, split live ranges, or reduce tile size so `ptxas -v` reports 0B spill stores and 0B spill loads.".into(),
-          });
-        }
+            .find(|k| line >= k.line && line <= k.end_line)
+            .map_or("<module>", |k| k.name);
+          (kname.to_string(), line)
+        } else {
+          ("<module>".to_string(), 1)
+        };
+        let sev = opts
+          .severity_overrides
+          .get("ptxas-assemble-error")
+          .copied()
+          .unwrap_or(Severity::Reject);
+        findings.push(Finding {
+          rule_id: "ptxas-assemble-error".into(),
+          severity: sev,
+          kernel: kernel_name,
+          line: finding_line,
+          loop_depth: 0,
+          instruction: format!("ptxas -v -O3 -arch={arch_lbl}"),
+          count: 1,
+          why_slow: format!("`ptxas` failed to assemble PTX for {arch_lbl}: {detail}"),
+          mgpu_fix: "Fix the PTX syntax/operand/target error reported by `ptxas` (and any static `ptx-vet` diagnostics shown alongside it).".into(),
+        });
+      } else if ptxas_spill_active && !opts.allow_rules.contains("ptxas-assemble-error") {
+        // `--only ptxas-physical-spill` without `ptxas-assemble-error`: fail loudly rather than reporting PASS.
+        return Err(ParseError {
+          line,
+          message: format!("ptxas assembly failed ({arch_lbl}): {detail}"),
+        });
       }
+      None
     }
-    Some(stats)
-  } else {
-    None
+    None => None,
   };
 
   findings.sort_by(|a, b| {
@@ -347,6 +392,13 @@ pub fn all_rule_metadata(extra: &[CustomRuleSpec]) -> Vec<RuleMeta> {
     tier: RuleTier::Strict,
     min_sm: 0,
     summary: "Opt-in `ptxas -v` ground-truth pass rejecting real physical spills and reporting regs/SMEM/occupancy (--ptxas)".into(),
+  });
+  out.push(RuleMeta {
+    id: "ptxas-assemble-error".into(),
+    severity: Severity::Reject,
+    tier: RuleTier::Strict,
+    min_sm: 0,
+    summary: "Opt-in `ptxas` pass rejecting PTX that fails real NVIDIA assembler validation while preserving static findings (--ptxas)".into(),
   });
   for r in extra {
     out.push(RuleMeta {

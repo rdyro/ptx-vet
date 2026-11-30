@@ -438,7 +438,8 @@ impl Rule for F32FmaLoopMissedTcRule {
       let mut min_elem_bits = 32u32;
       let mut bit_unpacked_16 = false;
       let mut has_prmt = false;
-      let mut has_nibble_unpack = false;
+      let mut has_lop3 = false;
+      let mut has_shr4 = false;
       for &bid in &lp.body {
         if kernel.blocks[bid].loop_depth != lp.depth {
           continue;
@@ -487,16 +488,57 @@ impl Rule for F32FmaLoopMissedTcRule {
           } else if inst.opcode == "prmt" {
             bit_unpacked_16 = true;
             has_prmt = true;
-          } else if inst.opcode == "lop3"
-            || (inst.opcode == "shr"
-              && matches!(inst.dtype, Some(DataType::B32 | DataType::U32 | DataType::S32))
-              && inst.operands.get(2).and_then(Operand::as_i64) == Some(4))
+          } else if inst.opcode == "lop3" {
+            has_lop3 = true;
+          } else if inst.opcode == "shr"
+            && matches!(inst.dtype, Some(DataType::B32 | DataType::U32 | DataType::S32))
+            && inst.operands.get(2).and_then(Operand::as_i64) == Some(4)
           {
-            has_nibble_unpack = true;
+            has_shr4 = true;
           }
         }
       }
-      let bit_unpacked_4 = has_prmt && has_nibble_unpack;
+      let mut has_gmem_lop3_to_fp = false;
+      if !has_prmt && has_lop3 && has_shr4 {
+        let num_regs = kernel.scoped_regs.num_regs;
+        let mut gmem_bits = vec![false; num_regs];
+        let mut lop3_bits = vec![false; num_regs];
+        for &(idx, inst) in &loop_insts {
+          if inst.opcode == "ld" && inst.state_space == StateSpace::Global {
+            for &packed in kernel.scoped_regs.inst_defs(idx) {
+              gmem_bits[(packed >> 1) as usize] = true;
+            }
+          }
+        }
+        for &(idx, inst) in &loop_insts {
+          let is_shr4 = inst.opcode == "shr"
+            && matches!(inst.dtype, Some(DataType::B32 | DataType::U32 | DataType::S32))
+            && inst.operands.get(2).and_then(Operand::as_i64) == Some(4);
+          if is_shr4 && kernel.scoped_regs.inst_uses(idx).iter().any(|&u| gmem_bits[u as usize]) {
+            for &packed in kernel.scoped_regs.inst_defs(idx) {
+              gmem_bits[(packed >> 1) as usize] = true;
+            }
+          }
+        }
+        for &(idx, inst) in &loop_insts {
+          if inst.opcode == "lop3"
+            && kernel.scoped_regs.inst_uses(idx).iter().any(|&u| gmem_bits[u as usize])
+          {
+            for &packed in kernel.scoped_regs.inst_defs(idx) {
+              lop3_bits[(packed >> 1) as usize] = true;
+            }
+          }
+        }
+        for &(idx, inst) in &loop_insts {
+          if inst.dtype.is_some_and(DataType::is_float)
+            && kernel.scoped_regs.inst_uses(idx).iter().any(|&u| lop3_bits[u as usize])
+          {
+            has_gmem_lop3_to_fp = true;
+            break;
+          }
+        }
+      }
+      let bit_unpacked_4 = (has_prmt && (has_lop3 || has_shr4)) || has_gmem_lop3_to_fp;
       if fma_def_list.is_empty() {
         continue;
       }
@@ -579,15 +621,16 @@ impl Rule for F32FmaLoopMissedTcRule {
       }
 
       // Skip low-GQA bs=1 online-softmax FlashDecoding loops (shfl dot-product + ex2 online softmax,
-      // <= 4 FMA/loaded-element, where m16n8k16 Tensor Cores would waste >=75% of M lanes).
-      if has_warp_shfl && has_online_exp && load_lanes > 0 && fma_ops <= load_lanes.saturating_mul(4) {
+      // <= 4 accumulating FMA/loaded-element, where m16n8k16 Tensor Cores would waste >=75% of M lanes).
+      if has_warp_shfl && has_online_exp && load_lanes > 0 && accum_fmas <= load_lanes.saturating_mul(4) {
         continue;
       }
 
-      // Require actual reuse (> 1 FMA per loaded element) so 1D bandwidth-bound RMSNorm / LayerNorm /
-      // dot-product / Hadamard loops (<= 1 FMA/element, cannot use Tensor Cores) never false-trigger.
-      let reuse_gt_one = if load_lanes > 0 { fma_ops > load_lanes } else { !has_async_load };
-      let high_intensity = accum_fmas >= 1 && reuse_gt_one && fma_ops > load_lanes.saturating_mul(2);
+      // Require actual contraction reuse (> 1 accumulating FMA per loaded element) so 1D bandwidth-bound
+      // RMSNorm / LayerNorm / dot-product / Hadamard / dequantizing GEMV loops (where non-accumulating
+      // dequant FMAs like `fma.rn.f16x2 %t, %t, %scale, %bias` inflate total `fma_ops`) never false-trigger.
+      let reuse_gt_one = if load_lanes > 0 { accum_fmas > load_lanes } else { !has_async_load };
+      let high_intensity = accum_fmas >= 1 && reuse_gt_one && accum_fmas > load_lanes.saturating_mul(2);
       if reuse_gt_one
         && ((fma_ops >= 16 && accum_fmas >= 2) || (fma_ops >= 8 && (accum_fmas >= 4 || high_intensity)))
       {

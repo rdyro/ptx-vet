@@ -17,6 +17,23 @@ use crate::report::json_escape;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtxasError {
+  /// Failed to create temp file, invoke `ptxas`, or target an unsupported `--arch` for this CUDA toolkit.
+  Invoke(String),
+  /// `ptxas` ran and rejected the PTX input.
+  AssembleFailed { arch: String, line: usize, detail: String },
+}
+
+impl std::fmt::Display for PtxasError {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Invoke(msg) => f.write_str(msg),
+      Self::AssembleFailed { arch, detail, .. } => write!(f, "ptxas assembly failed ({arch}): {detail}"),
+    }
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct PtxasKernelStats {
   pub name: String,
@@ -304,13 +321,63 @@ fn create_exclusive_temp_ptx(src: &str) -> Result<(PathBuf, TempFileGuard), Stri
   Err("failed to allocate unique temp PTX file for ptxas".into())
 }
 
-/// Assemble `src` with `ptxas -v -O3 -arch=<arch> -o /dev/null` and return exact physical stats per entry.
-pub fn run_ptxas_check(
+/// Parse a failing `ptxas` stderr into a structured `PtxasError`, stripping ephemeral temp paths.
+pub fn parse_ptxas_error(stderr: &str, tmp_path: Option<&std::path::Path>, arch: Arch) -> PtxasError {
+  let is_ptxas_err = |l: &str| l.starts_with("ptxas ") && (l.contains("; error") || l.starts_with("ptxas error"));
+  let is_ptxas_fatal = |l: &str| l.starts_with("ptxas ") && (l.contains("; fatal") || l.starts_with("ptxas fatal"));
+  let err_line = stderr
+    .lines()
+    .map(str::trim)
+    .find(|l| is_ptxas_err(l))
+    .or_else(|| stderr.lines().map(str::trim).find(|l| is_ptxas_fatal(l) && !l.contains("aborted due to errors")))
+    .or_else(|| stderr.lines().map(str::trim).find(|l| is_ptxas_fatal(l)))
+    .or_else(|| {
+      stderr
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.starts_with("ptxas info") && !l.starts_with("ptxas warning") && (l.contains("error") || l.contains("fatal")))
+    })
+    .unwrap_or(stderr.trim());
+  let arch_lbl = arch.label();
+  let is_invoke_err = err_line.is_empty()
+    || !(is_ptxas_err(err_line) || is_ptxas_fatal(err_line))
+    || err_line.contains("is not defined for option 'gpu-name'")
+    || err_line.contains("Unknown option")
+    || err_line.contains("could not be opened")
+    || err_line.contains("Cannot open output file");
+  if is_invoke_err {
+    let msg = if err_line.is_empty() {
+      format!("ptxas invocation failed ({arch_lbl}) with empty stderr")
+    } else {
+      format!("ptxas invocation failed ({arch_lbl}): {err_line}")
+    };
+    return PtxasError::Invoke(msg);
+  }
+  let line = extract_u32_after(err_line, ", line ").map_or(0, |n| n as usize);
+  let detail = if let Some(p) = tmp_path {
+    let tmp_s = p.to_string_lossy();
+    if tmp_s.is_empty() {
+      err_line.to_string()
+    } else {
+      err_line
+        .replace(&format!("ptxas {tmp_s}, "), "")
+        .replace(tmp_s.as_ref(), "<input>")
+    }
+  } else {
+    err_line.to_string()
+  };
+  PtxasError::AssembleFailed { arch: arch_lbl, line, detail }
+}
+
+/// Assemble `src` with `ptxas -v -O3 -arch=<arch> -o /dev/null` and return exact physical stats per entry,
+/// distinguishing tool/environment failures (`PtxasError::Invoke`) from PTX assembly rejections
+/// (`PtxasError::AssembleFailed`).
+pub fn run_ptxas_check_detailed(
   src: &str,
   arch: Arch,
   kernel_threads: &[(String, u32)],
-) -> Result<Vec<PtxasKernelStats>, String> {
-  let (tmp_ptx, _guard_ptx) = create_exclusive_temp_ptx(src)?;
+) -> Result<Vec<PtxasKernelStats>, PtxasError> {
+  let (tmp_ptx, _guard_ptx) = create_exclusive_temp_ptx(src).map_err(PtxasError::Invoke)?;
   let out_target = if cfg!(unix) { PathBuf::from("/dev/null") } else { tmp_ptx.with_extension("cubin") };
   let _guard_out = if cfg!(unix) { None } else { Some(TempFileGuard(out_target.clone())) };
 
@@ -321,15 +388,28 @@ pub fn run_ptxas_check(
     .arg("-o")
     .arg(&out_target)
     .output()
-    .map_err(|e| format!("failed to invoke '{}': {e}", ptxas_bin.display()))?;
+    .map_err(|e| PtxasError::Invoke(format!("failed to invoke '{}': {e}", ptxas_bin.display())))?;
 
   let stderr = String::from_utf8_lossy(&output.stderr);
   if !output.status.success() {
-    let first_err = stderr
-      .lines()
-      .find(|l| l.contains("error") || l.contains("fatal"))
-      .unwrap_or(stderr.trim());
-    return Err(format!("ptxas assembly failed ({}): {}", arch.label(), first_err));
+    if output.status.code().is_none() || stderr.trim().is_empty() {
+      return Err(PtxasError::Invoke(format!(
+        "'{}' terminated abnormally ({}): {}",
+        ptxas_bin.display(),
+        output.status,
+        stderr.trim()
+      )));
+    }
+    return Err(parse_ptxas_error(&stderr, Some(&tmp_ptx), arch));
   }
   Ok(parse_ptxas_stderr(&stderr, arch, kernel_threads))
+}
+
+/// Assemble `src` with `ptxas -v -O3 -arch=<arch> -o /dev/null` and return exact physical stats per entry.
+pub fn run_ptxas_check(
+  src: &str,
+  arch: Arch,
+  kernel_threads: &[(String, u32)],
+) -> Result<Vec<PtxasKernelStats>, String> {
+  run_ptxas_check_detailed(src, arch, kernel_threads).map_err(|e| e.to_string())
 }

@@ -726,3 +726,327 @@ L_loop:
     rep_bad.findings
   );
 }
+
+#[test]
+fn ptxas_assemble_error_preserves_static_findings_and_distinguishes_invoke_errors() {
+  use ptx_vet::ptxas::{parse_ptxas_error, PtxasError};
+  use std::path::Path;
+  use std::process::Command;
+
+  let arch = Arch::parse("sm_100a").unwrap();
+  let tmp = Path::new("/tmp/ptx_vet_999_deadbeef_0.ptx");
+  let stderr = "ptxas /tmp/ptx_vet_999_deadbeef_0.ptx, line 11; error   : Unknown video selector: '.x'\nptxas fatal   : Ptx assembly aborted due to errors\n";
+  assert_eq!(
+    parse_ptxas_error(stderr, Some(tmp), arch),
+    PtxasError::AssembleFailed {
+      arch: "sm_100a".into(),
+      line: 11,
+      detail: "line 11; error   : Unknown video selector: '.x'".into(),
+    }
+  );
+  let bad_arch_err = "ptxas fatal   : Value 'sm_130a' is not defined for option 'gpu-name'\n";
+  assert!(matches!(
+    parse_ptxas_error(bad_arch_err, Some(tmp), Arch::parse("sm_130a").unwrap()),
+    PtxasError::Invoke(_)
+  ));
+  assert!(matches!(parse_ptxas_error("", Some(tmp), arch), PtxasError::Invoke(_)));
+  assert!(matches!(
+    parse_ptxas_error("ptxas: error while loading shared libraries: libfoo.so\n", Some(tmp), arch),
+    PtxasError::Invoke(_)
+  ));
+  assert!(matches!(
+    parse_ptxas_error("ptxas info    : 0 bytes gmem\nterminate called after throwing 'std::bad_alloc'\n", Some(tmp), arch),
+    PtxasError::Invoke(_)
+  ));
+  let fatal_name_stderr = "ptxas info    : Compiling entry function 'fatal_check' for 'sm_100a'\nptxas /tmp/ptx_vet_999_deadbeef_0.ptx, line 5; fatal   : Parsing error\n";
+  assert_eq!(
+    parse_ptxas_error(fatal_name_stderr, Some(tmp), arch),
+    PtxasError::AssembleFailed {
+      arch: "sm_100a".into(),
+      line: 5,
+      detail: "line 5; fatal   : Parsing error".into(),
+    }
+  );
+  assert_eq!(
+    parse_ptxas_error(stderr, Some(Path::new("")), arch),
+    PtxasError::AssembleFailed {
+      arch: "sm_100a".into(),
+      line: 11,
+      detail: "ptxas /tmp/ptx_vet_999_deadbeef_0.ptx, line 11; error   : Unknown video selector: '.x'".into(),
+    }
+  );
+
+  // `--list-rules` includes `ptxas-assemble-error`, and custom rules cannot collide with it.
+  let bin = env!("CARGO_BIN_EXE_ptx-vet");
+  let list_out = Command::new(bin).arg("--list-rules").output().unwrap();
+  assert!(list_out.status.success());
+  let list_txt = String::from_utf8_lossy(&list_out.stdout);
+  assert!(list_txt.contains("ptxas-assemble-error"), "list: {list_txt}");
+  let collide = ptx_vet::rules::custom::parse_rule_file(
+    "[[rule]]\nid = \"ptxas-assemble-error\"\nopcode = \"add\"\nwhy = \"w\"\n",
+  )
+  .unwrap();
+  let mut collide_opts = VetOptions::default();
+  collide_opts.apply_rule_file(collide);
+  assert!(collide_opts.validate_custom_rules().is_err());
+
+  // Hermetic CLI check: when ptxas rejects PTX, BOTH static `reg-def-use-safety` AND `ptxas-assemble-error`
+  // are surfaced (exit 1, valid JSON), whereas a missing ptxas binary still returns exit 2.
+  let bad_shadow = r#"
+.version 8.8
+.target sm_100a
+.address_size 64
+.visible .entry shadow_tid(.param .u64 out_p)
+.reqntid 128, 1, 1
+{
+  .reg .u32 %tid;
+  .reg .u64 %rd0;
+  ld.param.u64 %rd0, [out_p];
+  mov.u32 %tid, %tid.x;
+  st.global.u32 [%rd0], %tid;
+  ret;
+}
+"#;
+  let pid = std::process::id();
+  let bad_ptx_path = std::env::temp_dir().join(format!("ptx_vet_shadow_{pid}.ptx"));
+  std::fs::write(&bad_ptx_path, bad_shadow).unwrap();
+
+  let missing_out = Command::new(bin)
+    .env("PTXAS", "/nonexistent/ptxas_missing_bin")
+    .args(["--no-color", "--ptxas", bad_ptx_path.to_str().unwrap()])
+    .output()
+    .unwrap();
+  assert_eq!(missing_out.status.code(), Some(2));
+
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    let fake_ptxas = std::env::temp_dir().join(format!("ptx_vet_fake_ptxas_{pid}.sh"));
+    std::fs::write(
+      &fake_ptxas,
+      "#!/bin/sh\necho \"ptxas $4, line 11; error   : Unknown video selector: '.x'\" >&2\necho \"ptxas fatal   : Ptx assembly aborted due to errors\" >&2\nexit 255\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_ptxas).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_ptxas, perms).unwrap();
+
+    let out = Command::new(bin)
+      .env("PTXAS", &fake_ptxas)
+      .args(["--no-color", "--ptxas", "--json", bad_ptx_path.to_str().unwrap()])
+      .output()
+      .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr={stderr}\nstdout={stdout}");
+    assert!(stdout.contains("\"rule_id\":\"reg-def-use-safety\""), "stdout={stdout}");
+    assert!(stdout.contains("\"rule_id\":\"ptxas-assemble-error\""), "stdout={stdout}");
+    assert!(stdout.contains("\"kernel\":\"shadow_tid\""), "stdout={stdout}");
+    assert!(stdout.contains("\"line\":11"), "stdout={stdout}");
+    assert!(!stdout.contains("ptx_vet_"), "ephemeral temp path leaked: {stdout}");
+
+    // `--ptxas --only reg-def-use-safety` must NOT emit `ptxas-assemble-error`.
+    let only_out = Command::new(bin)
+      .env("PTXAS", &fake_ptxas)
+      .args(["--no-color", "--ptxas", "--only", "reg-def-use-safety", "--json", bad_ptx_path.to_str().unwrap()])
+      .output()
+      .unwrap();
+    let only_stdout = String::from_utf8_lossy(&only_out.stdout);
+    assert_eq!(only_out.status.code(), Some(1), "stdout={only_stdout}");
+    assert!(only_stdout.contains("\"rule_id\":\"reg-def-use-safety\""), "stdout={only_stdout}");
+    assert!(!only_stdout.contains("\"rule_id\":\"ptxas-assemble-error\""), "stdout={only_stdout}");
+
+    // `--ptxas --allow ptxas-assemble-error` suppresses `ptxas-assemble-error` while keeping static findings.
+    let allow_out = Command::new(bin)
+      .env("PTXAS", &fake_ptxas)
+      .args(["--no-color", "--ptxas", "--allow", "ptxas-assemble-error", "--json", bad_ptx_path.to_str().unwrap()])
+      .output()
+      .unwrap();
+    let allow_stdout = String::from_utf8_lossy(&allow_out.stdout);
+    assert_eq!(allow_out.status.code(), Some(1), "stdout={allow_stdout}");
+    assert!(allow_stdout.contains("\"rule_id\":\"reg-def-use-safety\""), "stdout={allow_stdout}");
+    assert!(!allow_stdout.contains("\"rule_id\":\"ptxas-assemble-error\""), "stdout={allow_stdout}");
+
+    // `--enable ptxas-assemble-error` (without `--ptxas`) on a spilling kernel must NOT emit `ptxas-physical-spill`.
+    let fake_spill = std::env::temp_dir().join(format!("ptx_vet_fake_spill_{pid}.sh"));
+    std::fs::write(
+      &fake_spill,
+      "#!/bin/sh\necho \"ptxas info    : Compiling entry function 'shadow_tid' for 'sm_100a'\" >&2\necho \"ptxas info    : Function properties for shadow_tid\" >&2\necho \"    16 bytes stack frame, 16 bytes spill stores, 16 bytes spill loads\" >&2\necho \"ptxas info    : Used 64 registers, 0 bytes smem\" >&2\nexit 0\n",
+    )
+    .unwrap();
+    let mut perms2 = std::fs::metadata(&fake_spill).unwrap().permissions();
+    perms2.set_mode(0o755);
+    std::fs::set_permissions(&fake_spill, perms2).unwrap();
+
+    let clean_ptx_path = std::env::temp_dir().join(format!("ptx_vet_clean_{pid}.ptx"));
+    std::fs::write(&clean_ptx_path, bad_shadow.replace("%tid", "%r_tid").replace("%r_tid.x", "%tid.x")).unwrap();
+    let en_out = Command::new(bin)
+      .env("PTXAS", &fake_spill)
+      .args(["--no-color", "--enable", "ptxas-assemble-error", "--json", clean_ptx_path.to_str().unwrap()])
+      .output()
+      .unwrap();
+    let en_stdout = String::from_utf8_lossy(&en_out.stdout);
+    assert_eq!(en_out.status.code(), Some(0), "stdout={en_stdout}");
+    assert!(!en_stdout.contains("ptxas-physical-spill"), "stdout={en_stdout}");
+
+    // Empty-stderr non-zero exit from ptxas must be classified as Invoke (exit 2), never AssembleFailed.
+    let fake_empty = std::env::temp_dir().join(format!("ptx_vet_fake_empty_{pid}.sh"));
+    std::fs::write(&fake_empty, "#!/bin/sh\nexit 1\n").unwrap();
+    let mut perms3 = std::fs::metadata(&fake_empty).unwrap().permissions();
+    perms3.set_mode(0o755);
+    std::fs::set_permissions(&fake_empty, perms3).unwrap();
+    let empty_out = Command::new(bin)
+      .env("PTXAS", &fake_empty)
+      .args(["--no-color", "--ptxas", clean_ptx_path.to_str().unwrap()])
+      .output()
+      .unwrap();
+    assert_eq!(empty_out.status.code(), Some(2));
+
+    let _ = std::fs::remove_file(&fake_ptxas);
+    let _ = std::fs::remove_file(&fake_spill);
+    let _ = std::fs::remove_file(&fake_empty);
+    let _ = std::fs::remove_file(&clean_ptx_path);
+  }
+  let _ = std::fs::remove_file(&bad_ptx_path);
+}
+
+#[test]
+fn dequant_f16x2_fma_gemv_does_not_false_positive_missed_tc() {
+  // 1D M=1 INT4 GEMV processing 2 rows/thread with non-accumulating `fma.rn.f16x2` dequantization
+  // (`fma_ops = 32 > load_lanes = 24`, but `accum_fmas = 16 <= load_lanes = 24`) -> must NOT reject.
+  let gemv_f16x2_dequant = r#"
+.version 8.8
+.target sm_100a
+.address_size 64
+.visible .entry q4_gemv_f16x2_deq(.param .u64 pw, .param .u64 px, .param .u64 py)
+.reqntid 128, 1, 1
+{
+  .shared .align 128 .b8 x_sm[256];
+  .reg .pred %p<2>;
+  .reg .b32 %r<8>, %w<4>, %x<4>, %t<4>, %acc<4>, %c<4>;
+  .reg .u64 %rd<4>;
+  ld.param.u64 %rd0, [pw];
+  ld.param.u64 %rd1, [px];
+  ld.param.u64 %rd2, [py];
+  mov.u32 %r0, 0;
+  mov.u32 %r1, x_sm;
+  mov.b32 %acc0, 0; mov.b32 %acc1, 0; mov.b32 %acc2, 0; mov.b32 %acc3, 0;
+  mov.b32 %c0, 0x000F000F; mov.b32 %c1, 0x64006400; mov.b32 %c2, 0x2C002C00; mov.b32 %c3, 0xD480D480;
+L_k:
+  ld.global.nc.L1::no_allocate.b32 %w0, [%rd0];
+  ld.global.nc.L1::no_allocate.b32 %w1, [%rd0+16];
+  ld.shared.b32 %x0, [%r1];
+  ld.shared.b32 %x1, [%r1+4];
+  ld.shared.b32 %x2, [%r1+8];
+  ld.shared.b32 %x3, [%r1+12];
+  // Row 0: 8 INT4 weights -> 8 accumulating f16x2 FMA lanes + 4 non-accumulating dequant FMA lanes.
+  prmt.b32 %t0, %w0, 0, 0x4140;
+  lop3.b32 %t1, %t0, %c0, %c1, 0xEA;
+  fma.rn.f16x2 %t1, %t1, %c2, %c3;
+  fma.rn.f16x2 %acc0, %t1, %x0, %acc0;
+  lop3.b32 %t2, %t0, %c0, %c1, 0xEA;
+  fma.rn.f16x2 %t2, %t2, %c2, %c3;
+  fma.rn.f16x2 %acc1, %t2, %x1, %acc1;
+  prmt.b32 %t0, %w0, 0, 0x4342;
+  lop3.b32 %t1, %t0, %c0, %c1, 0xEA;
+  fma.rn.f16x2 %t1, %t1, %c2, %c3;
+  fma.rn.f16x2 %acc0, %t1, %x2, %acc0;
+  lop3.b32 %t2, %t0, %c0, %c1, 0xEA;
+  fma.rn.f16x2 %t2, %t2, %c2, %c3;
+  fma.rn.f16x2 %acc1, %t2, %x3, %acc1;
+  // Row 1: 8 INT4 weights -> 8 accumulating f16x2 FMA lanes + 4 non-accumulating dequant FMA lanes.
+  prmt.b32 %t0, %w1, 0, 0x4140;
+  lop3.b32 %t1, %t0, %c0, %c1, 0xEA;
+  fma.rn.f16x2 %t1, %t1, %c2, %c3;
+  fma.rn.f16x2 %acc2, %t1, %x0, %acc2;
+  lop3.b32 %t2, %t0, %c0, %c1, 0xEA;
+  fma.rn.f16x2 %t2, %t2, %c2, %c3;
+  fma.rn.f16x2 %acc3, %t2, %x1, %acc3;
+  prmt.b32 %t0, %w1, 0, 0x4342;
+  lop3.b32 %t1, %t0, %c0, %c1, 0xEA;
+  fma.rn.f16x2 %t1, %t1, %c2, %c3;
+  fma.rn.f16x2 %acc2, %t1, %x2, %acc2;
+  lop3.b32 %t2, %t0, %c0, %c1, 0xEA;
+  fma.rn.f16x2 %t2, %t2, %c2, %c3;
+  fma.rn.f16x2 %acc3, %t2, %x3, %acc3;
+  add.u64 %rd0, %rd0, 32;
+  add.u32 %r0, %r0, 1;
+  setp.lt.u32 %p0, %r0, 16;
+  @%p0 bra L_k;
+  st.global.b32 [%rd2], %acc0;
+  ret;
+}
+"#;
+  let rep = vet_ptx(gemv_f16x2_dequant, &VetOptions::default()).unwrap();
+  assert!(
+    !rep.findings.iter().any(|f| f.rule_id == "f32-fma-loop-missed-tc"),
+    "1D INT4 GEMV with non-accumulating f16x2 dequant FMAs must not false-positive: {:?}",
+    rep.findings
+  );
+
+  // Also test prmt-free `lop3` + `shr.u32 ..., 4` INT4 nibble unpack.
+  let gemv_shr4_dequant = gemv_f16x2_dequant
+    .replace("prmt.b32 %t0, %w0, 0, 0x4140;", "shr.u32 %t0, %w0, 4;")
+    .replace("prmt.b32 %t0, %w0, 0, 0x4342;", "shr.u32 %t0, %w0, 4;")
+    .replace("prmt.b32 %t0, %w1, 0, 0x4140;", "shr.u32 %t0, %w1, 4;")
+    .replace("prmt.b32 %t0, %w1, 0, 0x4342;", "shr.u32 %t0, %w1, 4;");
+  let rep2 = vet_ptx(&gemv_shr4_dequant, &VetOptions::default()).unwrap();
+  assert!(
+    !rep2.findings.iter().any(|f| f.rule_id == "f32-fma-loop-missed-tc"),
+    "prmt-free lop3+shr4 INT4 GEMV must not false-positive: {:?}",
+    rep2.findings
+  );
+
+  // Missed-TC 4x4 FP32 GEMM using `ld.global.v4.b32` with unrelated address-math `shr 4` + `lop3` MUST still reject.
+  let gemm_addr_lop3 = r#"
+.version 8.8
+.target sm_100a
+.address_size 64
+.visible .entry fp32_gemm_addr_lop3(.param .u64 pa, .param .u64 pb, .param .u64 pc)
+.reqntid 128, 1, 1
+{
+  .reg .pred %p<2>;
+  .reg .b32 %r<4>;
+  .reg .b64 %rd<5>;
+  .reg .f32 %f<16>;
+  ld.param.u64 %rd0, [pa];
+  ld.param.u64 %rd1, [pb];
+  ld.param.u64 %rd2, [pc];
+  mov.u32 %r0, 0;
+L_k:
+  shr.u32 %r1, %r0, 4;
+  lop3.b32 %r2, %r1, 0xFF, 0, 0xC0;
+  cvt.u64.u32 %rd3, %r2;
+  add.u64 %rd4, %rd0, %rd3;
+  ld.global.v4.b32 {%f8,%f9,%f10,%f11}, [%rd4];
+  ld.global.v4.b32 {%f12,%f13,%f14,%f15}, [%rd1];
+  fma.rn.f32 %f0, %f8, %f12, %f0;
+  fma.rn.f32 %f1, %f8, %f13, %f1;
+  fma.rn.f32 %f2, %f8, %f14, %f2;
+  fma.rn.f32 %f3, %f8, %f15, %f3;
+  fma.rn.f32 %f4, %f9, %f12, %f4;
+  fma.rn.f32 %f5, %f9, %f13, %f5;
+  fma.rn.f32 %f6, %f9, %f14, %f6;
+  fma.rn.f32 %f7, %f9, %f15, %f7;
+  fma.rn.f32 %f0, %f10, %f12, %f0;
+  fma.rn.f32 %f1, %f10, %f13, %f1;
+  fma.rn.f32 %f2, %f10, %f14, %f2;
+  fma.rn.f32 %f3, %f10, %f15, %f3;
+  fma.rn.f32 %f4, %f11, %f12, %f4;
+  fma.rn.f32 %f5, %f11, %f13, %f5;
+  fma.rn.f32 %f6, %f11, %f14, %f6;
+  fma.rn.f32 %f7, %f11, %f15, %f7;
+  add.u32 %r0, %r0, 1;
+  setp.lt.u32 %p0, %r0, 32;
+  @%p0 bra L_k;
+  st.global.f32 [%rd2], %f0;
+  ret;
+}
+"#;
+  let rep3 = vet_ptx(gemm_addr_lop3, &VetOptions::default()).unwrap();
+  assert!(
+    rep3.findings.iter().any(|f| f.rule_id == "f32-fma-loop-missed-tc"),
+    "4x4 FP32 GEMM with address-math shr4+lop3 must still reject: {:?}",
+    rep3.findings
+  );
+}
