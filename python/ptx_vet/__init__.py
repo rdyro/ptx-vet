@@ -12,8 +12,14 @@ import sys
 import sysconfig
 import tempfile
 import threading
+from importlib import metadata as _metadata
 from collections.abc import Callable, Sequence
 from typing import Any
+
+try:
+  __version__ = _metadata.version("ptx-vet")
+except _metadata.PackageNotFoundError:
+  __version__ = "0.1.0"
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 _IS_CHECKOUT = (_REPO_ROOT / "Cargo.toml").is_file()

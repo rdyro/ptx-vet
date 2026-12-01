@@ -275,6 +275,13 @@ fn cli_flags_exit_codes_and_precedence() {
   let (rc_diff_stdin, out_diff_stdin, _) = run_cli(&["--diff-layout", "-", tmp_a.to_str().unwrap()], Some(ptx_a));
   assert_eq!(rc_diff_stdin, 0, "diff-layout stdin stdout={out_diff_stdin}");
   assert!(out_diff_stdin.contains("LAYOUT MATCH"));
+  let (rc_ver, out_ver, _) = run_cli(&["--version"], None);
+  assert_eq!(rc_ver, 0);
+  assert_eq!(out_ver.trim(), concat!("ptx-vet ", env!("CARGO_PKG_VERSION")));
+  let (rc_ver_s, out_ver_s, _) = run_cli(&["-V"], None);
+  assert_eq!(rc_ver_s, 0);
+  assert_eq!(out_ver_s.trim(), concat!("ptx-vet ", env!("CARGO_PKG_VERSION")));
+
   let (rc_dd_eq, _, _) = run_cli(&["--=foo", pass_file.to_str().unwrap()], None);
   assert_eq!(rc_dd_eq, 2);
 

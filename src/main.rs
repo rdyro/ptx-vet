@@ -44,6 +44,7 @@ fn print_usage() {
        --json                    Emit machine-readable JSON (works with vet, --list-rules, --reg-report, --alloc-regs, --tc-report, --stage-report, --warp-report, --diff-layout)\n  \
        --no-color                Disable ANSI colors\n  \
        --list-rules              Print all available rules (including loaded --rules) and exit\n  \
+       -V, --version             Print version and exit\n  \
        -h, --help                Show this help"
   );
 }
@@ -199,6 +200,11 @@ fn parse_cli(args: &[String]) -> Result<Option<Cli>, ExitCode> {
       "-h" | "--help" => {
         reject_val(flag, inline_val)?;
         print_usage();
+        return Ok(None);
+      }
+      "-V" | "--version" => {
+        reject_val(flag, inline_val)?;
+        println!("ptx-vet {}", env!("CARGO_PKG_VERSION"));
         return Ok(None);
       }
       "--list-rules" => {
