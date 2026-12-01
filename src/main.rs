@@ -18,12 +18,12 @@ use ptx_vet::{all_rule_metadata, parallel_map, resolve_jobs, vet_ptx_with_rules,
 
 fn print_usage() {
   eprintln!(
-    "ptx-vet - fast, opinionated PTX performance & correctness verifier for Mosaic GPU (Pallas) kernels\n\n\
+    "ptx-vet - fast static verifier, 32-lane SMEM bank simulator, and register/pipeline analyzer for NVIDIA PTX\n\n\
      USAGE:\n  \
        ptx-vet [OPTIONS] <file.ptx ... | ->\n  \
        ptx-vet --diff-layout <edited.ptx | -> [--warp <id>] <orig.ptx | ->\n\n\
      OPTIONS:\n  \
-       --arch <target>           Override SM arch or alias (e.g. a100, sm_80, ada, h100, sm_90a, b200, sm_100a, b300, rtx50, sm_120a, rubin, sm_130a)\n  \
+       --arch <target>           Override SM arch or alias (e.g. turing, sm_75, a100, sm_80, ada, h100, sm_90a, b200, sm_100a, b300, rtx50, sm_120a, vr200, rubin, sm_130a)\n  \
        --profile <name>          Rule profile: default (core+ml), scientific (core only), memory (mem/pipe/reg), strict (all)\n  \
        --rules <file.toml>       Load declarative custom rules / [config] overrides without recompiling (repeatable)\n  \
        --allow <r1,r2,...>       Suppress specific rule IDs (comma-separated, repeatable)\n  \

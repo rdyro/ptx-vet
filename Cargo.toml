@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/rdyro/ptx-vet"
-description = "Lightning-fast NVIDIA PTX correctness & performance spot-check for agentic workflows"
+description = "Fast static verifier, 32-lane SMEM bank simulator, and register/pipeline analyzer for NVIDIA PTX"
 
 [lib]
 name = "ptx_vet"

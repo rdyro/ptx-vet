@@ -1,0 +1,176 @@
+name: Release Wheels & PyPI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+
+  linux:
+    needs: check
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64
+            manylinux: auto
+            extra_args: --zig
+            smoke: true
+          - target: aarch64
+            manylinux: auto
+            extra_args: --zig
+            smoke: false
+          - target: x86_64
+            manylinux: musllinux_1_2
+            extra_args: ""
+            smoke: false
+          - target: aarch64
+            manylinux: musllinux_1_2
+            extra_args: ""
+            smoke: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build wheel (${{ matrix.manylinux }} ${{ matrix.target }})
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist ${{ matrix.extra_args }}
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+          manylinux: ${{ matrix.manylinux }}
+      - name: Smoke test native wheel
+        if: matrix.smoke
+        run: |
+          python3 -m venv .venv-smoke
+          .venv-smoke/bin/pip install --no-deps dist/*.whl
+          .venv-smoke/bin/ptx-vet --list-rules > /dev/null
+          .venv-smoke/bin/python -m ptx_vet --list-rules > /dev/null
+          .venv-smoke/bin/python -c 'from ptx_vet import vet_ptx; r = vet_ptx(open("examples/ptx/pass_hopper_wgmma_tma.ptx").read()); assert not r["rejected"]'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.manylinux }}-${{ matrix.target }}
+          path: dist
+
+  macos:
+    needs: check
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64
+            smoke: true
+          - target: x86_64
+            smoke: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build wheel (macos ${{ matrix.target }})
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Smoke test native wheel
+        if: matrix.smoke
+        run: |
+          python3 -m venv .venv-smoke
+          .venv-smoke/bin/pip install --no-deps dist/*.whl
+          .venv-smoke/bin/ptx-vet --list-rules > /dev/null
+          .venv-smoke/bin/python -m ptx_vet --list-rules > /dev/null
+          .venv-smoke/bin/python -c 'from ptx_vet import vet_ptx; r = vet_ptx(open("examples/ptx/pass_hopper_wgmma_tma.ptx").read()); assert not r["rejected"]'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x64
+            smoke: true
+          - target: aarch64
+            smoke: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build wheel (windows ${{ matrix.target }})
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      - name: Smoke test native wheel
+        if: matrix.smoke
+        shell: pwsh
+        run: |
+          python -m venv .venv-smoke
+          .\.venv-smoke\Scripts\pip.exe install --no-deps (Get-Item dist\*.whl).FullName
+          .\.venv-smoke\Scripts\ptx-vet.exe --list-rules | Out-Null
+          .\.venv-smoke\Scripts\python.exe -m ptx_vet --list-rules | Out-Null
+          .\.venv-smoke\Scripts\python.exe -c "from ptx_vet import vet_ptx; r = vet_ptx(open('examples/ptx/pass_hopper_wgmma_tma.ptx').read()); assert not r['rejected']"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-${{ matrix.target }}
+          path: dist
+
+  sdist:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+  publish:
+    name: Publish to GitHub Release & PyPI
+    needs: [linux, macos, windows, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/ptx-vet
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload wheels & sdist to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
+          fi
+      - name: Publish to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

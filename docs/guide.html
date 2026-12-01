@@ -873,8 +873,8 @@ details.aside > div { margin-top: 0.55rem; font-size: 0.92rem; }
         <h1>PTX Verification in Practice</h1>
         <p class="lead">
           <code>ptx-vet</code> is a zero-dependency Rust verifier that catches silent GPU performance cliffs,
-          synchronization races, and <span class="term" data-term="bank">SMEM bank conflicts</span> in raw PTX and
-          Mosaic GPU (Pallas) kernels in milliseconds.
+          synchronization races, and <span class="term" data-term="bank">SMEM bank conflicts</span> in any NVIDIA
+          PTX (hand-written, CUDA/NVCC, Triton, CUTLASS, or Mosaic GPU/Pallas) in milliseconds.
         </p>
 
         <div class="meta-strip" aria-label="Tool summary">
@@ -2103,7 +2103,7 @@ nvcc -ptx -O3 -arch=sm_120 solver.cu -o solver.ptx &amp;&amp; ptx-vet --profile 
 
   /* ---------- Chapter 2: Profile & Arch Matrix ---------- */
   const PROFILES = [
-    { id: 'default', label: 'default (core + ml)', desc: 'Mosaic GPU & ML default. Catches universal perf/safety bugs plus accidental FP64, exact IEEE FP32, FTZ norm rsqrt, missed Tensor Cores, and legacy mma.sync on Blackwell DC/Rubin.' },
+    { id: 'default', label: 'default (core + ml)', desc: 'ML & Tensor Core default. Catches universal perf/safety bugs plus accidental FP64, exact IEEE FP32, FTZ norm rsqrt, missed Tensor Cores, and legacy mma.sync on Blackwell DC/Rubin.' },
     { id: 'scientific', label: 'scientific (core)', desc: 'Allows intentional FP64, exact IEEE div/sqrt, FTZ norm rsqrt, scalar FMA solvers, and legacy mma.sync on Blackwell DC/Rubin while enforcing spills, bank conflicts, sync hazards, and int div/rem.' },
     { id: 'memory', label: 'memory (mem/pipe)', desc: 'Memory, pipeline, spill, bank-conflict, TMEM/reg-pool, and occupancy rules only for bandwidth-bound elementwise and reduction kernels.' },
     { id: 'strict', label: 'strict (all + opt-in)', desc: 'Enables opt-in Hopper+/Blackwell architecture rules (legacy mma.sync on Hopper, missing TMA, missing warp specialization) plus --ptxas (spills + assemble errors) when requested.' },

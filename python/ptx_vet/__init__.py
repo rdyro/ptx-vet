@@ -1,4 +1,4 @@
-"""Thin Python bridge to run ptx-vet on raw PTX or JAX Mosaic GPU (Pallas) kernels."""
+"""Thin Python bridge to run ptx-vet on NVIDIA PTX or JAX Mosaic GPU (Pallas) kernels."""
 
 from __future__ import annotations
 
@@ -8,12 +8,16 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
+import sysconfig
 import tempfile
 import threading
 from collections.abc import Callable, Sequence
 from typing import Any
 
-_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
+_IS_CHECKOUT = (_REPO_ROOT / "Cargo.toml").is_file()
+_EXE_NAME = "ptx-vet.exe" if os.name == "nt" else "ptx-vet"
 _DUMP_LOCK = threading.Lock()
 
 
@@ -56,12 +60,17 @@ def _cargo_config_target_dir() -> pathlib.Path | None:
     return _resolve_repo_path(m.group(1)) if m else None
 
 
-def find_binary(build_if_missing: bool = False) -> pathlib.Path:
-  if env_bin := os.environ.get("PTX_VET_BIN"):
-    p = pathlib.Path(env_bin).expanduser()
-    if not p.is_file():
-      raise FileNotFoundError(f"PTX_VET_BIN points to missing file: {env_bin}")
-    return p
+def _scripts_candidates() -> list[pathlib.Path]:
+  dirs: list[pathlib.Path] = []
+  if scripts_dir := sysconfig.get_path("scripts"):
+    dirs.append(pathlib.Path(scripts_dir))
+  dirs.append(pathlib.Path(sys.executable).resolve().parent)
+  return [d / _EXE_NAME for d in dirs]
+
+
+def _checkout_candidates() -> list[pathlib.Path]:
+  if not _IS_CHECKOUT:
+    return []
   cfg_dir = _cargo_config_target_dir()
   env_td = [pathlib.Path(d).expanduser(), _resolve_repo_path(d)] if (d := os.environ.get("CARGO_TARGET_DIR")) else []
   target_dirs = [
@@ -70,18 +79,29 @@ def find_binary(build_if_missing: bool = False) -> pathlib.Path:
     pathlib.Path.home() / ".cache" / "cargo-target" / "ptx-vet",
     _REPO_ROOT / "target",
   ]
-  candidates = [td / prof / "ptx-vet" for td in target_dirs for prof in ("release", "debug")]
-  for c in candidates:
+  return [td / prof / _EXE_NAME for td in target_dirs for prof in ("release", "debug")]
+
+
+def find_binary(build_if_missing: bool = False) -> pathlib.Path:
+  if env_bin := os.environ.get("PTX_VET_BIN"):
+    p = pathlib.Path(env_bin).expanduser()
+    if not p.is_file():
+      raise FileNotFoundError(f"PTX_VET_BIN points to missing file: {env_bin}")
+    return p
+  checkout_cands = _checkout_candidates()
+  for c in (*checkout_cands, *_scripts_candidates()):
     if c.is_file():
       return c
   if found := shutil.which("ptx-vet"):
     return pathlib.Path(found)
-  if build_if_missing:
+  if build_if_missing and _IS_CHECKOUT:
     subprocess.run(["cargo", "build", "--release"], cwd=_REPO_ROOT, check=True)
-    for c in candidates:
+    for c in checkout_cands:
       if c.is_file():
         return c
-  raise FileNotFoundError("ptx-vet binary not found; build with `cargo build --release` or set PTX_VET_BIN")
+  raise FileNotFoundError(
+    "ptx-vet binary not found; install via `pip install ptx-vet`, build with `cargo build --release`, or set PTX_VET_BIN"
+  )
 
 
 def _format_error(report: dict[str, Any], module_name: str | None = None) -> str:
@@ -163,7 +183,7 @@ def warp_report(
   *,
   warp: int = 0,
   check_funcs: bool = False,
-  build_if_missing: bool = True,
+  build_if_missing: bool = False,
   _binary: pathlib.Path | None = None,
 ) -> list[dict[str, Any]]:
   """Run 32-lane SMEM bank-conflict and alignment simulation on a PTX module."""
@@ -186,16 +206,16 @@ def diff_layout(
   edited_ptx: str,
   *,
   warp: int = 0,
-  build_if_missing: bool = True,
+  build_if_missing: bool = False,
   _binary: pathlib.Path | None = None,
 ) -> dict[str, Any]:
   """Compare 32-lane MMA input and SMEM store layouts between original and edited PTX."""
   binary = _binary if _binary is not None else find_binary(build_if_missing=build_if_missing)
-  with tempfile.NamedTemporaryFile("w", suffix=".ptx", encoding="utf-8") as tmp:
-    tmp.write(edited_ptx)
-    tmp.flush()
+  with tempfile.TemporaryDirectory(prefix="ptx_vet_diff_") as tmpdir:
+    edited_path = pathlib.Path(tmpdir) / "edited.ptx"
+    edited_path.write_text(edited_ptx, encoding="utf-8")
     proc = subprocess.run(
-      [str(binary), "--diff-layout", tmp.name, "--warp", str(warp), "--json", "-"],
+      [str(binary), "--diff-layout", str(edited_path), "--warp", str(warp), "--json", "-"],
       input=orig_ptx,
       text=True,
       encoding="utf-8",

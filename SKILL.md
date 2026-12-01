@@ -1,15 +1,15 @@
 ---
 name: ptx-vet
-description: Fast static PTX performance, correctness, 32-lane SMEM bank-conflict, layout-equivalence, and ptxas ground-truth verification workflow for raw PTX and Mosaic GPU (Pallas) kernels. Activate when writing, editing, auditing, or optimizing PTX or GPU kernels across Ampere, Ada, Hopper, Blackwell (B200/RTX 50), and Rubin architectures.
+description: Fast static PTX verifier, 32-lane SMEM bank-conflict simulator, layout-equivalence checker, and ptxas ground-truth workflow for NVIDIA PTX (hand-written, NVCC/CUDA C++, Triton, CUTLASS, or Mosaic GPU/Pallas) across Turing, Ampere, Ada, Hopper, Blackwell (B200/RTX 50), and Rubin architectures.
 ---
 
 # ptx-vet Workflow Skill
 
-Use `ptx-vet` as your millisecond inner feedback loop whenever authoring, refactoring, or hand-editing PTX kernels (or auditing NVCC, [ThunderKittens](https://github.com/HazyResearch/ThunderKittens), or [Mosaic GPU (Pallas)](https://docs.jax.dev/en/latest/pallas/gpu/index.html) PTX).
+Use `ptx-vet` as your millisecond inner feedback loop whenever authoring, refactoring, or auditing NVIDIA PTX kernels (hand-written PTX, `nvcc -ptx` / CUDA C++, Triton, CUTLASS, or [Mosaic GPU (Pallas)](https://docs.jax.dev/en/latest/pallas/gpu/index.html)).
 
 Build once from the repository root (`cargo build --release`):
-- Binary: `target/release/ptx-vet` (or install onto `PATH`, or set `PTX_VET_BIN`)
-- Python bridge: `python/ptx_vet.py`
+- Binary: `target/release/ptx-vet` (or install via `pip install .`, put on `PATH`, or set `PTX_VET_BIN`)
+- Python bridge: `python/ptx_vet/` (`from ptx_vet import ...`)
 
 ## 1. The Fast Edit-Verify-Benchmark Loop
 
@@ -70,7 +70,7 @@ Run these checks in order after every PTX edit before spending GPU benchmark tim
 - `--profile memory`: memory, pipeline, spill, TMEM/reg-pool, and occupancy checks for bandwidth-bound elementwise/norm/reduction kernels.
 - `--profile scientific`: `core` rules only (allows intentional FP64, exact IEEE `div.rn`/`sqrt.rn`, scalar FMA solvers, and `mma.sync` on Blackwell DC while still rejecting spills, bank conflicts, int div/rem, and sync hazards).
 - `--profile strict`: adds Hopper+ opt-in architecture enforcement (`legacy-mma-on-hopper-plus`, `missing-tma-on-hopper-plus`, `missing-warp-specialization`).
-- `--arch <target>`: override SM target (`a100`, `sm_80`, `ada`, `h100`, `sm_90a`, `b200`, `sm_100a`, `b300`, `sm_103a`, `rtx50`, `sm_120a`, `vr200`, `sm_107a`, `rubin`, `sm_130a`).
+- `--arch <target>`: override SM target (`turing`, `sm_75`, `a100`, `sm_80`, `ada`, `h100`, `sm_90a`, `b200`, `sm_100a`, `b300`, `sm_103a`, `rtx50`, `sm_120a`, `vr200`, `sm_107a`, `rubin`, `sm_130a`).
 - `--dyn-smem <bytes>`: specify runtime dynamic `.extern .shared` allocation per CTA (overrides `// @dyn_smem <bytes>`) for `smem-optin-overflow`, `--ptxas`, and `--reg-report`.
 - `--allow <ids>`, `--enable <ids>`, `--only <ids>`: fine-grained rule control.
 - `--rules <file.toml>`: load custom declarative IR rules and `[config]` overrides without recompiling Rust.
@@ -111,8 +111,10 @@ When `ptx-vet` rejects a kernel, fix the root cause in this priority order:
 
 ## 4. Python Integration
 
+Install the thin Python bridge from the repo root (`pip install -e .`):
+
 ```python
-from python.ptx_vet import vet_ptx, warp_report, diff_layout, vet_mgpu_kernel
+from ptx_vet import vet_ptx, warp_report, diff_layout, vet_mgpu_kernel
 
 rep = vet_ptx(ptx_src, arch="sm_120a", ptxas=True, dyn_smem=98304, raise_on_reject=False)
 ptxas_stats = rep["kernels"][0]["ptxas"]  # registers, spill_stores, spill_loads, smem_bytes, dyn_smem_bytes, occupancy_pct

@@ -91,19 +91,26 @@ fn find_ptxas() -> PathBuf {
       return PathBuf::from(p);
     }
   }
+  let bin_name = if cfg!(windows) { "ptxas.exe" } else { "ptxas" };
   if let Some(path_var) = std::env::var_os("PATH") {
     for dir in std::env::split_paths(&path_var) {
-      let cand = dir.join("ptxas");
+      let cand = dir.join(bin_name);
       if cand.is_file() {
         return cand;
       }
+    }
+  }
+  if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+    let cand = PathBuf::from(cuda_path).join("bin").join(bin_name);
+    if cand.is_file() {
+      return cand;
     }
   }
   let cuda_default = PathBuf::from("/usr/local/cuda/bin/ptxas");
   if cuda_default.is_file() {
     return cuda_default;
   }
-  PathBuf::from("ptxas")
+  PathBuf::from(bin_name)
 }
 
 /// Hardware-accurate SM occupancy returning `(active_ctas_per_sm, occupancy_pct)`, modeling
