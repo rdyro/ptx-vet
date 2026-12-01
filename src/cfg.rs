@@ -12,10 +12,7 @@ fn resolve_scoped<'a, 'm, T>(
     if let Some(val) = map.get(&(scope_id, name)) {
       return Some(val);
     }
-    match scope_parents.get(scope_id).copied().flatten() {
-      Some(parent) => scope_id = parent,
-      None => return None,
-    }
+    scope_id = scope_parents.get(scope_id).copied().flatten()?;
   }
 }
 

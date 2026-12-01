@@ -321,8 +321,7 @@ fn is_two_stage_pingpong_cp_async(
     let mut fp_ops = 0usize;
     let mut drained_early = false;
     'scan: for &(start, end) in &ranges {
-      for k in start..end {
-        let i = &kernel.instructions[k];
+      for i in &kernel.instructions[start..end] {
         if cp_async_wait_group_n(i) == Some(0) {
           drained_early = true;
           break 'scan;
@@ -542,8 +541,7 @@ impl Rule for UnpipelinedTmaLoopRule {
               let mut has_mma = false;
               let mut fp_ops = 0usize;
               for &(start, end) in &ranges {
-                for k in start..end {
-                  let i = &kernel.instructions[k];
+                for i in &kernel.instructions[start..end] {
                   if matches!(i.opcode, "mma" | "wgmma" | "tcgen05" | "tcgen06") {
                     has_mma = true;
                   } else if matches!(i.opcode, "fma" | "mad" | "mul" | "add" | "ex2" | "sin" | "cos")
@@ -701,8 +699,7 @@ fn barrier_matches_at_wait<'a>(
   let ranges = intervening_path_ranges(kernel, loop_body, header, tma_idx, w_idx);
   let propagate = |mut aliases: BTreeSet<&'a str>| {
     for &(start, end) in &ranges {
-      for k in start..end {
-        let inst = &kernel.instructions[k];
+      for inst in &kernel.instructions[start..end] {
         let mut copied_alias = false;
         if inst.opcode == "mov" {
           if let Some(src) = inst.operands.get(1) {

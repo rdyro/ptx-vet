@@ -14,12 +14,11 @@ impl Hasher for FxHasher {
   #[inline]
   fn write(&mut self, bytes: &[u8]) {
     let mut h = self.0;
-    let mut chunks = bytes.chunks_exact(8);
-    for c in chunks.by_ref() {
-      let w = u64::from_ne_bytes(c.try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+      let w = u64::from_ne_bytes(c);
       h = (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
       let mut tail = 0u64;
       for (i, &b) in rem.iter().enumerate() {
@@ -1273,10 +1272,7 @@ impl<'a> RegDeclTable<'a> {
           }
         }
       }
-      match scope_parents.get(scope_id).copied().flatten() {
-        Some(parent) => scope_id = parent,
-        None => return None,
-      }
+      scope_id = scope_parents.get(scope_id).copied().flatten()?;
     }
   }
 

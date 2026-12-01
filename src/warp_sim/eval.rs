@@ -809,12 +809,11 @@ impl<'a> WarpSim<'a> {
               }
               let mut out = [[0u64; 8]; 32];
               for (l, dst_t) in out.iter_mut().enumerate() {
-                for (i, id_opt) in ids.iter().enumerate().take(n_lanes) {
-                  for bi in 0..bytes_per {
-                    let dst_bi = i * bytes_per + bi;
-                    if dst_bi < 8 {
-                      dst_t[dst_bi] = id_opt.map_or(0, |id| self.state.reg_tags[id][l][bi]);
-                    }
+                for (i, &id_opt) in ids.iter().enumerate().take(n_lanes) {
+                  let dst_off = i * bytes_per;
+                  let n_copy = bytes_per.min(8usize.saturating_sub(dst_off));
+                  if let Some(id) = id_opt {
+                    dst_t[dst_off..dst_off + n_copy].copy_from_slice(&self.state.reg_tags[id][l][..n_copy]);
                   }
                 }
               }

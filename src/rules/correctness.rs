@@ -1145,11 +1145,9 @@ fn parse_sym_expr_const<'a>(
     let sign = if let Some(r) = rest.strip_prefix('+') {
       rest = r.trim_start();
       1i64
-    } else if let Some(r) = rest.strip_prefix('-') {
-      rest = r.trim_start();
-      -1i64
     } else {
-      return None;
+      rest = rest.strip_prefix('-')?.trim_start();
+      -1i64
     };
     let next = rest.find(['+', '-']).unwrap_or(rest.len());
     let term = crate::ir::parse_ptx_int(rest[..next].trim())?;

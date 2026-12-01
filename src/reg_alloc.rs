@@ -648,10 +648,7 @@ impl<'a> ScannedDeclIndex<'a> {
           }
         }
       }
-      match scope_parents.get(scope_id).copied().flatten() {
-        Some(parent) => scope_id = parent,
-        None => return None,
-      }
+      scope_id = scope_parents.get(scope_id).copied().flatten()?;
     }
   }
 }
